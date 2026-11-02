@@ -258,6 +258,9 @@ extension CEFSurface {
     /// 只給診斷用：browser 是否真的建立了。
     public var isBrowserCreated: Bool { browserView.isBrowserCreated }
 
+    /// CEF 的 browser id。M2 歸因主鍵 —— renderer 的握手訊息帶的是同一個值。
+    public var browserIdentifier: Int { browserView.browserIdentifier }
+
     public func debugFetchText(_ completion: @escaping @MainActor (String) -> Void) {
         browserView.fetchText { text in
             MainActor.assumeIsolated {

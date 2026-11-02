@@ -513,6 +513,8 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         let url: String
         let isLoading: Bool
         let isActive: Bool
+        /// CEF 的 browser id（M2 歸因主鍵）。未建立時 0。
+        let browserIdentifier: Int
     }
 
     var debugTabs: [DebugTabInfo] {
@@ -521,7 +523,8 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
                          title: tab.title,
                          url: tab.url.absoluteString,
                          isLoading: tab.isLoading,
-                         isActive: tab.id == store.activeID)
+                         isActive: tab.id == store.activeID,
+                         browserIdentifier: (tab.surface as? CEFSurface)?.browserIdentifier ?? 0)
         }
     }
 }

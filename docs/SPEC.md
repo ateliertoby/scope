@@ -224,7 +224,7 @@ Chromium embedder **冇** `WKContentRuleList` 等價物。做法：
 
 > ✅ **2026-11-02 已驗證（M2 第一個 spike，結論推翻上面兩條）**：CEF 156 的 `include/` **完全沒有** OS pid API —— `grep -rniw "pid"` 在排除 `capi/` 之後只剩一條 log 設定檔的註解；`CefBrowser`／`CefBrowserHost`／`CefFrame` 都沒有 `GetOSProcessId` 之類。`CefFrame::GetIdentifier()` 存在但回的是「globally unique identifier」字串，不含 pid。另外 `browsing_instance_id`／`site_instance`／`frame_routing_id` 這三個詞在 CEF 的公開 API 裡**不存在**（那是 Chromium 內部的型別，embedder 拿不到）。
 >
-> 因此歸因改為：**renderer 在 `OnBrowserCreated` 主動送 `(getpid(), browser->GetIdentifier())` 回 browser**，用 `browser_id` 做主鍵（OOPIF 天然聚成「同一 tab 的多個進程」，正是我們要的 tab 總量）。代價是四個 helper 共用的那支 binary 要編一個 `CefApp`。詳見 `docs/plans/M2.md` §1、D1。
+> 因此歸因改為：**renderer 主動送 `(getpid(), browser->GetIdentifier())` 回 browser**（實測以 `OnContextCreated` 為主力 —— `OnBrowserCreated` 在 5 個 tab 中只觸發 3 次，且 `SendProcessMessage` 會對 detached frame 靜靜丟棄）。用 `browser_id` 做主鍵，OOPIF 天然聚成「同一 tab 的多個進程」，正是我們要的 tab 總量。代價是四個 helper 共用的那支 binary 要編一個 `CefApp`。詳見 `docs/plans/M2.md` §1、D1、§7。
 
 ### 6.4 資料模型
 

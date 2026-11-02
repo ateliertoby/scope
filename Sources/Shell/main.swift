@@ -63,6 +63,9 @@ func boot() {
     // 診斷用：SCOPE_SOAK_MINUTES / SCOPE_MEM_TEST —— C5：長時間 soak 與記憶體。
     SoakDiagnostics.scheduleIfRequested()
 
+    // 診斷用：SCOPE_OBS_TEST=1 —— M2 C0：renderer 握手（browser_id ↔ pid）。
+    ObservationDiagnostics.scheduleIfRequested()
+
     // 診斷用：SCOPE_DUMP_CEF_AFTER=N 之後，用 GetText / PrintToPDF 驗證真的 render 了。
     CEFDiagnostics.scheduleIfRequested()
 

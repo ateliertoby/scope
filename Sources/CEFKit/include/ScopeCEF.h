@@ -105,6 +105,13 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// 引擎已就緒且 `OnAfterCreated` 已回報。
 @property (nonatomic, readonly) BOOL isBrowserCreated;
+
+/// CEF 給這個瀏覽器的 id（`CefBrowser::GetIdentifier()`）。未建立時 0。
+///
+/// M2 的歸因主鍵：renderer 報上來的握手訊息帶的是同一個 id，用它可以由
+/// 「一堆 pid」回到「哪個 tab」。見 `include/ScopeObservation.h`。
+@property (nonatomic, readonly) NSInteger browserIdentifier;
+
 @property (nonatomic, readonly) BOOL canGoBack;
 @property (nonatomic, readonly) BOOL canGoForward;
 

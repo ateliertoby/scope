@@ -9,8 +9,13 @@
 // 名字不能改：CEF 用 `<CFBundleName> Helper<suffix>` 去找，寫死在
 // cmake/cef_variables.cmake 的 CEF_HELPER_APP_SUFFIXES。
 //
-// 全部邏輯就三行：載入 framework、交給 CEF 判斷自己是哪種進程、然後阻塞。
-// 不要在這裡加任何東西 —— helper 裡沒有 UI、沒有 Swift runtime、不該有邏輯。
+// 全部邏輯就只有：載入 framework、把 app 交給 CEF、阻塞。
+//
+// 唯一的例外是 renderer 側的握手（`RendererBridge.mm`）。它必須編在**這支
+// binary** 裡，因為四個 helper 共用同一個執行檔，而 CEF 只在 renderer 進程
+// 呼叫 `GetRenderProcessHandler()`。主 app 那邊不需要、也不應該有這份程式碼。
+// 之前這裡寫過「不要在這裡加任何東西」—— 那句話現在要修正成：「不要在這裡加
+// **UI 或業務**邏輯」。握手是引擎層的事，它屬於這裡。
 
 #import <Foundation/Foundation.h>
 
@@ -19,6 +24,9 @@
 
 #include "include/cef_app.h"
 #include "include/wrapper/cef_library_loader.h"
+
+/// 定義在 `RendererBridge.mm`。
+CefRefPtr<CefApp> ScopeCreateRendererApp();
 
 // 開發期追蹤：只要 /tmp/scope-trace-helpers 存在，就在 main 的第一行留痕。
 //
@@ -58,6 +66,11 @@ int main(int argc, char *argv[]) {
     }
 
     CefMainArgs mainArgs(argc, argv);
-    return CefExecuteProcess(mainArgs, nullptr, nullptr);
+    // 非 null 的 app 只影響 renderer 進程（CEF 只在那裡問
+    // `GetRenderProcessHandler()`）。GPU／network／alerts helper 走同一支
+    // binary，行為不變 —— 但這件事是**文件說的**，所以要由 C0 的四個 helper
+    // 存活斷言來證實，不能只靠註解。
+    CefRefPtr<CefApp> app = ScopeCreateRendererApp();
+    return CefExecuteProcess(mainArgs, app, nullptr);
   }
 }

@@ -56,9 +56,89 @@ public enum ProcessSampler {
         bundleProcesses().filter { $0.path.contains("Helper (Renderer)") }
     }
 
-    /// 只算 GPU 進程。C3 之前完全沒有數它，所以「總記憶體」少算一大截。
+    /// 只算 GPU 進程。
+    ///
+    /// **不可以靠 bundle 名判斷。** 實測（2026-11-02）GPU 進程是由**無後綴**的
+    /// `Scope Helper.app` 起的：`--type=gpu-process`。整個
+    /// `/tmp/scope-helper-launch.log` 有 324 次 GPU 啟動，全部都是這樣，
+    /// `Scope Helper (GPU).app` 一次都沒有被 exec。用
+    /// `path.contains("Helper (GPU)")` 會永遠回空陣列，於是「GPU 記憶體」
+    /// 靜靜顯示 0 —— 又一個「0 睇落好合理」的錯答案。
+    ///
+    /// 正確做法是讀進程的 argv（`KERN_PROCARGS2`）看 `--type=`。
     public static func gpuProcesses() -> [Child] {
-        bundleProcesses().filter { $0.path.contains("Helper (GPU)") }
+        bundleProcesses().filter { role(pid: $0.pid) == .gpu }
+    }
+
+    /// 進程在 Chromium 裡的角色。由 argv 的 `--type=` 判斷。
+    public enum Role: String {
+        case browser
+        case renderer
+        case gpu
+        case network
+        case storage
+        case utility
+        case unknown
+    }
+
+    /// 讀一個進程的 `argv`。
+    ///
+    /// 為什麼不用 `ps`：這個環境 `ps` 回 EPERM（實測），而且 spawn 一個進程去
+    /// 量子進程本身就會干擾量測。`KERN_PROCARGS2` 是直接的 sysctl，兩次呼叫
+    /// （先問大小、再取內容），成本很低。
+    ///
+    /// 格式（kernel 的文件沒有寫得很清楚，以下是實測出來的）：
+    /// `[argc:int32][exec_path\0][padding \0…][argv[0]\0][argv[1]\0]…`
+    public static func arguments(pid: Int32) -> [String] {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 0 else { return [] }
+
+        var buffer = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &buffer, &size, nil, 0) == 0, size >= 4 else { return [] }
+
+        var argc: Int32 = 0
+        withUnsafeMutableBytes(of: &argc) { destination in
+            buffer.withUnsafeBytes { source in
+                destination.copyBytes(from: source.prefix(4))
+            }
+        }
+
+        var index = 4
+        // 跳過 exec path。
+        while index < size && buffer[index] != 0 { index += 1 }
+        // 跳過對齊用的 0。
+        while index < size && buffer[index] == 0 { index += 1 }
+
+        var result: [String] = []
+        var current: [UInt8] = []
+        while index < size && result.count < Int(argc) {
+            if buffer[index] == 0 {
+                result.append(String(decoding: current, as: UTF8.self))
+                current.removeAll(keepingCapacity: true)
+            } else {
+                current.append(buffer[index])
+            }
+            index += 1
+        }
+        return result
+    }
+
+    public static func role(pid: Int32) -> Role {
+        let args = arguments(pid: pid)
+        guard !args.isEmpty else { return .unknown }
+        guard let typeArg = args.first(where: { $0.hasPrefix("--type=") }) else {
+            return .browser
+        }
+        switch typeArg.dropFirst("--type=".count) {
+        case "renderer": return .renderer
+        case "gpu-process": return .gpu
+        case "utility":
+            if args.contains(where: { $0.hasPrefix("--utility-sub-type=network") }) { return .network }
+            if args.contains(where: { $0.hasPrefix("--utility-sub-type=storage") }) { return .storage }
+            return .utility
+        default: return .utility
+        }
     }
 
     /// 整個 app bundle 的所有 helper，不論父子關係。

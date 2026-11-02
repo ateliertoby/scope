@@ -1,4 +1,5 @@
 #import "ScopeCEF.h"
+#import "ScopeObservation.h"
 
 #include "include/cef_browser.h"
 #include "include/cef_client.h"
@@ -6,11 +7,16 @@
 #include "include/cef_focus_handler.h"
 #include "include/cef_life_span_handler.h"
 #include "include/cef_load_handler.h"
+#include "include/cef_process_message.h"
 #include "include/cef_request_handler.h"
 #include "include/cef_string_visitor.h"
+#include "include/cef_values.h"
 #include "include/wrapper/cef_helpers.h"
 
 #include <atomic>
+#include <map>
+#include <mutex>
+#include <set>
 #include <string>
 
 /// renderer 非正常結束的累計次數。定義在 `ScopeEngine.mm`，兩個檔共用。
@@ -58,6 +64,59 @@ static BOOL TraceEnabled() {
     }                                         \
   } while (0)
 
+// MARK: - 握手（browser 側）
+
+/// `pid` 到 tab 的映射。
+///
+/// 為什麼需要一層 registry 而不是只印 log：C0 的斷言要驗「每個 tab 都有 pid」
+/// 「回報的 pid 真的存在」「同 site 兩個 tab 共用一個 pid」。這些用文字 grep
+/// 也可以做，但那個檢查器本身會出錯（而且錯得很安靜）。放在記憶體裡讓 Swift
+/// 直接讀，最少一層轉換、最少一個會壞的儀器。
+///
+/// 鍵是 CEF 的 `browser_id`（`CefBrowser::GetIdentifier()`），值是回報過的 pid。
+/// 一個 tab 可能有多個 pid（OOPIF），一個 pid 也可能服務多個 tab（同 site）——
+/// 這是 mapping 而不是 1:1，型別就應該長這樣。
+namespace {
+
+std::mutex &HandshakeMutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+
+std::map<int, std::set<int>> &HandshakeTable() {
+  static std::map<int, std::set<int>> table;
+  return table;
+}
+
+std::atomic<int> g_helloMessages{0};
+std::atomic<int> g_helloMismatches{0};
+
+/// 同一個 sentinel 檔（`/tmp/scope-handshake-on`）控制兩側的 log。
+bool HandshakeLogEnabled() {
+  static bool enabled = NO;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    enabled = access("/tmp/scope-handshake-on", F_OK) == 0;
+  });
+  return enabled;
+}
+
+void HandshakeLog(NSString *line) {
+  if (!HandshakeLogEnabled()) {
+    return;
+  }
+  static std::mutex logMutex;
+  std::lock_guard<std::mutex> lock(logMutex);
+  FILE *file = fopen("/tmp/scope-handshake.log", "a");
+  if (file == nullptr) {
+    return;
+  }
+  fprintf(file, "browser %s\n", line.UTF8String);
+  fclose(file);
+}
+
+}  // namespace
+
 // MARK: - view 的內部介面
 //
 // 必須放在 ScopeClient 之前：client 會在 CEF 的回呼裡直接叫這些方法。
@@ -101,6 +160,55 @@ class ScopeClient : public CefClient,
   CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
   CefRefPtr<CefFocusHandler> GetFocusHandler() override { return this; }
   CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
+
+  // --- CefClient ---
+
+  /// renderer 報上門（見 `Sources/CEFHelper/RendererBridge.mm`）。
+  ///
+  /// 這條路徑是 M2 歸因的唯一來源：CEF 不提供 OS pid，所以只能由 renderer
+  /// 自己送。回傳 true 代表我們認領了這則訊息，CEF 不會再轉給別人。
+  bool OnProcessMessageReceived(CefRefPtr<CefBrowser> browser,
+                                CefRefPtr<CefFrame> frame,
+                                CefProcessId source_process,
+                                CefRefPtr<CefProcessMessage> message) override {
+    CEF_REQUIRE_UI_THREAD();
+    if (source_process != PID_RENDERER || message == nullptr) {
+      return false;
+    }
+    if (message->GetName().ToString() != "scope.renderer.hello") {
+      return false;
+    }
+
+    CefRefPtr<CefListValue> args = message->GetArgumentList();
+    if (args == nullptr || args->GetSize() < 5) {
+      return false;
+    }
+    const int pid = args->GetInt(0);
+    const int claimedBrowserID = args->GetInt(1);
+    const std::string kind = args->GetString(2).ToString();
+    const std::string frameIdentifier = args->GetString(3).ToString();
+    const bool isMain = args->GetBool(4);
+
+    // 兩邊的 browser id 必須一致。不一致代表 renderer 記的 browser 與我們
+    // 手上這個不是同一個（例如已被換掉），那筆映射就不可信 —— 寧願丟掉，
+    // 也不要讓「歸因到錯的 tab」污染整份報告。
+    const int actualBrowserID = browser != nullptr ? browser->GetIdentifier() : -1;
+    const bool consistent = (claimedBrowserID == actualBrowserID);
+
+    ++g_helloMessages;
+    if (!consistent) {
+      ++g_helloMismatches;
+    } else {
+      std::lock_guard<std::mutex> lock(HandshakeMutex());
+      HandshakeTable()[actualBrowserID].insert(pid);
+    }
+
+    HandshakeLog([NSString stringWithFormat:
+        @"hello kind=%s pid=%d claimed=%d actual=%d main=%d frame=%zu consistent=%d",
+        kind.c_str(), pid, claimedBrowserID, actualBrowserID,
+        isMain ? 1 : 0, frameIdentifier.size(), consistent ? 1 : 0]);
+    return true;
+  }
 
   // --- CefRequestHandler ---
 
@@ -318,6 +426,11 @@ class ScopeClient : public CefClient,
 
 - (BOOL)isBrowserCreated {
   return _browserCreated;
+}
+
+- (NSInteger)browserIdentifier {
+  CefRefPtr<CefBrowser> browser = [self browser];
+  return browser != nullptr ? (NSInteger)browser->GetIdentifier() : 0;
 }
 
 - (NSString *)pageTitle {
@@ -760,3 +873,34 @@ class ScopeClient : public CefClient,
 }
 
 @end
+
+// MARK: - 觀測層的 C 接縫（見 include/ScopeObservation.h）
+
+NSDictionary<NSNumber *, NSArray<NSNumber *> *> *ScopeHandshakeSnapshot(void) {
+  std::lock_guard<std::mutex> lock(HandshakeMutex());
+  NSMutableDictionary<NSNumber *, NSArray<NSNumber *> *> *result =
+      [NSMutableDictionary dictionary];
+  for (const auto &entry : HandshakeTable()) {
+    NSMutableArray<NSNumber *> *pids = [NSMutableArray array];
+    for (int pid : entry.second) {
+      [pids addObject:@(pid)];
+    }
+    result[@(entry.first)] = pids;
+  }
+  return result;
+}
+
+NSInteger ScopeHandshakeMessageCount(void) {
+  return (NSInteger)g_helloMessages.load();
+}
+
+NSInteger ScopeHandshakeMismatchCount(void) {
+  return (NSInteger)g_helloMismatches.load();
+}
+
+void ScopeHandshakeReset(void) {
+  std::lock_guard<std::mutex> lock(HandshakeMutex());
+  HandshakeTable().clear();
+  g_helloMessages = 0;
+  g_helloMismatches = 0;
+}
