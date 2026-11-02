@@ -37,4 +37,9 @@ public enum Observation {
     public static func resetHandshake() {
         ScopeHandshakeReset()
     }
+
+    /// 由映射表移除一個死掉的 pid。取樣器每 5 秒會做一次。
+    public static func removePID(_ pid: Int32) {
+        ScopeHandshakeRemovePID(pid)
+    }
 }

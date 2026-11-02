@@ -21,6 +21,16 @@ public enum ProcessSampler {
         public let cpuTime: UInt64
     }
 
+    /// 只量一個已知的 pid。取樣器每秒用這個，不用重新掃全部進程。
+    ///
+    /// 回 nil 代表進程已經不在了（`proc_pid_rusage` 失敗）—— 那是「死亡」的
+    /// 可靠訊號，比對進程清單便宜得多。
+    public static func usage(pid: Int32) -> (footprint: UInt64, cpuTime: UInt64)? {
+        let sample = rusage(pid: pid)
+        guard sample.footprint > 0 || sample.cpu > 0 else { return nil }
+        return (footprint: sample.footprint, cpuTime: sample.cpu)
+    }
+
     /// 直接子進程。Chromium 的 GPU / renderer / utility 都是 browser process
     /// 的直接子進程，所以一層就夠，不需要遞歸。
     public static func children() -> [Child] {

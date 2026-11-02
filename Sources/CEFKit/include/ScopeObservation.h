@@ -38,6 +38,18 @@ NSInteger ScopeHandshakeMismatchCount(void);
 /// 清空映射表。診斷開始前呼叫，避免上一輪的殘留令斷言假性通過。
 void ScopeHandshakeReset(void);
 
+/// 由映射表移除一個 pid（進程已死）。
+///
+/// 一定要做：pid 會被系統重用。留著一個死掉的 pid，日後同一個號碼被別的進程
+/// 拿到時，歸因就會悄悄接到錯的地方 —— 而所有數字看起來都合理。
+void ScopeHandshakeRemovePID(int pid);
+
+/// 忘掉一個 browser（分頁已關）。
+///
+/// 不做的話，地圖會隨著「開開關關」一直長大；而且同一個 bid 日後被重用時，
+/// 舊的 pid 會殘留在新分頁的歸因裡。
+void ScopeHandshakeForgetBrowser(int browserID);
+
 NS_ASSUME_NONNULL_END
 
 #ifdef __cplusplus

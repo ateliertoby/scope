@@ -24,6 +24,7 @@
 #include <string>
 
 #include "include/cef_app.h"
+#include "include/cef_load_handler.h"
 #include "include/cef_process_message.h"
 #include "include/cef_render_process_handler.h"
 #include "include/cef_values.h"
@@ -93,6 +94,29 @@ bool SendHello(CefRefPtr<CefFrame> frame,
   return true;
 }
 
+class ScopeRenderLoadHandler : public CefLoadHandler {
+ public:
+  /// 載入完成時重送握手。
+  ///
+  /// 為什麼需要重送：C0 實測看到 CEF log 有
+  /// `SendProcessMessage sent to detached frame … will be ignored` ——
+  /// frame 在 context 建立的那一刻可能已經被換掉了，訊息就靜靜消失。
+  /// 載入完成時 main frame 一定還在，是最穩的重送時機。
+  void OnLoadEnd(CefRefPtr<CefBrowser> browser,
+                 CefRefPtr<CefFrame> frame,
+                 int httpStatusCode) override {
+    if (frame == nullptr || !frame->IsMain()) {
+      return;
+    }
+    const bool sent = SendHello(frame, "load-end", frame->GetIdentifier(), true);
+    Append("load-end pid=%d browser=%d sent=%d", static_cast<int>(getpid()),
+           browser != nullptr ? browser->GetIdentifier() : -1, sent ? 1 : 0);
+  }
+
+ private:
+  IMPLEMENT_REFCOUNTING(ScopeRenderLoadHandler);
+};
+
 class ScopeRenderProcessHandler : public CefRenderProcessHandler {
  public:
   /// renderer 進程第一次為某個 browser 建立時的時機。
@@ -136,12 +160,21 @@ class ScopeRenderProcessHandler : public CefRenderProcessHandler {
            isMain ? 1 : 0, identifier.ToString().size(), sent ? 1 : 0);
   }
 
+  /// renderer 側的 load handler。CEF 只在 renderer 進程會問這個。
+  CefRefPtr<CefLoadHandler> GetLoadHandler() override {
+    if (loadHandler_ == nullptr) {
+      loadHandler_ = new ScopeRenderLoadHandler();
+    }
+    return loadHandler_;
+  }
+
   void OnBrowserDestroyed(CefRefPtr<CefBrowser> browser) override {
     Append("destroyed pid=%d browser=%d", static_cast<int>(getpid()),
            browser != nullptr ? browser->GetIdentifier() : -1);
   }
 
  private:
+  CefRefPtr<CefLoadHandler> loadHandler_;
   IMPLEMENT_REFCOUNTING(ScopeRenderProcessHandler);
 };
 

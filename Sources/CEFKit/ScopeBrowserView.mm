@@ -379,6 +379,12 @@ class ScopeClient : public CefClient,
   BOOL _browserCreated;
   BOOL _creating;
   BOOL _closing;
+
+  /// 建立那一刻的 browser id。**不可以在 `OnBeforeClose` 之後才去問** ——
+  /// `ScopeClient::OnBeforeClose` 會先把 `browser_` 設成 null 才回呼這裡，
+  /// 那時 `[self browser]` 已經是 null，id 就變 0（第一版就是這樣，
+  /// 清理碼寫了但永遠不會執行）。
+  NSInteger _identifierOnCreate;
   NSString *_pendingURL;
   NSString *_pageTitle;
   NSString *_pageURL;
@@ -525,6 +531,7 @@ class ScopeClient : public CefClient,
   ScopeBrowserView *keepAlive = self;
   _creating = NO;
   _browserCreated = YES;
+  _identifierOnCreate = [self browserIdentifier];
 
   if (_closing) {
     // 建立途中已經被要求關閉（關分頁／退出）。不要走「就緒」流程，
@@ -721,6 +728,15 @@ class ScopeClient : public CefClient,
   ScopeBrowserView *keepAlive = self;
   _creating = NO;
   _browserCreated = NO;
+
+  // 忘掉這個 browser 的握手映射。用建立時記下的 id，不是現在去問 ——
+  // `OnBeforeClose` 已經把 `browser_` 清成 null 了（見 `_identifierOnCreate`）。
+  // 不做這一步，地圖會隨開關一直長大，日後 bid 重用時會接到錯的分頁。
+  if (_identifierOnCreate != 0) {
+    ScopeHandshakeForgetBrowser((int)_identifierOnCreate);
+    _identifierOnCreate = 0;
+  }
+
   if (_client != nullptr) {
     _client->browser_ = nullptr;
   }
@@ -903,4 +919,16 @@ void ScopeHandshakeReset(void) {
   HandshakeTable().clear();
   g_helloMessages = 0;
   g_helloMismatches = 0;
+}
+
+void ScopeHandshakeRemovePID(int pid) {
+  std::lock_guard<std::mutex> lock(HandshakeMutex());
+  for (auto &entry : HandshakeTable()) {
+    entry.second.erase(pid);
+  }
+}
+
+void ScopeHandshakeForgetBrowser(int browserID) {
+  std::lock_guard<std::mutex> lock(HandshakeMutex());
+  HandshakeTable().erase(browserID);
 }

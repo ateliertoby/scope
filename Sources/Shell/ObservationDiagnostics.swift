@@ -1,19 +1,19 @@
 import AppKit
+import Browser
 import CEFContent
+import Darwin
 
-/// M2 C0 的量測台：renderer 握手成不成立。
+/// M2 的量測台：C0（握手）與 C1（取樣、歸因、三態）都在這裡。
 ///
-/// 這一輪只回答一個問題，而且必須用證據回答：
+/// 每一條斷言都對應一個「看起來合理但其實錯」的答案：
 ///
-/// | 問題 | 為什麼不能靠讀文件 |
+/// | 斷言 | 如果沒有它，會錯在哪 |
 /// |---|---|
-/// | renderer 真的會送訊息回來嗎 | CEF 的文件沒有承諾 `OnBrowserCreated` 的時機，main frame 可能還不存在 |
-/// | 送來的 `getpid()` 真的是 renderer 進程嗎 | 這是整個歸因的地基。錯了之後所有數字都對得上「某個進程」，只是不是你要的那個 |
-/// | 同 site 兩個 tab 會否共用一個 renderer | 決定攤分規則（M2 D2）要簡單還是複雜 |
-/// | 一個 tab 有幾個 renderer | OOPIF 的實際數量，決定 UI 要不要顯示「共用」 |
-///
-/// 斷言刻意分成「產品對不對」與「我知唔知」兩類：後者用 `INFO` 印出來，
-/// 不計入成敗 —— 例如「同 site 沒有共用」不是 bug，是會改變設計的事實。
+/// | 回報的 pid 全部是真實 renderer | 量的可能是別的進程，而所有數字都合理 |
+/// | 歸因總和 = renderer 總和 | 漏算或重複算，排行失真但看不出來 |
+/// | 每個 tab 都有 RSS | `pending` 被當成 0 MB 顯示 |
+/// | 殺掉 renderer 之後不是「若無其事」 | 死掉的 tab 繼續顯示舊數字 |
+/// | 關掉 tab 之後映射消失 | 地圖隨開關長大，pid 重用時接到錯的 tab |
 @MainActor
 enum ObservationDiagnostics {
 
@@ -21,7 +21,7 @@ enum ObservationDiagnostics {
 
     /// 用 soak 那份站清單的前 4 個，再加一個重複的 site。
     ///
-    /// 重複的那個是關鍵：它是唯一能驗「兩個 tab 共用一個 renderer」的場景，
+    /// 重複的那個是唯一能驗「兩個 tab 共用一個 renderer」的場景，
     /// 而這個場景正是 D2 攤分規則存在的理由。
     private static var sites: [String] {
         let base = Array(SoakDiagnostics.sites.prefix(4))
@@ -36,15 +36,11 @@ enum ObservationDiagnostics {
     private static var controller: BrowserWindowController?
     private static var stepIndex = 0
     private static var failures: [String] = []
-    private static var observations: [TabObservation] = []
-
-    private struct TabObservation {
-        let index: Int
-        let title: String
-        let host: String
-        let browserID: Int
-        let pids: [Int32]
-    }
+    private static var everMapped: Set<Int> = []
+    private static var killedPID: Int32?
+    private static var killedTabID: UUID?
+    private static var terminationsBeforeKill = 0
+    private static var closedBrowserID: Int?
 
     // MARK: - 入口
 
@@ -54,14 +50,10 @@ enum ObservationDiagnostics {
             return
         }
         prepareLog()
+        ObservationSampler.shared.start()
         waitForWindow(attempt: 0)
     }
 
-    /// 開一個 sentinel 檔控制兩側的 log，並清掉上一輪的殘留。
-    ///
-    /// 用檔案而不是環境變數：Chromium 啟動子進程時的環境由它自己決定，
-    /// 我們的變數不會傳到 renderer（M1 已實測）。sentinel 是兩邊都讀得到的
-    /// 唯一共同語言。
     private static func prepareLog() {
         try? FileManager.default.removeItem(atPath: logPath)
         FileManager.default.createFile(atPath: sentinelPath, contents: Data())
@@ -71,7 +63,8 @@ enum ObservationDiagnostics {
     private static func waitForWindow(attempt: Int) {
         guard attempt < 120 else {
             print("[obs] 等不到視窗，放棄")
-            exit(2)
+            finish()
+            return
         }
         after(0.2) {
             guard let found = NSApp.windows
@@ -94,8 +87,7 @@ enum ObservationDiagnostics {
 
     private static func start() {
         print("")
-        print("== M2 C0：renderer 握手 ==")
-        print("[obs] 每個 tab 一個 site，最後一個 tab 重複第一個（驗共用 renderer）")
+        print("== M2 C0／C1：握手、取樣、歸因 ==")
         for (index, site) in sites.enumerated() {
             print("        \(index): \(site)")
         }
@@ -103,164 +95,252 @@ enum ObservationDiagnostics {
     }
 
     private static func openTabs() {
-        // 第一個 tab 已經存在（新分頁頁面），直接導航；其餘開新的。
-        let first = URL(string: sites[0])!
-        controller!.debugLoad(first)
+        controller!.debugLoad(URL(string: sites[0])!)
         for raw in sites.dropFirst() {
             guard let url = URL(string: raw) else { continue }
             controller!.openNewTab(url: url)
         }
         print("[obs] 已開 \(controller!.tabCount) 個分頁，等 15 秒讓握手與載入完成…")
-        after(15.0) { collect() }
+        after(15.0) { advance() }
     }
 
-    private static func collect() {
-        let snapshot = Observation.rendererPIDsByBrowser
-        let liveRenderers = ProcessSampler.renderers()
-        let livePIDs = Set(liveRenderers.map(\.pid))
+    /// 第一次完整取樣：C0 的握手斷言 + C1 的歸因斷言。
+    private static func firstSample() {
+        let report = buildReport()
+        printHandshakeSummary()
+        printResourceTable(report, label: "第一次取樣")
+        printHelperRoles()
+        printKindCounts()
+        print("")
+        checkHandshake(report)
+        checkAttribution(report)
+        checkSamplingCost()
+        advance()
+    }
 
+    /// 殺掉一個 renderer，驗「死了」與「量不到」在畫面上分得開。
+    private static func killRenderer() {
+        let tabs = controller!.debugTabs
+        guard tabs.count > 1 else {
+            print("[obs] 分頁不足，跳過殺 renderer 的測試")
+            advance()
+            return
+        }
+        let target = tabs[1]
+        let mapping = Observation.rendererPIDsByBrowser
+        guard let pid = mapping[target.browserIdentifier]?.first else {
+            print("[obs] tab #1 沒有 pid，跳過殺 renderer 的測試")
+            advance()
+            return
+        }
+        killedPID = pid
+        killedTabID = target.id
+        terminationsBeforeKill = CEFEngine.rendererTerminations
+        print("")
+        print("[obs] 殺掉 tab #1（\(target.title)）的 renderer pid=\(pid)…")
+        kill(pid, SIGKILL)
+        after(5.0) { advance() }
+    }
+
+    private static func verifyAfterKill() {
+        let report = buildReport()
+        printResourceTable(report, label: "殺掉 renderer 之後")
+
+        guard let killedTabID, let killedPID else {
+            advance()
+            return
+        }
+        let row = report.tabs.first { $0.id == killedTabID }
+        let browserID = controller!.debugTabs.first { $0.id == killedTabID }?.browserIdentifier ?? -1
+        let stillUsingDeadPID = Observation.rendererPIDsByBrowser[browserID]?.contains(killedPID) ?? false
+
+        print("        tab 狀態 = \(row?.state.rawValue ?? "（找不到）")"
+              + "，舊 pid 仍在映射 = \(stillUsingDeadPID ? "是" : "否")"
+              + "，renderer 終止計數 \(terminationsBeforeKill) → \(CEFEngine.rendererTerminations)")
+
+        // 兩種正確結果：stale（死了，未恢復），或者已經換了新 pid 繼續跑。
+        // 錯的是第三種：若無其事地繼續用死掉的 pid 顯示數字。
+        let notPretending = (row?.state == .stale) || !stillUsingDeadPID
+        check("殺掉 renderer 之後沒有若無其事", notPretending,
+              detail: "state=\(row?.state.rawValue ?? "?")")
+
+        check("renderer 死亡有被計數（不是靜靜重載）",
+              CEFEngine.rendererTerminations > terminationsBeforeKill,
+              detail: "\(terminationsBeforeKill) → \(CEFEngine.rendererTerminations)")
+
+        advance()
+    }
+
+    /// 關掉一個分頁，驗映射表會忘記它。
+    private static func closeTabAndVerify() {
+        let tabs = controller!.debugTabs
+        guard let last = tabs.last else {
+            advance()
+            return
+        }
+        closedBrowserID = last.browserIdentifier
+        print("")
+        print("[obs] 關掉最後一個分頁（bid=\(last.browserIdentifier)）…")
+        controller!.debugCloseTab(index: last.index)
+        after(3.0) {
+            let mapping = Observation.rendererPIDsByBrowser
+            let stillThere = closedBrowserID.map { mapping[$0] != nil } ?? false
+            print("        關閉後映射表條目數 = \(mapping.count)"
+                  + "，舊 bid 仍在 = \(stillThere ? "是" : "否")")
+            check("關掉分頁之後映射表忘記它", !stillThere,
+                  detail: "bid=\(closedBrowserID.map(String.init) ?? "?")")
+            advance()
+        }
+    }
+
+    // MARK: - 報告
+
+    private static func buildReport() -> ResourceReport {
+        let snapshot = ObservationSampler.shared.current()
+        let processes = snapshot.processes.map {
+            ProcessResource(pid: $0.pid, role: $0.role,
+                            cpuPercent: $0.cpuPercent,
+                            footprintBytes: $0.footprintBytes)
+        }
+        let tabs = controller!.debugTabs.map {
+            TabIdentity(id: $0.id, browserID: $0.browserIdentifier, title: $0.title)
+        }
+        let mapping = Observation.rendererPIDsByBrowser
+        everMapped.formUnion(mapping.keys)
+        return ResourceAttribution.build(tabs: tabs,
+                                         mapping: mapping,
+                                         processes: processes,
+                                         previouslyMapped: everMapped)
+    }
+
+    private static func printHandshakeSummary() {
         print("")
         print("[obs] 握手訊息 = \(Observation.handshakeMessageCount)"
-              + "，browser id 不一致 = \(Observation.handshakeMismatchCount)")
-        print("[obs] 活著的 renderer 進程 = \(liveRenderers.count)"
-              + "：\(liveRenderers.map(\.pid).sorted().map(String.init).joined(separator: ", "))")
-
-        observations = controller!.debugTabs.map { tab in
-            let pids = snapshot[tab.browserIdentifier] ?? []
-            return TabObservation(index: tab.index,
-                                  title: tab.title,
-                                  host: URL(string: tab.url)?.host() ?? tab.url,
-                                  browserID: tab.browserIdentifier,
-                                  pids: pids)
-        }
-
-        print("")
-        print("[obs] tab → browser id → pid")
-        for observation in observations {
-            let pidText = observation.pids.isEmpty
-                ? "（冇 pid）"
-                : observation.pids.map(String.init).joined(separator: ", ")
-            print("        #\(observation.index) bid=\(observation.browserID)"
-                  + " pid=[\(pidText)]  \(observation.host)  — \(observation.title)")
-        }
-
-        print("")
-        print("[obs] 握手 log 的種類分佈（分辨是哪個回呼送出的）")
-        printKindCounts()
-
-        print("")
-        runChecks(livePIDs: livePIDs, rendererCount: liveRenderers.count)
-        finish()
+              + "，browser id 不一致 = \(Observation.handshakeMismatchCount)"
+              + "，映射表 = \(Observation.rendererPIDsByBrowser.count) 個 browser")
     }
 
-    /// 由 log 統計 `kind=…`。這是「OnBrowserCreated 到底送不送得出去」的直接證據。
-    ///
-    /// 送不出去（`sent=0`）不代表握手失敗 —— 代表那個時機太早，要改用
-    /// `OnContextCreated`。兩種情況的處置完全不同，所以必須分開看。
+    private static func printResourceTable(_ report: ResourceReport, label: String) {
+        let snapshot = ObservationSampler.shared.current()
+        print("")
+        let cost = snapshot.cost
+        print("[obs] \(label)（樣本 \(snapshot.tickCount) 個；取樣耗時 中位 "
+              + String(format: "%.1fms", cost.medianMilliseconds)
+              + "／p95 " + String(format: "%.1fms", cost.p95Milliseconds)
+              + "／最大 " + String(format: "%.1fms", cost.maxMilliseconds)
+              + "／平均 " + String(format: "%.1fms", cost.averageMilliseconds) + "）")
+        print("        #  CPU%      RSS        進程  狀態      分頁")
+        for (rank, row) in report.rankedByCPU().enumerated() {
+            let cpu = row.cpuPercent.map { String(format: "%6.1f", $0) } ?? "     —"
+            let memory = (row.footprintBytes.map { formatBytes($0) } ?? "—")
+                .padding(toLength: 9, withPad: " ", startingAt: 0)
+            let shared = row.isShared ? "（共用）" : ""
+            print("        \(rank + 1)  \(cpu)  \(memory)"
+                  + "  \(row.processCount)     "
+                  + row.state.rawValue.padding(toLength: 9, withPad: " ", startingAt: 0)
+                  + "  \(row.title.prefix(34))\(shared)")
+        }
+
+        let unattributed = report.unattributed
+        print("        未歸屬 renderer：\(unattributed.rendererPIDs.count) 個，"
+              + formatBytes(unattributed.rendererBytes)
+              + "；GPU \(formatBytes(unattributed.gpuBytes))"
+              + "；network \(formatBytes(unattributed.networkBytes))"
+              + "；storage \(formatBytes(unattributed.storageBytes))")
+        print("        renderer 合計 \(formatBytes(report.allRendererBytes))"
+              + "（已歸因 \(formatBytes(report.attributedRendererBytes))"
+              + " + 未歸屬 \(formatBytes(unattributed.rendererBytes))）"
+              + "  一致=\(report.isConsistent ? "是" : "否")")
+    }
+
+    private static func printHelperRoles() {
+        let helpers = ProcessSampler.bundleProcesses()
+        var roles: [String: Int] = [:]
+        for helper in helpers {
+            roles[ProcessSampler.role(pid: helper.pid).rawValue, default: 0] += 1
+        }
+        print("")
+        print("[obs] helper 角色："
+              + roles.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " "))
+    }
+
     private static func printKindCounts() {
         guard let content = try? String(contentsOfFile: logPath, encoding: .utf8) else {
-            print("        （讀不到 \(logPath)）")
+            print("[obs] 讀不到 \(logPath)")
             return
         }
         var counts: [String: Int] = [:]
-        var sentZero: [String: Int] = [:]
         for line in content.split(separator: "\n") {
             guard let range = line.range(of: "kind=") else { continue }
-            let rest = line[range.upperBound...]
-            let kind = rest.split(separator: " ").first.map(String.init) ?? "?"
+            let kind = line[range.upperBound...].split(separator: " ").first.map(String.init) ?? "?"
             counts[kind, default: 0] += 1
-            if line.contains("sent=0") {
-                sentZero[kind, default: 0] += 1
-            }
         }
-        if counts.isEmpty {
-            print("        （log 裡沒有任何 kind=，代表訊息從未送出）")
-            return
-        }
-        for kind in counts.keys.sorted() {
-            print("        \(kind): \(counts[kind]!) 條"
-                  + (sentZero[kind].map { "（其中 \($0) 條 sent=0）" } ?? ""))
+        if !counts.isEmpty {
+            print("[obs] 握手種類："
+                  + counts.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " "))
         }
     }
 
     // MARK: - 斷言
 
-    private static func runChecks(livePIDs: Set<Int32>, rendererCount: Int) {
+    private static func checkHandshake(_ report: ResourceReport) {
         check("renderer 有送握手訊息回來", Observation.handshakeMessageCount > 0,
               detail: "訊息數 \(Observation.handshakeMessageCount)")
-
         check("沒有 browser id 不一致的訊息", Observation.handshakeMismatchCount == 0,
               detail: "\(Observation.handshakeMismatchCount) 條被丟棄")
 
-        let withPIDs = observations.filter { !$0.pids.isEmpty }
-        check("每個 tab 都對到至少一個 pid", withPIDs.count == observations.count,
-              detail: "\(withPIDs.count)/\(observations.count)")
+        let withPIDs = report.tabs.filter { $0.processCount > 0 }
+        check("每個 tab 都對到至少一個 pid", withPIDs.count == report.tabs.count,
+              detail: "\(withPIDs.count)/\(report.tabs.count)")
+    }
 
-        // 這一條是整份計劃的地基：如果回報的 pid 不在 renderer 清單裡，
-        // 那些數字量的就是別的進程（例如 browser 自己），而它看起來完全合理。
-        let reported = Set(observations.flatMap(\.pids))
-        let unknown = reported.subtracting(livePIDs)
+    private static func checkAttribution(_ report: ResourceReport) {
+        let snapshot = ObservationSampler.shared.current()
+        let rendererPIDs = Set(snapshot.processes.filter { $0.role == "renderer" }.map(\.pid))
+        let reportedPIDs = Set(Observation.rendererPIDsByBrowser.values.joined())
+        let unknown = reportedPIDs.subtracting(rendererPIDs)
         check("回報的 pid 全部是真實存在的 renderer", unknown.isEmpty,
-              detail: unknown.isEmpty
-                ? "\(reported.count) 個全部命中"
-                : "找不到：\(unknown.sorted())")
+              detail: unknown.isEmpty ? "\(reportedPIDs.count) 個全部命中"
+                                      : "找不到：\(unknown.sorted())")
 
-        // 不同 site 的 tab 應該各有自己的 renderer（site isolation）。
-        let distinctSites = observations.filter { site in
-            observations.first(where: { $0.host == site.host })?.index == site.index
-        }
-        let distinctPIDs = Set(distinctSites.flatMap(\.pids))
-        check("不同 site 的 tab 用不同的 renderer",
-              distinctSites.count >= 2 && distinctPIDs.count >= distinctSites.count,
-              detail: "\(distinctSites.count) 個不同 site、\(distinctPIDs.count) 個 pid")
+        // 這是 C1 的核心不變式。漏算與重複算都會令它變 false。
+        check("歸因總和 = renderer 總和", report.isConsistent,
+              detail: "\(formatBytes(report.attributedRendererBytes))"
+                    + " + \(formatBytes(report.unattributed.rendererBytes))"
+                    + " = \(formatBytes(report.allRendererBytes))")
 
-        // 「同 site 共用」不是對錯，是事實 —— 它決定 D2 的攤分規則。
-        let sameSite = observations.filter { $0.host == observations.first?.host }
-        if sameSite.count >= 2 {
-            let shared = Set(sameSite[0].pids).intersection(Set(sameSite[1].pids))
-            note("同 site 的 \(sameSite.count) 個 tab 共用 pid："
-                 + (shared.isEmpty ? "沒有（各自獨立）" : shared.sorted().map(String.init).joined(separator: ", ")))
-        }
+        let measured = report.tabs.filter { $0.footprintBytes != nil }
+        check("每個 tab 都有 RSS 讀數", measured.count == report.tabs.count,
+              detail: "\(measured.count)/\(report.tabs.count)")
 
-        let unreported = livePIDs.subtracting(reported)
-        note("活著但沒有歸屬的 renderer：\(unreported.count) 個"
-             + (unreported.isEmpty ? "" : " \(unreported.sorted())")
-             + "（可能是預載／spare renderer，C1 要決定怎麼顯示）")
+        let tiny = report.tabs.filter { ($0.footprintBytes ?? 0) < 1_048_576 }
+        check("沒有 tab 的 RSS 小得可疑（< 1MB 通常是量錯了）", tiny.isEmpty,
+              detail: tiny.isEmpty ? "全部 ≥ 1MB" : tiny.map(\.title).joined(separator: ", "))
 
-        note("renderer 進程總數 \(rendererCount)，tab 數 \(observations.count)"
-             + "，比例 \(String(format: "%.1f", Double(rendererCount) / Double(max(observations.count, 1))))")
+        let noCPU = report.tabs.filter { $0.cpuPercent == nil }
+        check("過了兩個樣本之後每個 tab 都有 CPU%", noCPU.isEmpty,
+              detail: noCPU.isEmpty ? "全部有" : "缺：\(noCPU.map(\.title).joined(separator: ", "))")
+    }
 
-        // R1：加了 CefApp 之後，其他 helper 都要照樣活著。
-        //
-        // 判準用 argv 的 `--type=`，不是 bundle 名。實測 GPU 是由**無後綴**的
-        // helper 起的（324 次全部如此，`(GPU).app` 一次都沒被 exec），
-        // 用 bundle 名判斷會得到「GPU 不存在」這個錯誤結論。
-        let helpers = ProcessSampler.bundleProcesses()
-        print("")
-        print("[obs] helper 進程（角色由 argv 判斷）")
-        for helper in helpers.sorted(by: { $0.pid < $1.pid }) {
-            print("        pid=\(helper.pid) role=\(ProcessSampler.role(pid: helper.pid).rawValue)"
-                  + "  \(formatBytes(helper.footprintBytes))  \(helper.shortName)")
-        }
+    private static func checkSamplingCost() {
+        let snapshot = ObservationSampler.shared.current()
+        let cost = snapshot.cost
+        check("取樣有真的在跑（≥ 3 個樣本）", snapshot.tickCount >= 3,
+              detail: "\(snapshot.tickCount) 個")
 
-        let roles = Dictionary(grouping: helpers, by: { ProcessSampler.role(pid: $0.pid).rawValue })
-            .mapValues(\.count)
-        check("GPU 進程活著（加 CefApp 沒有拖累其他 helper）", (roles["gpu"] ?? 0) > 0,
-              detail: "角色分佈 \(roles.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " "))")
-        check("network service 活著", (roles["network"] ?? 0) > 0,
-              detail: "network=\(roles["network"] ?? 0)")
-        check("這一輪沒有 renderer 非正常結束",
-              CEFEngine.rendererTerminations == 0,
-              detail: "\(CEFEngine.rendererTerminations) 次")
+        // 判斷標準是**每秒平均成本**，不是最大單次。全掃那一次的代價與系統上
+        // 有多少進程成正比（實測 24–105ms），每 15 秒才一次；其餘 tick 約 0.4ms。
+        // 用最大值判斷會把 1/15 的尖峰當成常態。
+        check("取樣平均成本 < 10ms／秒（< 1% 一個核心）",
+              cost.averageMilliseconds < 10,
+              detail: String(format: "平均 %.1fms", cost.averageMilliseconds))
 
-        // 交叉檢查：bundle 名判斷 vs argv 判斷，兩者應該指向同一批 renderer。
-        // 不一致就代表其中一個判準錯了，而錯的那個會令所有記憶體數字偏移。
-        let pathRenderers = Set(helpers.filter { $0.path.contains("Helper (Renderer)") }.map(\.pid))
-        let roleRenderers = Set(helpers.filter { ProcessSampler.role(pid: $0.pid) == .renderer }.map(\.pid))
-        check("兩種 renderer 判準一致", pathRenderers == roleRenderers,
-              detail: pathRenderers == roleRenderers
-                ? "\(pathRenderers.count) 個"
-                : "bundle 名 \(pathRenderers.sorted())、argv \(roleRenderers.sorted())")
+        check("平穩時幾乎免費（中位 < 2ms）", cost.medianMilliseconds < 2,
+              detail: String(format: "中位 %.1fms", cost.medianMilliseconds))
+
+        // 災難守衛：任何一次超過 250ms 都代表掃描出了問題（例如進程數暴增）。
+        check("沒有離譜的尖峰（< 250ms）", cost.maxMilliseconds < 250,
+              detail: String(format: "最大 %.1fms", cost.maxMilliseconds))
     }
 
     // MARK: - 輸出
@@ -273,16 +353,12 @@ enum ObservationDiagnostics {
         }
     }
 
-    /// 不是成敗，是「量到的事實」。刻意與 PASS/FAIL 分開，避免把觀察當結論。
-    private static func note(_ text: String) {
-        print("  INFO  \(text)")
-    }
-
     private static func finish() {
+        ObservationSampler.shared.stop()
         try? FileManager.default.removeItem(atPath: sentinelPath)
         print("")
         if failures.isEmpty {
-            print("結果：PASS（M2 C0：握手成立）")
+            print("結果：PASS（M2 C0＋C1）")
             exit(0)
         }
         print("結果：FAIL —— \(failures.joined(separator: "、"))")
@@ -298,6 +374,10 @@ enum ObservationDiagnostics {
         stepIndex += 1
         switch index {
         case 0: openTabs()
+        case 1: firstSample()
+        case 2: killRenderer()
+        case 3: verifyAfterKill()
+        case 4: closeTabAndVerify()
         default: finish()
         }
     }

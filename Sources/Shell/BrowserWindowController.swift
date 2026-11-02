@@ -508,6 +508,7 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
 
     /// 診斷用：所有分頁的狀態快照（soak 的報告要用）。
     struct DebugTabInfo {
+        let id: UUID
         let index: Int
         let title: String
         let url: String
@@ -519,7 +520,8 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
 
     var debugTabs: [DebugTabInfo] {
         store.tabs.enumerated().map { index, tab in
-            DebugTabInfo(index: index,
+            DebugTabInfo(id: tab.id,
+                         index: index,
                          title: tab.title,
                          url: tab.url.absoluteString,
                          isLoading: tab.isLoading,
