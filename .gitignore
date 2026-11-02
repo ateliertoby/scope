@@ -1,0 +1,12 @@
+.build/
+build/
+.swiftpm/
+cef/
+DerivedData/
+.workbuddy/
+.DS_Store
+*.xcuserstate
+vendor/
+
+# 診斷時 CEF 寫出來的 console dump（不是原始碼）
+console.log

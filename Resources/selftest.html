@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>輸入測試</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { color-scheme: light dark; --fg: #1d1d1f; --muted: #86868b; --line: rgba(0,0,0,0.12); }
+  @media (prefers-color-scheme: dark) {
+    :root { --fg: #f5f5f7; --muted: #8e8e93; --line: rgba(255,255,255,0.16); }
+  }
+  * { box-sizing: border-box; }
+  body {
+    font: 14px/1.6 -apple-system, "PingFang TC", sans-serif;
+    color: var(--fg);
+    margin: 0;
+    padding: 40px;
+    min-height: 3000px;   /* 要夠長，滾輪才有東西可滾 */
+  }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  p.hint { color: var(--muted); font-size: 12px; margin: 0 0 24px; }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 16px 0 4px; }
+  textarea, input {
+    width: 420px;
+    font: 14px/1.5 -apple-system, "PingFang TC", sans-serif;
+    color: var(--fg);
+    background: transparent;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 8px;
+  }
+  textarea { height: 96px; }
+  #lnk { display: inline-block; margin-top: 24px; color: #0a84ff; }
+  #jumped { margin-top: 1400px; }
+  .marker { color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+  <h1>輸入測試頁</h1>
+  <p class="hint">這一頁只用於 C2 驗證：焦點、鍵盤、IME、點擊、滾輪。</p>
+
+  <label for="ta">多行輸入（IME 用這裡）</label>
+  <textarea id="ta" placeholder="在這裡打中文…"></textarea>
+
+  <label for="single">單行輸入</label>
+  <input id="single" type="text" placeholder="single line">
+
+  <a id="lnk" href="#jumped">跳到頁尾（驗證點擊）</a>
+
+  <div id="jumped">
+    <p class="marker">頁尾。如果你是由上面的連結跳過來，代表點擊與錨點導航都正常。</p>
+    <p class="marker">這一段距離頂部約 1400px，滾輪測試的目標就是滾到這裡。</p>
+  </div>
+</body>
+</html>

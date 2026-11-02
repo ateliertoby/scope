@@ -1,0 +1,762 @@
+#import "ScopeCEF.h"
+
+#include "include/cef_browser.h"
+#include "include/cef_client.h"
+#include "include/cef_display_handler.h"
+#include "include/cef_focus_handler.h"
+#include "include/cef_life_span_handler.h"
+#include "include/cef_load_handler.h"
+#include "include/cef_request_handler.h"
+#include "include/cef_string_visitor.h"
+#include "include/wrapper/cef_helpers.h"
+
+#include <atomic>
+#include <string>
+
+/// renderer 非正常結束的累計次數。定義在 `ScopeEngine.mm`，兩個檔共用。
+extern std::atomic<int> g_rendererTerminations;
+
+// MARK: - 小工具
+
+static NSString *NSStringFromCef(const CefString &value) {
+  if (value.empty()) {
+    return @"";
+  }
+  const std::string utf8 = value.ToString();
+  NSString *result = [NSString stringWithUTF8String:utf8.c_str()];
+  // 頁面可以送出任意 bytes；無效的 UTF-8 會回 nil，不要讓它變成 nil 傳出去。
+  return result != nil ? result : @"";
+}
+
+/// 把 CEF 的錯誤碼翻譯成人看得懂的一行。
+///
+/// `ERR_ABORTED`（-3）不是錯誤：使用者按了停止、或換頁導致舊的請求被取消，
+/// 都會收到它。把它當成失敗上報，會令每個正常導航都閃一次錯誤。
+static BOOL IsBenignLoadError(int errorCode) {
+  return errorCode == -3 /* ERR_ABORTED */;
+}
+
+/// `SCOPE_CEF_TRACE=1` 時把建立流程印到 stderr。
+///
+/// 這條路徑的失敗模式很差：`CreateBrowser` 不會報錯，`OnAfterCreated` 也不會
+/// 來，唯一看到的現象就是「沒有 browser」。所以留一條可以開的痕跡。
+static BOOL TraceEnabled() {
+  static BOOL enabled = NO;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    const char *value = getenv("SCOPE_CEF_TRACE");
+    enabled = value != nullptr && strcmp(value, "0") != 0;
+  });
+  return enabled;
+}
+
+#define SCOPETRACE(...)                       \
+  do {                                        \
+    if (TraceEnabled()) {                     \
+      fprintf(stderr, "[cef-trace] " __VA_ARGS__); \
+      fprintf(stderr, "\n");                  \
+    }                                         \
+  } while (0)
+
+// MARK: - view 的內部介面
+//
+// 必須放在 ScopeClient 之前：client 會在 CEF 的回呼裡直接叫這些方法。
+
+@interface ScopeBrowserView ()
+- (void)cefDidCreateBrowser;
+- (void)cefDidCloseBrowser;
+- (void)cefDidStartLoading;
+- (void)cefDidFinishLoading;
+- (void)cefDidChangeTitle:(NSString *)title;
+- (void)cefDidChangeURL:(NSString *)url;
+- (void)cefDidFailLoadWithMessage:(NSString *)message;
+- (void)cefRendererTerminatedWithStatus:(NSInteger)status
+                              errorCode:(NSInteger)errorCode
+                                message:(NSString *)message;
+- (CefRefPtr<CefBrowser>)browser;
+- (void)scheduleViewTeardown;
+/// `console.log('SCOPE:<token>:<payload>')` 的回程。
+- (void)cefProbeResult:(NSString *)message;
+/// CEF 要求焦點（`OnSetFocus`）。由 client 呼叫。
+- (void)cefRequestsFocus;
+@end
+
+// MARK: - Client（CefClient + 四個 handler）
+
+/// 一個 browser 一個 client。
+///
+/// 只持有 view 的 weak 引用：瀏覽器的生命週期由 CEF 決定，而 view 的生命週期
+/// 由 Swift 的 `CEFSurface` 決定。任何一方先消失都不應該讓另一方變成野指針。
+class ScopeClient : public CefClient,
+                    public CefLifeSpanHandler,
+                    public CefLoadHandler,
+                    public CefDisplayHandler,
+                    public CefFocusHandler,
+                    public CefRequestHandler {
+ public:
+  explicit ScopeClient(ScopeBrowserView *view) : view_(view) {}
+
+  CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
+  CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
+  CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
+  CefRefPtr<CefFocusHandler> GetFocusHandler() override { return this; }
+  CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
+
+  // --- CefRequestHandler ---
+
+  void OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser,
+                                 TerminationStatus status,
+                                 int error_code,
+                                 const CefString &error_string) override {
+    CEF_REQUIRE_UI_THREAD();
+    // 這是唯一能知道「renderer 靜靜死了」的地方。不做任何處理的話，CEF 會顯示
+    // 「Aw, Snap!」或自動重載，主進程一切正常 —— 長時間 soak 就會得出
+    // 「30 分鐘無 crash」這個錯結論。計數器是 monotonic 的，供外部斷言。
+    const int total = ++g_rendererTerminations;
+    SCOPETRACE("Renderer 非正常結束 status=%d error=%d（累計 %d）：%s",
+               (int)status, error_code, total, error_string.ToString().c_str());
+    [view_ cefRendererTerminatedWithStatus:(NSInteger)status
+                                 errorCode:(NSInteger)error_code
+                                   message:NSStringFromCef(error_string)];
+  }
+
+  // --- CefLifeSpanHandler ---
+
+  void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
+    CEF_REQUIRE_UI_THREAD();
+    browser_ = browser;
+    [view_ cefDidCreateBrowser];
+  }
+
+  void OnLoadEnd(CefRefPtr<CefBrowser> browser,
+                 CefRefPtr<CefFrame> frame,
+                 int httpStatusCode) override {
+    CEF_REQUIRE_UI_THREAD();
+    const bool isMain = frame && frame->IsMain();
+    SCOPETRACE("OnLoadEnd main=%s status=%d", isMain ? "Y" : "N", httpStatusCode);
+    if (isMain) {
+      [view_ cefDidFinishLoading];
+    }
+  }
+
+  void OnBeforeClose(CefRefPtr<CefBrowser> browser) override {
+    CEF_REQUIRE_UI_THREAD();
+    SCOPETRACE("OnBeforeClose");
+    browser_ = nullptr;
+    [view_ cefDidCloseBrowser];
+  }
+
+  bool DoClose(CefRefPtr<CefBrowser> browser) override {
+    CEF_REQUIRE_UI_THREAD();
+    SCOPETRACE("DoClose → 由我們自己拆視圖（回傳 true）");
+    // **一定要回傳 true。**
+    //
+    // 回傳 false 等於叫 CEF 走標準流程，而 CEF 的標準流程是對 browser 的
+    // 頂層父視窗發 `performClose:`（`cef_life_span_handler.h` 的原文寫明）。
+    // 我們的父視窗就是整個 app 的主視窗 —— 於是「關一個分頁」變成
+    // 「關掉主視窗」，AppKit 再判定「最後一個視窗已關閉」而結束 app。
+    // 症狀：關分頁後 app 直接消失，而且**沒有 crash report**（因為不是 crash）。
+    //
+    // 回傳 true 之後，我們有責任盡快拆掉 browser 的視圖（見
+    // `scheduleViewTeardown`）；不拆的話 browser 會停在半關閉狀態，
+    // `OnBeforeClose` 永遠不來。
+    [view_ scheduleViewTeardown];
+    return true;
+  }
+
+  // --- CefLoadHandler ---
+
+  void OnLoadStart(CefRefPtr<CefBrowser> browser,
+                   CefRefPtr<CefFrame> frame,
+                   TransitionType transition_type) override {
+    CEF_REQUIRE_UI_THREAD();
+    if (frame && frame->IsMain()) {
+      [view_ cefDidStartLoading];
+    }
+  }
+
+  void OnLoadError(CefRefPtr<CefBrowser> browser,
+                   CefRefPtr<CefFrame> frame,
+                   ErrorCode errorCode,
+                   const CefString &errorText,
+                   const CefString &failedUrl) override {
+    CEF_REQUIRE_UI_THREAD();
+    if (frame == nullptr || !frame->IsMain()) {
+      return;
+    }
+    if (IsBenignLoadError(errorCode)) {
+      return;
+    }
+    NSString *message =
+        [NSString stringWithFormat:@"%@（%d）%@",
+                                   NSStringFromCef(errorText),
+                                   static_cast<int>(errorCode),
+                                   NSStringFromCef(failedUrl)];
+    [view_ cefDidFailLoadWithMessage:message];
+  }
+
+  // --- CefDisplayHandler ---
+
+  void OnTitleChange(CefRefPtr<CefBrowser> browser,
+                     const CefString &title) override {
+    CEF_REQUIRE_UI_THREAD();
+    [view_ cefDidChangeTitle:NSStringFromCef(title)];
+  }
+
+  void OnAddressChange(CefRefPtr<CefBrowser> browser,
+                       CefRefPtr<CefFrame> frame,
+                       const CefString &url) override {
+    CEF_REQUIRE_UI_THREAD();
+    if (frame && frame->IsMain()) {
+      [view_ cefDidChangeURL:NSStringFromCef(url)];
+    }
+  }
+
+  bool OnConsoleMessage(CefRefPtr<CefBrowser> browser,
+                        cef_log_severity_t level,
+                        const CefString &message,
+                        const CefString &source,
+                        int line) override {
+    CEF_REQUIRE_UI_THREAD();
+    NSString *text = NSStringFromCef(message);
+    // `SCOPE:` 前綴是我們自己的回程通道（見 probeJavaScript:）。
+    // 認領了它就要回 true，否則 CEF 會把它當一般 console 訊息再寫一次 log。
+    if ([text hasPrefix:@"SCOPE:"]) {
+      [view_ cefProbeResult:text];
+      return true;
+    }
+    return false;
+  }
+
+  // --- CefFocusHandler ---
+
+  /// 頁面要求焦點（例如使用者在元素之間 Tab、或 JS 呼叫 `element.focus()`）。
+  ///
+  /// 一定要回 false：true 代表「取消」這次焦點請求。真正的 AppKit 動作
+  /// （把 first responder 交給 CEF 的 view）在 `cefRequestsFocus` 裡做。
+  bool OnSetFocus(CefRefPtr<CefBrowser> browser, FocusSource source) override {
+    CEF_REQUIRE_UI_THREAD();
+    SCOPETRACE("OnSetFocus source=%d", static_cast<int>(source));
+    [view_ cefRequestsFocus];
+    return false;
+  }
+
+  void OnGotFocus(CefRefPtr<CefBrowser> browser) override {
+    CEF_REQUIRE_UI_THREAD();
+    SCOPETRACE("OnGotFocus");
+  }
+
+  /// 頁面把焦點交出去（在最後一個元素再按 Tab）。
+  ///
+  /// C2 只記錄，不搬焦點：把焦點移到分頁條需要一條完整的鍵盤導航路徑，
+  /// 那是 M1.5（Tab 循環）的事。現在搬反而會令使用者「按 Tab 就跳出網頁」。
+  void OnTakeFocus(CefRefPtr<CefBrowser> browser, bool next) override {
+    CEF_REQUIRE_UI_THREAD();
+    SCOPETRACE("OnTakeFocus next=%d", next ? 1 : 0);
+  }
+
+  // 由 view 讀取。CEF 的文件要求關閉之後清空所有引用，見 OnBeforeClose。
+  CefRefPtr<CefBrowser> browser_;
+
+ private:
+  __weak ScopeBrowserView *view_;
+
+  IMPLEMENT_REFCOUNTING(ScopeClient);
+};
+
+// MARK: - view 的實作
+
+@implementation ScopeBrowserView {
+  CefRefPtr<ScopeClient> _client;
+  BOOL _browserCreated;
+  BOOL _creating;
+  BOOL _closing;
+  NSString *_pendingURL;
+  NSString *_pageTitle;
+  NSString *_pageURL;
+
+  /// 有人在 browser 建立之前就要了焦點。`OnAfterCreated` 之後補做。
+  BOOL _pendingFocus;
+
+  /// 診斷查詢的回程：`console.log('SCOPE:<token>:<payload>')`。
+  NSInteger _probeToken;
+  NSMutableDictionary<NSNumber *, void (^)(NSString *)> *_probeCallbacks;
+}
+
+- (instancetype)initWithFrame:(NSRect)frameRect {
+  self = [super initWithFrame:frameRect];
+  if (self) {
+    // 這個 view 只是 CEF 視圖的容器。明確 layer-backed 是為了跟
+    // ContentContainerView（wantsLayer = YES）一致 —— M0 的 z-order 教訓：
+    // layer-backed 與非 layer-backed 混在同一棵樹，會出現「frame 正確但
+    // 完全不繪製」的鬼故事。
+    self.wantsLayer = YES;
+    self.autoresizesSubviews = YES;
+    _probeCallbacks = [NSMutableDictionary dictionary];
+  }
+  return self;
+}
+
+- (void)dealloc {
+  // 正常流程是 surface 先呼叫 closeBrowser，等 OnBeforeClose 之後才放手。
+  // 走到這裡還帶著活著的 browser，代表有人漏了那一步 —— 這樣 CEF 之後會
+  // 用一個已銷毀的 client 回呼。所以補救一次，並且只在引擎還活著時碰 CEF
+  // （app 結束時 CefShutdown 已經跑過，那時碰任何 CEF 物件都會 crash）。
+  if (_client != nullptr) {
+    CefRefPtr<CefBrowser> browser = _client->browser_;
+    if (browser != nullptr && [ScopeEngine isRunning]) {
+      browser->GetHost()->CloseBrowser(true);
+    }
+    _client->browser_ = nullptr;
+    _client = nullptr;
+  }
+}
+
+- (BOOL)acceptsFirstResponder {
+  return YES;
+}
+
+- (BOOL)isBrowserCreated {
+  return _browserCreated;
+}
+
+- (NSString *)pageTitle {
+  return _pageTitle;
+}
+
+- (NSString *)pageURL {
+  return _pageURL;
+}
+
+- (BOOL)canGoBack {
+  CefRefPtr<CefBrowser> browser = [self browser];
+  return browser != nullptr && browser->CanGoBack();
+}
+
+- (BOOL)canGoForward {
+  CefRefPtr<CefBrowser> browser = [self browser];
+  return browser != nullptr && browser->CanGoForward();
+}
+
+- (CefRefPtr<CefBrowser>)browser {
+  if (_client == nullptr) {
+    return nullptr;
+  }
+  return _client->browser_;
+}
+
+// MARK: - 建立
+
+- (void)createBrowserIfNeeded {
+  // `_creating` 不是多餘的：CreateBrowser 是非同步的，`OnAfterCreated` 之前
+  // 又會再被叫一次（viewDidMoveToWindow + engineDidStart），沒有這個旗標就會
+  // 建立兩個 browser。
+  if (_browserCreated || _creating || _closing) {
+    return;
+  }
+  if (![ScopeEngine isRunning]) {
+    return;
+  }
+  // 一定要等宿主 view 進了 window 才建立。
+  //
+  // 在 window 之前建立，`CreateBrowser` 不會報錯、也不會 crash，就只是
+  // 靜靜地永遠不回來 —— 症狀是「引擎在跑、surface 在、但 created=N」。
+  // 所以這裡把它變成硬條件，真正的觸發點是 `viewDidMoveToWindow:`。
+  if (self.window == nil) {
+    SCOPETRACE("createBrowserIfNeeded: 尚未進入 window，延後");
+    return;
+  }
+
+  _client = new ScopeClient(self);
+
+  CefWindowInfo windowInfo;
+  const int width = MAX(1, (int)NSWidth(self.bounds));
+  const int height = MAX(1, (int)NSHeight(self.bounds));
+  // 第三個參數是 NSView*：CEF 會把自己建立的原生 view 掛成它的子視圖。
+  windowInfo.SetAsChild((__bridge void *)self, CefRect(0, 0, width, height));
+
+  CefBrowserSettings settings;
+  // 白色而不是預設黑：第一帧之前要先有底色，否則載入時會閃一下黑。
+  settings.background_color = 0xFFFFFFFF;
+
+  // 有排隊的網址就直接用它開，避免「先 about:blank 再導航」的兩次載入。
+  std::string initialURL = "about:blank";
+  if (_pendingURL.length > 0) {
+    initialURL = _pendingURL.UTF8String;
+    _pendingURL = nil;
+  }
+
+  SCOPETRACE("CreateBrowser url=%s bounds=%dx%d window=%s",
+             initialURL.c_str(), width, height,
+             self.window != nil ? "Y" : "N");
+  _creating = YES;
+  const bool created = CefBrowserHost::CreateBrowser(
+      windowInfo, _client, CefString(initialURL), settings, nullptr, nullptr);
+  SCOPETRACE("CreateBrowser 回傳 %s", created ? "true" : "false");
+}
+
+/// 拆掉 CEF 掛在我們身上的子視圖，這是「view/view 階層 tear-down」的那一步。
+///
+/// 不可以直接在 `DoClose` 裡面拆：那時 CEF 正在用那個視圖。排到下一輪 run loop。
+- (void)scheduleViewTeardown {
+  dispatch_async(dispatch_get_main_queue(), ^{
+    SCOPETRACE("拆掉 CEF 的子視圖（%lu 個）", (unsigned long)self.subviews.count);
+    for (NSView *child in [self.subviews copy]) {
+      [child removeFromSuperview];
+    }
+  });
+}
+
+- (void)cefDidCreateBrowser {
+  SCOPETRACE("OnAfterCreated 進來了");
+  ScopeBrowserView *keepAlive = self;
+  _creating = NO;
+  _browserCreated = YES;
+
+  if (_closing) {
+    // 建立途中已經被要求關閉（關分頁／退出）。不要走「就緒」流程，
+    // 直接關掉；`OnBeforeClose` 會把 client 釋放。
+    SCOPETRACE("OnAfterCreated 時已在關閉，直接關掉");
+    CefRefPtr<CefBrowser> browser = [self browser];
+    if (browser != nullptr) {
+      browser->GetHost()->CloseBrowser(true);
+    }
+    return;
+  }
+
+  [self adoptCefSubviews];
+  [self notifyWasResized];
+
+  // 建立時已經帶著初始網址，所以這裡通常沒有東西要送。
+  if (_pendingURL.length > 0) {
+    NSString *url = _pendingURL;
+    _pendingURL = nil;
+    [self loadURLString:url];
+  }
+
+  // 有人在建立之前就要了焦點（開新分頁的常見順序）。
+  if (_pendingFocus) {
+    [self focusContent];
+  }
+
+  [self.delegate scopeBrowserDidCreate:keepAlive];
+}
+
+/// CEF 建立的子視圖要在父視圖尺寸變化時跟著變。
+///
+/// `WasResized()` 只告訴 CEF「你的宿主變了」，它不一定會同步改自己的 frame；
+/// 明確設定 autoresizingMask 可以避免第一次 resize 之後內容只佔左上角。
+- (void)adoptCefSubviews {
+  for (NSView *child in self.subviews) {
+    child.frame = self.bounds;
+    child.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+  }
+}
+
+- (void)notifyWasResized {
+  CefRefPtr<CefBrowser> browser = [self browser];
+  if (browser == nullptr) {
+    return;
+  }
+  browser->GetHost()->WasResized();
+}
+
+- (void)setFrameSize:(NSSize)newSize {
+  [super setFrameSize:newSize];
+  [self notifyWasResized];
+}
+
+- (void)viewDidMoveToWindow {
+  [super viewDidMoveToWindow];
+  // 這是 browser 真正的建立時機：分頁被放進視窗之後。
+  // 引擎晚於視窗就緒時，由 `engineDidStart` 再叫一次，兩邊都是幂等的。
+  if (self.window != nil) {
+    [self createBrowserIfNeeded];
+  }
+  [self notifyWasResized];
+}
+
+// MARK: - 導航
+
+- (void)loadURLString:(NSString *)urlString {
+  if (urlString.length == 0 || _closing) {
+    return;
+  }
+  [self createBrowserIfNeeded];
+
+  CefRefPtr<CefBrowser> browser = [self browser];
+  CefRefPtr<CefFrame> frame = browser != nullptr ? browser->GetMainFrame() : nullptr;
+  if (frame == nullptr) {
+    // 引擎未就緒、或 browser 未 created：排隊，cefDidCreateBrowser 會送出。
+    _pendingURL = [urlString copy];
+    return;
+  }
+  frame->LoadURL(CefString(urlString.UTF8String));
+}
+
+- (void)reload {
+  CefRefPtr<CefBrowser> browser = [self browser];
+  if (browser != nullptr) {
+    browser->Reload();
+  }
+}
+
+- (void)stopLoading {
+  CefRefPtr<CefBrowser> browser = [self browser];
+  if (browser != nullptr) {
+    browser->StopLoad();
+  }
+}
+
+- (void)goBack {
+  CefRefPtr<CefBrowser> browser = [self browser];
+  if (browser != nullptr && browser->CanGoBack()) {
+    browser->GoBack();
+  }
+}
+
+- (void)goForward {
+  CefRefPtr<CefBrowser> browser = [self browser];
+  if (browser != nullptr && browser->CanGoForward()) {
+    browser->GoForward();
+  }
+}
+
+- (NSView *)cefContentView {
+  CefRefPtr<CefBrowser> browser = [self browser];
+  if (browser == nullptr) {
+    return nil;
+  }
+  // macOS 的 `CefWindowHandle` 就是 NSView*（`internal/cef_types_mac.h` 寫明
+  // 「Actually NSView*」）。
+  return (__bridge NSView *)browser->GetHost()->GetWindowHandle();
+}
+
+- (void)focusContent {
+  CefRefPtr<CefBrowser> browser = [self browser];
+  NSView *target = [self cefContentView];
+
+  if (browser == nullptr || target == nil) {
+    // browser 未建立：記下來，`cefDidCreateBrowser` 之後補做。
+    // 這條路很常見 —— 開新分頁時焦點要求往往比 `OnAfterCreated` 更早到。
+    _pendingFocus = YES;
+    SCOPETRACE("focusContent: browser 未就緒，延後");
+    return;
+  }
+
+  [self cefRequestsFocus];
+  browser->GetHost()->SetFocus(true);
+}
+
+/// 只做「把它變成 first responder」，不碰 `SetFocus`。
+///
+/// `OnSetFocus` 是由 CEF 發起的（renderer 已經認為自己有焦點），那時再叫
+/// `SetFocus(true)` 會多一次來回；而 `focusContent` 是由我們發起的，兩者都要。
+- (void)cefRequestsFocus {
+  NSView *target = [self cefContentView];
+  if (target == nil || target.window == nil) {
+    _pendingFocus = YES;
+    return;
+  }
+  _pendingFocus = NO;
+
+  NSWindow *window = self.window;
+  if (window == nil) {
+    _pendingFocus = YES;
+    return;
+  }
+  if (window.firstResponder != target) {
+    // SCOPETRACE 是 fprintf，不支援 %@，所以先轉 UTF8 再印。
+    SCOPETRACE("焦點：%s → %s",
+               NSStringFromClass([window.firstResponder class]).UTF8String,
+               NSStringFromClass([target class]).UTF8String);
+    [window makeFirstResponder:target];
+  }
+}
+
+// MARK: - 關閉
+
+- (void)closeBrowser {
+  SCOPETRACE("closeBrowser 進入（closing=%d created=%d）", _closing, _browserCreated);
+  if (_closing) {
+    return;
+  }
+  _closing = YES;
+
+  CefRefPtr<CefBrowser> browser = [self browser];
+  if (browser == nullptr) {
+    if (_creating) {
+      // `CreateBrowser` 已送出但 `OnAfterCreated` 未到。
+      //
+      // **不可以現在拆 client**：CEF 手上還有那個指標，之後會對它回呼
+      // `OnAfterCreated`，屆時就是 use-after-free（實測退出碼 139）。
+      // 改成等 `cefDidCreateBrowser` 看到 `_closing` 再關。
+      SCOPETRACE("closeBrowser: 建立中，延後到 OnAfterCreated");
+      return;
+    }
+    // 從未建立（或引擎根本沒起來）就不用等 OnBeforeClose。
+    [self cefDidCloseBrowser];
+    return;
+  }
+  browser->GetHost()->CloseBrowser(true);
+}
+
+- (void)cefDidCloseBrowser {
+  SCOPETRACE("cefDidCloseBrowser");
+  // ARC：整個方法期間保住 self，否則 delegate 回呼裡放手最後一個引用時，
+  // 會在執行中的方法裡把自己 dealloc 掉。
+  ScopeBrowserView *keepAlive = self;
+  _creating = NO;
+  _browserCreated = NO;
+  if (_client != nullptr) {
+    _client->browser_ = nullptr;
+  }
+  _client = nullptr;
+  _pendingURL = nil;
+  [self.delegate scopeBrowserDidClose:keepAlive];
+}
+
+// MARK: - 事件轉發
+
+- (void)cefDidStartLoading {
+  [self.delegate scopeBrowserDidStartLoading:self];
+}
+
+- (void)cefDidFinishLoading {
+  [self.delegate scopeBrowserDidFinishLoading:self];
+}
+
+- (void)cefDidChangeTitle:(NSString *)title {
+  _pageTitle = [title copy];
+  [self.delegate scopeBrowser:self didChangeTitle:title];
+}
+
+- (void)cefDidChangeURL:(NSString *)url {
+  _pageURL = [url copy];
+  [self.delegate scopeBrowser:self didChangeURL:url];
+}
+
+- (void)cefDidFailLoadWithMessage:(NSString *)message {
+  [self.delegate scopeBrowser:self didFailLoadWithMessage:message];
+}
+
+- (void)cefRendererTerminatedWithStatus:(NSInteger)status
+                              errorCode:(NSInteger)errorCode
+                                message:(NSString *)message {
+  [self.delegate scopeBrowser:self
+      didTerminateRendererWithStatus:status
+                           errorCode:errorCode
+                             message:(message.length > 0 ? message : @"(無訊息)")];
+}
+
+// MARK: - 診斷
+
+- (void)probeJavaScript:(NSString *)expression
+             completion:(void (^)(NSString *))completion {
+  CefRefPtr<CefBrowser> browser = [self browser];
+  CefRefPtr<CefFrame> frame = browser != nullptr ? browser->GetMainFrame() : nullptr;
+  if (frame == nullptr) {
+    completion(@"(頁面未就緒)");
+    return;
+  }
+
+  const NSInteger token = ++_probeToken;
+  _probeCallbacks[@(token)] = [completion copy];
+
+  // `String(expr)` 而不是 `expr`：讓 `undefined`／物件都變成可讀字串，
+  // 而且 `console.log` 只收字串時行為一致。
+  NSString *script = [NSString stringWithFormat:
+      @"(function(){try{console.log('SCOPE:%ld:'+String(%@));}"
+       "catch(e){console.log('SCOPE:%ld:__ERR__'+e.message);}})()",
+      (long)token, expression, (long)token];
+  frame->ExecuteJavaScript(CefString(script.UTF8String), CefString(""), 0);
+
+  // 沒有回覆也要有回覆，否則診斷工具會靜靜卡住。
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+                 dispatch_get_main_queue(), ^{
+                   void (^pending)(NSString *) = self->_probeCallbacks[@(token)];
+                   if (pending == nil) {
+                     return;
+                   }
+                   [self->_probeCallbacks removeObjectForKey:@(token)];
+                   pending(@"(逾時)");
+                 });
+}
+
+- (void)cefProbeResult:(NSString *)message {
+  // 格式：SCOPE:<token>:<payload>。payload 本身可以含冒號，所以只切前兩段。
+  NSRange firstColon = [message rangeOfString:@":"];
+  if (firstColon.location == NSNotFound) {
+    return;
+  }
+  NSString *rest = [message substringFromIndex:firstColon.location + 1];
+  NSRange secondColon = [rest rangeOfString:@":"];
+  if (secondColon.location == NSNotFound) {
+    return;
+  }
+  const NSInteger token = [[rest substringToIndex:secondColon.location] integerValue];
+  NSString *payload = [rest substringFromIndex:secondColon.location + 1];
+
+  void (^callback)(NSString *) = _probeCallbacks[@(token)];
+  if (callback == nil) {
+    return;
+  }
+  [_probeCallbacks removeObjectForKey:@(token)];
+  callback(payload);
+}
+
+- (void)fetchTextWithCompletion:(void (^)(NSString *))completion {
+  CefRefPtr<CefBrowser> browser = [self browser];
+  CefRefPtr<CefFrame> frame = browser != nullptr ? browser->GetMainFrame() : nullptr;
+  if (frame == nullptr) {
+    completion(@"");
+    return;
+  }
+
+  class TextVisitor : public CefStringVisitor {
+   public:
+    explicit TextVisitor(void (^callback)(NSString *)) : callback_([callback copy]) {}
+    void Visit(const CefString &text) override {
+      if (callback_ != nil) {
+        callback_(NSStringFromCef(text));
+      }
+    }
+
+   private:
+    void (^callback_)(NSString *);
+    IMPLEMENT_REFCOUNTING(TextVisitor);
+  };
+
+  frame->GetText(new TextVisitor(completion));
+}
+
+- (void)writePDFToPath:(NSString *)path
+            completion:(void (^)(BOOL, NSString *_Nullable))completion {
+  CefRefPtr<CefBrowser> browser = [self browser];
+  if (browser == nullptr) {
+    completion(NO, @"瀏覽器未建立");
+    return;
+  }
+
+  class PdfCallback : public CefPdfPrintCallback {
+   public:
+    explicit PdfCallback(void (^callback)(BOOL, NSString *))
+        : callback_([callback copy]) {}
+    void OnPdfPrintFinished(const CefString &path, bool ok) override {
+      if (callback_ != nil) {
+        callback_(ok, ok ? nil : @"PrintToPDF 回報失敗");
+      }
+    }
+
+   private:
+    void (^callback_)(BOOL, NSString *);
+    IMPLEMENT_REFCOUNTING(PdfCallback);
+  };
+
+  CefPdfPrintSettings settings;
+  settings.print_background = true;
+  browser->GetHost()->PrintToPDF(CefString(path.UTF8String), settings,
+                                 new PdfCallback(completion));
+}
+
+@end

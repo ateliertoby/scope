@@ -1,0 +1,381 @@
+#!/bin/bash
+#
+# 回歸測試：把「修過的 bug」分成三層，每層用它能被驗證的方式驗。
+#
+#   L1 unit  純邏輯 + AppKit 結構（swift test）
+#   L2 cef   CEF 生命週期 —— 單元測試碰不到，只能真的跑 app
+#   L3 quit  正常結束路徑
+#
+# 為什麼要分層：`DoClose` 回傳值、`CreateBrowser` 在途、`CefInitialize` 時序
+# 這三個 bug 全部無法在測試進程內重現（要有真的 renderer 子進程）。它們的
+# 回歸測試只能是「跑一次真的 app，檢查它做了什麼」。反過來，responder chain
+# 與選單狀態用真 app 驗太慢又不可靠，用單元測試就好。
+#
+# 用法：
+#   ./scripts/regress.sh            # 全部
+#   ./scripts/regress.sh unit       # 只跑 L1
+#   ./scripts/regress.sh cef        # 只跑 L2/L3
+#   ./scripts/regress.sh --build    # 先重建 .app 再跑
+#
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+APP="$ROOT/build/Scope.app/Contents/MacOS/Scope"
+APP_BUNDLE="$ROOT/build/Scope.app"
+OUT="/tmp/scope-regress"
+mkdir -p "$OUT"
+
+PASS=0
+FAIL=0
+FAILED_NAMES=()
+
+pass() { PASS=$((PASS + 1)); echo "  ✅ $1"; }
+fail() { FAIL=$((FAIL + 1)); FAILED_NAMES+=("$1"); echo "  ❌ $1"; }
+
+# 期望某個字串出現在檔案裡。
+expect_contains() {
+  local name="$1" file="$2" pattern="$3"
+  if grep -qF -- "$pattern" "$file"; then
+    pass "$name"
+  else
+    fail "${name}（找不到：${pattern}）"
+  fi
+}
+
+# 期望某個字串**不**出現。
+expect_absent() {
+  local name="$1" file="$2" pattern="$3"
+  if grep -qF -- "$pattern" "$file"; then
+    fail "${name}（不應該出現：${pattern}）"
+  else
+    pass "$name"
+  fi
+}
+
+expect_exit() {
+  local name="$1" actual="$2" expected="$3"
+  if [[ "$actual" == "$expected" ]]; then
+    pass "$name"
+  else
+    fail "${name}（exit=${actual}，期望 ${expected}）"
+  fi
+}
+
+# 每次執行前都要清乾淨：Chromium 的 process singleton 會鎖住 user data dir，
+# 舊實例還在跑的話新實例的 `CefInitialize` 會回 false，訊息是
+# 「Opening in existing browser session.」—— 那會被誤讀成「引擎壞了」。
+kill_scope() {
+  pkill -f "Scope.app/Contents/MacOS/Scope" 2>/dev/null
+  sleep 1
+  # Chromium 的 process singleton：被 SIGTERM 之後 `SingletonLock` 可能留在原地。
+  # 留著的話下一次 `CefInitialize` 會直接回 false
+  # （"Failed to create … SingletonLock: File exists … Aborting now"），
+  # app 靜靜退回 StubSurface —— 於是所有 CEF 斷言變成毫無意義的 PASS。
+  # 2026-11-01 實際踩過一次（C4 導航診斷整輪跑在 StubSurface 上）。
+  rm -f "$HOME/Library/Caches/app.scope.browser/SingletonLock" \
+        "$HOME/Library/Caches/app.scope.browser/SingletonSocket" \
+        "$HOME/Library/Caches/app.scope.browser/SingletonCookie"
+}
+
+crash_count() {
+  ls ~/Library/Logs/DiagnosticReports/ 2>/dev/null | grep -c "^Scope-" || true
+}
+
+# 跑 app，並且確保它成為前台。
+#
+# 為什麼需要：由 shell 直接執行 bundle 內的 binary 時，macOS **不會**讓它
+# 成為 frontmost，而 `NSApp.activate(ignoringOtherApps:)` 在 macOS 14+ 也
+# 不足以搶走焦點。結果是 `NSApp.keyWindow == nil`，而 nil-target 的選單
+# 動作要靠 key window 的 responder chain 找 target —— 全部找不到。
+#
+# 症狀與「responder chain 壞了」一模一樣：`⌘T handled=true` 但分頁數不變、
+# `firstResponder=NSWindow`。我第一次跑就把它誤判成 regression，查了幾輪
+# 才發現是 app 沒有 active。用 `open -a`（經 LaunchServices）才會激活。
+#
+# 用法：`SCOPE_SEND_KEYS=... run_app_activated "$log"`
+run_app_activated() {
+  local log="$1"
+  "$APP" > "$log" 2>&1 &
+  local pid=$!
+  sleep 2
+  if kill -0 "$pid" 2>/dev/null; then
+    open -a "$APP_BUNDLE" 2>/dev/null
+    sleep 1
+  fi
+  wait "$pid"
+}
+
+run_unit() {
+  echo ""
+  echo "== L1 · 單元與結構（swift test）=="
+  local log="$OUT/unit.log"
+  if swift test --disable-sandbox > "$log" 2>&1; then
+    local count
+    count="$(grep -o "Test run with [0-9]* tests passed" "$log" | head -1)"
+    pass "swift test：$count"
+  else
+    fail "swift test 有失敗（見 ${log}）"
+    grep -E "✘ Test .* recorded an issue" "$log" | head -8 | sed 's/^/       /'
+  fi
+}
+
+run_cef() {
+  echo ""
+  echo "== L2 · CEF 生命週期（真的跑 app）=="
+
+  if [[ ! -x "$APP" ]]; then
+    fail "找不到 $APP —— 先跑 ./scripts/build-app.sh"
+    return
+  fi
+
+  # --- 2a. ⌘T／⌘W：responder chain + 選單驗證 -------------------------
+  #
+  # 這一條鎖的是 2026-10-29 的 bug：動作放在 contentView，first responder
+  # 變成 NSWindow 之後選單就找不到 target，⌘T／⌘W 全部「按了沒反應」。
+  # 用 `performKeyEquivalent` 送合成鍵，不需要 Accessibility 權限。
+  local keys_log="$OUT/keys.log" exit_code
+  kill_scope
+  rm -f "$keys_log"
+  SCOPE_SEND_KEYS="t,w,w,w,t" SCOPE_QUIT_AFTER=14 run_app_activated "$keys_log"
+  exit_code=$?
+
+  echo "  （按鍵序列 t,w,w,w,t）"
+  expect_contains "⌘T 開到 2 個分頁" "$keys_log" "⌘T handled=true 之後 分頁數=2"
+  expect_contains "⌘W 關到 1 個分頁" "$keys_log" "⌘W handled=true 之後 分頁數=1"
+  expect_contains "⌘W 關到 0 個分頁" "$keys_log" "⌘W handled=true 之後 分頁數=0"
+  expect_contains "⌘W 在 0 個分頁時不再改變" "$keys_log" "⌘W handled=true 之後 分頁數=0"
+  expect_contains "關光之後 ⌘T 仍然有效" "$keys_log" "⌘T handled=true 之後 分頁數=1"
+  expect_exit "按鍵序列結束正常" "$exit_code" "0"
+
+  # --- 2b. 關分頁的 teardown 路徑 --------------------------------------
+  #
+  # 鎖的是 2026-10-29 的另一個 bug：`DoClose` 回傳 false 會令 CEF 對
+  # browser 的頂層父視窗發 performClose:，於是「關一個分頁」變成
+  # 「關掉主視窗」→ app 自己退出。症狀是 app 消失但沒有 crash report。
+  #
+  # 判準有兩個，缺一不可：
+  #   1. 進程活到最後（有印出「全程無 crash」）
+  #   2. `OnBeforeClose` 真的被呼叫（回傳 true 之前，這個回呼從來沒來過）
+  local churn_log="$OUT/churn.log"
+  kill_scope
+  rm -f "$churn_log"
+  SCOPE_CEF_TRACE=1 SCOPE_CLOSE_TAB_AFTER=3 "$APP" > "$churn_log" 2>&1
+  exit_code=$?
+
+  echo "  （開一個分頁、關掉、再關掉最後一個）"
+  expect_contains "關掉所有分頁後 app 仍存活" "$churn_log" "全程無 crash，最後分頁數 0"
+  expect_exit "關分頁流程結束正常" "$exit_code" "0"
+
+  local closes
+  closes="$(grep -c "OnBeforeClose" "$churn_log" || true)"
+  if [[ "$closes" -ge 2 ]]; then
+    pass "OnBeforeClose 收到 $closes 次（兩個 browser 都真的關閉）"
+  else
+    fail "OnBeforeClose 只收到 $closes 次 —— browser 沒有真正關閉"
+  fi
+  expect_absent "關分頁不會觸發 terminate" "$churn_log" "terminate 被呼叫"
+
+  # --- 2c. 在 browser 建立途中就關掉它（use-after-free 路徑）-------------
+  #
+  # 這是 2026-10-29 的第三個 bug：`CreateBrowser` 已送出但 `OnAfterCreated`
+  # 未到時，CEF 手上還握著 client 指標。那時若拆掉 client，之後 CEF 回呼
+  # `OnAfterCreated` 就是 use-after-free（實測未修時**退出碼 139**）。
+  #
+  # 2b 的場景等 1.5 秒才關，早就建立完成，踩不到這條路徑。所以要一個
+  # 「幾乎立即關閉」的場景，並斷言真的走到了延後分支。
+  local fast_log="$OUT/churn-fast.log"
+  kill_scope
+  rm -f "$fast_log"
+  SCOPE_CEF_TRACE=1 SCOPE_CLOSE_TAB_AFTER=3 SCOPE_CHURN_GAP=0 "$APP" > "$fast_log" 2>&1
+  exit_code=$?
+
+  echo "  （開分頁後同一個 run loop turn 就關掉：建立途中的關閉路徑）"
+  expect_exit "建立途中關閉不會 crash" "$exit_code" "0"
+  expect_contains "走的是「延後到 OnAfterCreated」分支" "$fast_log" "建立中，延後到 OnAfterCreated"
+  expect_contains "最終仍然關乾淨" "$fast_log" "全程無 crash"
+
+  # --- 2d. 輸入：焦點、點擊、鍵盤、滾輪 ---------------------------------
+  #
+  # 鎖的是 C2 的核心：鍵盤焦點必須在 CEF 自己那層 view（`RenderWidgetHostViewCocoa`
+  # 才是 NSTextInputClient）。交給外殼的容器，症狀是「打不到字，但完全不報錯」。
+  #
+  # 每一項都由 DOM 狀態斷言（`activeElement`、`textarea.value`、`scrollY`），
+  # 不是「跑完沒報錯」。中文輸入法仍然只能人眼驗（合成事件沒有 marked text）。
+  local input_log="$OUT/input.log"
+  kill_scope
+  rm -f "$input_log"
+  SCOPE_TEST_PAGE=1 SCOPE_INPUT_TEST=4 run_app_activated "$input_log"
+  exit_code=$?
+
+  echo "  （測試頁 selftest.html：焦點、點擊、鍵盤、滾輪）"
+  expect_exit "輸入診斷全部通過" "$exit_code" "0"
+  expect_contains "焦點在 CEF 的內容 view" "$input_log" "PASS  焦點在 CEF 的內容 view 上"
+  expect_contains "IME 前提（NSTextInputClient）" "$input_log" "PASS  first responder 支援 NSTextInputClient"
+  expect_contains "IME 前提（NSTextInputClient）" "$input_log" "PASS  first responder 支援 NSTextInputClient"
+  expect_contains "點擊命中 textarea" "$input_log" "點擊後 activeElement.id = ta"
+  expect_contains "鍵盤輸入進到頁面" "$input_log" "textarea.value = \"ab\""
+  expect_contains "滾輪令頁面捲動" "$input_log" "PASS  滾輪令頁面捲動"
+
+  # --- 2e. 分頁切換之後，焦點有沒有跟著走 -------------------------------
+  #
+  # 這是 2026-10-31 發現的真 bug：切換分頁只換顯示，first responder 不會自動
+  # 跟著換。實測舊 code 在 ⌘1 之後 firstResponder 變成 `ScopeBrowserView`
+  # —— 使用者打字會打進一個看不見的地方。
+  #
+  # 只驗「單一分頁」抓不到：CEF 建立 browser 時會自己搶焦點，所以一個分頁
+  # 的情況下舊 code 也會綠。一定要切換。
+  local focus_log="$OUT/focus.log"
+  kill_scope
+  rm -f "$focus_log"
+  SCOPE_FOCUS_SWITCH_TEST=2 run_app_activated "$focus_log"
+  exit_code=$?
+
+  echo "  （1 → 2 → 1 → 2 → 關 → 0 → 新開）"
+  expect_exit "焦點切換測試結束正常" "$exit_code" "0"
+  expect_absent "切換分頁後焦點沒有留在外殼" "$focus_log" "焦點在當前分頁內容=N"
+  expect_contains "關到 0 個分頁" "$focus_log" "無分頁，焦點不適用"
+  expect_contains "由 0 個分頁開新的仍拿到焦點" "$focus_log" "⌘T 由 0 個分頁開新的｜分頁=1 active=1"
+
+  # --- 2f. 網址欄（⌘L）---------------------------------------------------
+  #
+  # 2026-11-01 加。這一天發現「開了一個 browser，但冇地方可以打字」——
+  # 原計劃的 ⌘L 在 C4，提前做。這一條鎖住四件事：焦點進得了輸入框、
+  # Enter 之後收起、`example.com` 會補成 https、焦點交回頁面。
+  #
+  # 只看 `currentURL`（`load()` 會立即設定），所以不需要網絡。
+  local omni_log="$OUT/omnibox.log"
+  kill_scope
+  rm -f "$omni_log"
+  SCOPE_OMNIBOX_TEST=2 run_app_activated "$omni_log"
+  exit_code=$?
+
+  echo "  （⌘L → 輸入 example.com → Enter）"
+  expect_exit "網址欄流程通過" "$exit_code" "0"
+  expect_contains "網址欄取得鍵盤焦點" "$omni_log" "PASS  焦點在網址欄（field editor）"
+  expect_contains "example.com 補成 https" "$omni_log" "https://example.com"
+  expect_contains "Enter 之後收起" "$omni_log" "PASS  Enter 之後網址欄收起"
+  expect_contains "焦點交回頁面" "$omni_log" "PASS  焦點交回頁面"
+
+  # --- 2g. 多分頁：切換不重載、關閉放掉 renderer、resize（C3）-----------
+  #
+  # 這一組全部由頁面狀態與進程數目斷言，不靠肉眼：
+  #   - 切換不重載 → 頁面內的 JS 變數還在
+  #   - renderer 真的死  → 進程數目（用 PROC_ALL_PIDS，不是 childpids：
+  #     後者實測少報，10 個分頁只回 3 個）
+  #   - resize 有跟隨   → document.clientWidth
+  #
+  # 用 4 個分頁而不是 10：診斷要跑 30 秒，而 4 個已經能驗到「數目隨開關增減」
+  # 與「關閉後回到基準」這兩件事。10 個分頁的完整數據在
+  # docs/plans/M1.md §5.8。
+  local tabs_log="$OUT/tabs.log"
+  kill_scope
+  rm -f "$tabs_log"
+  SCOPE_TABS_TEST=4 "$APP" > "$tabs_log" 2>&1
+  exit_code=$?
+
+  echo "  （開 4 個分頁 → 切換 → resize → 關一半 → 全關 → 再開一輪）"
+  expect_exit "多分頁診斷全部通過" "$exit_code" "0"
+  expect_contains "切換分頁不重載" "$tabs_log" "PASS  切換不重載（JS 變數仍在）"
+  expect_contains "內容跟隨視窗 resize" "$tabs_log" "PASS  內容跟隨視窗 resize"
+  expect_contains "隱藏中的分頁也 resize" "$tabs_log" "PASS  隱藏中的分頁也跟隨 resize"
+  expect_contains "關掉一半後 renderer 減少" "$tabs_log" "PASS  關掉一半分頁後 renderer 減少"
+  expect_contains "全關後 renderer 回到基準" "$tabs_log" "PASS  關閉後 renderer 進程回到基準"
+  expect_contains "第二輪不累積 renderer" "$tabs_log" "PASS  重開一輪不會累積 renderer"
+  expect_contains "背景分頁不燒 CPU" "$tabs_log" "PASS  背景分頁沒有持續燒 CPU"
+
+  # --- 2h. 導航、選單狀態、命令面板（C4）--------------------------------
+  #
+  # 鎖三件事：
+  #   1. 上一頁／下一頁要**導航之後**才亮（選單與命令面板用的是同一個狀態）
+  #   2. 命令面板只列出「現在真的做得到」的命令
+  #   3. 在面板打網址不可以是死路（舊版：打完一條結果都沒有）
+  #
+  # 歷史用兩個本機檔案頁製造（`newtab.html` → `selftest.html`），不碰網絡。
+  # 第一行會先驗「引擎真的是 Chromium」：2026-11-01 踩過 SingletonLock 殘留，
+  # 令 app 靜靜退回 StubSurface —— 整輪診斷照樣跑完、⌘1–9 照樣 PASS，
+  # 但一個 CEF 斷言都沒有驗到。所以引擎不對就整個判失敗。
+  local nav_log="$OUT/nav.log"
+  kill_scope
+  rm -f "$nav_log"
+  SCOPE_NAV_TEST=2 run_app_activated "$nav_log"
+  exit_code=$?
+
+  echo "  （第二頁 → 上一頁 → 下一頁 → 面板：上一頁／打網址／命令字／新分頁 → ⌘3 ⌘9 ⌘1）"
+  expect_exit "導航與命令面板診斷全部通過" "$exit_code" "0"
+  expect_absent "引擎沒有退回 StubSurface" "$nav_log" "引擎沒有啟動"
+  expect_absent "沒有任何 FAIL" "$nav_log" "  FAIL  "
+  expect_contains "導航之後上一頁才亮起" "$nav_log" "PASS  導航到第二頁之後才出現歷史（canGoBack=true）"
+  expect_contains "上一頁回到前一頁" "$nav_log" "PASS  上一頁回到第一頁"
+  expect_contains "回到前一頁後下一頁亮起" "$nav_log" "PASS  回到第一頁後「下一頁」亮起來"
+  expect_contains "面板列出「上一頁」" "$nav_log" "PASS  面板有「上一頁」"
+  expect_contains "面板不列做不到的命令" "$nav_log" "PASS  面板沒有「下一頁」（沒有下一頁可去）"
+  expect_contains "面板執行上一頁" "$nav_log" "PASS  面板執行「上一頁」真的回到第一頁"
+  expect_contains "面板打網址有出路" "$nav_log" "PASS  打網址時第一條是「前往 …」"
+  expect_contains "網址候選補上 https" "$nav_log" "PASS  候選的網址補上 https"
+  expect_contains "命令字不被當成網址" "$nav_log" "PASS  命令字不會被當成網址"
+  expect_contains "⌘3 切換分頁" "$nav_log" "PASS  ⌘3 切到第 3 個分頁"
+  expect_contains "⌘9 切到最後一個分頁" "$nav_log" "PASS  ⌘9 切到第 5 個分頁"
+  expect_contains "⌘1 切回第一個分頁" "$nav_log" "PASS  ⌘1 切到第 1 個分頁"
+}
+
+run_quit() {
+  echo ""
+  echo "== L3 · 正常結束（⌘Q 路徑）=="
+
+  if [[ ! -x "$APP" ]]; then
+    fail "找不到 $APP"
+    return
+  fi
+
+  local before after quit_log exit_code
+  before="$(crash_count)"
+  quit_log="$OUT/quit.log"
+  kill_scope
+  rm -f "$quit_log"
+  SCOPE_CEF_TRACE=1 SCOPE_QUIT_AFTER=4 "$APP" > "$quit_log" 2>&1
+  exit_code=$?
+  sleep 1
+  after="$(crash_count)"
+
+  expect_exit "退出碼 0" "$exit_code" "0"
+  expect_absent "沒有新增 crash report" "$quit_log" "EXC_BREAKPOINT"
+  if [[ "$before" == "$after" ]]; then
+    pass "崩潰報告數量不變（${before}）"
+  else
+    fail "崩潰報告由 $before 增至 $after"
+  fi
+
+  local closes
+  closes="$(grep -c "OnBeforeClose" "$quit_log" || true)"
+  if [[ "$closes" -ge 1 ]]; then
+    pass "退出前 browser 有關閉（OnBeforeClose $closes 次）"
+  else
+    fail "退出時沒有收到 OnBeforeClose —— 帶著活著的 browser 去 CefShutdown"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+
+MODE="${1:-all}"
+[[ "${1:-}" == "--build" ]] && MODE="all"
+
+if [[ "$MODE" == "all" || "$MODE" == "--build" ]] && [[ "${1:-}" == "--build" ]]; then
+  echo "== 重新組裝 =="
+  "$ROOT/scripts/build-app.sh" || { echo "組裝失敗"; exit 1; }
+fi
+
+case "$MODE" in
+  unit) run_unit ;;
+  cef)  run_cef; run_quit ;;
+  all|--build) run_unit; run_cef; run_quit ;;
+  *) echo "用法：$0 [unit|cef|all|--build]"; exit 2 ;;
+esac
+
+echo ""
+echo "──────────────"
+echo "通過 $PASS · 失敗 $FAIL"
+if [[ "$FAIL" -gt 0 ]]; then
+  printf '失敗項目：%s\n' "${FAILED_NAMES[@]}"
+  exit 1
+fi
+echo "全綠。"

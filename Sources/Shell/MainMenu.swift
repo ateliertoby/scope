@@ -1,0 +1,156 @@
+import AppKit
+
+/// 選單列。
+///
+/// 全部程式化建立，不用 xib/storyboard。
+///
+/// 兩個原則：
+/// 1. **快捷鍵由選單項目承載**（`keyEquivalent`），不另設一套鍵盤處理。
+///    這樣選單會顯示快捷鍵、使用者可自行改、也不會出現兩條處理路徑。
+/// 2. **項目一律 nil target**，動作沿 responder chain 找 `BrowserWindowController`。
+///    選它而不是 contentView：window 的 nextResponder 就是 window controller，
+///    所以它一定在鏈上；而 first responder 一旦變成 `NSWindow`（關掉分頁之後
+///    就會），contentView 會被跳過，動作就找不到了。
+///    這樣 M1 之後 web view 成為 first responder 也照樣可用。
+///
+/// 目前六個選單（App / 檔案 / 編輯 / 檢視 / 歷史 / 視窗）。
+/// 刻意不做 Help —— 空殼的說明選單比沒有更差，等有文件再加。
+@MainActor
+enum MainMenu {
+
+    static func install(into app: NSApplication) {
+        let mainMenu = NSMenu()
+
+        mainMenu.addItem(appMenu())
+        mainMenu.addItem(fileMenu())
+        mainMenu.addItem(editMenu())
+        mainMenu.addItem(viewMenu())
+        mainMenu.addItem(historyMenu())
+
+        let windowResult = windowMenu()
+        mainMenu.addItem(windowResult.item)
+        app.windowsMenu = windowResult.menu
+
+        app.mainMenu = mainMenu
+    }
+
+    // MARK: - 各選單
+
+    private static func appMenu() -> NSMenuItem {
+        let item = NSMenuItem()
+        let menu = NSMenu()
+
+        menu.addItem(named("關於 Scope", #selector(NSApplication.orderFrontStandardAboutPanel(_:))))
+        menu.addItem(.separator())
+        menu.addItem(named("隱藏 Scope", #selector(NSApplication.hide(_:)), "h"))
+        menu.addItem(named("隱藏其他", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]))
+        menu.addItem(named("顯示全部", #selector(NSApplication.unhideAllApplications(_:))))
+        menu.addItem(.separator())
+        menu.addItem(named("結束 Scope", #selector(NSApplication.terminate(_:)), "q"))
+
+        item.submenu = menu
+        return item
+    }
+
+    private static func fileMenu() -> NSMenuItem {
+        let item = NSMenuItem()
+        let menu = NSMenu(title: "檔案")
+
+        menu.addItem(named("前往網址…", #selector(BrowserWindowController.showOmnibox(_:)), "l"))
+        menu.addItem(named("命令面板…", #selector(BrowserWindowController.showCommandPalette(_:)), "k"))
+        menu.addItem(.separator())
+        menu.addItem(named("新分頁", #selector(BrowserWindowController.newTab(_:)), "t"))
+        menu.addItem(named("關閉分頁", #selector(BrowserWindowController.closeTab(_:)), "w"))
+        menu.addItem(named("關閉視窗", #selector(NSWindow.performClose(_:)), "w", [.command, .shift]))
+        menu.addItem(named("重開已關閉的分頁", #selector(BrowserWindowController.reopenClosedTab(_:)), "t", [.command, .shift]))
+
+        item.submenu = menu
+        return item
+    }
+
+    private static func editMenu() -> NSMenuItem {
+        let item = NSMenuItem()
+        let menu = NSMenu(title: "編輯")
+
+        // 標準動作沒有可引用的 Swift 宣告（它們是 responder chain 上的 informal
+        // action），所以用 NSSelectorFromString。用 `Selector(("..."))` 會出警告。
+        menu.addItem(named("還原", NSSelectorFromString("undo:"), "z"))
+        menu.addItem(named("重做", NSSelectorFromString("redo:"), "z", [.command, .shift]))
+        menu.addItem(.separator())
+        menu.addItem(named("剪下", NSSelectorFromString("cut:"), "x"))
+        menu.addItem(named("複製", NSSelectorFromString("copy:"), "c"))
+        menu.addItem(named("貼上", NSSelectorFromString("paste:"), "v"))
+        menu.addItem(named("全選", NSSelectorFromString("selectAll:"), "a"))
+
+        item.submenu = menu
+        return item
+    }
+
+    private static func viewMenu() -> NSMenuItem {
+        let item = NSMenuItem()
+        let menu = NSMenu(title: "檢視")
+
+        menu.addItem(named("重新載入", #selector(BrowserWindowController.reloadPage(_:)), "r"))
+        // 全螢幕刻意不放自己的項目：AppKit 會自動為「檢視」選單注入一個，
+        // 兩者並存會出現兩個全螢幕。系統注入那個會隨 zh-Hant 在地化變中文。
+
+        item.submenu = menu
+        return item
+    }
+
+    private static func historyMenu() -> NSMenuItem {
+        let item = NSMenuItem()
+        let menu = NSMenu(title: "歷史")
+
+        menu.addItem(named("上一頁", #selector(BrowserWindowController.goBack(_:)), "["))
+        menu.addItem(named("下一頁", #selector(BrowserWindowController.goForward(_:)), "]"))
+
+        item.submenu = menu
+        return item
+    }
+
+    private static func windowMenu() -> (item: NSMenuItem, menu: NSMenu) {
+        let item = NSMenuItem()
+        let menu = NSMenu(title: "視窗")
+
+        menu.addItem(named("縮到最小", #selector(NSWindow.performMiniaturize(_:)), "m"))
+        menu.addItem(named("縮放", #selector(NSWindow.performZoom(_:))))
+        menu.addItem(.separator())
+        menu.addItem(named("顯示上一個分頁", #selector(BrowserWindowController.previousTab(_:)), "\t", [.control, .shift]))
+        menu.addItem(named("顯示下一個分頁", #selector(BrowserWindowController.nextTab(_:)), "\t", [.control]))
+        menu.addItem(.separator())
+
+        // ⌘1–⌘8 直接選第 n 個；⌘9 是「最後一個」（tag 8 的語義由 validation 處理）。
+        for index in 1...9 {
+            let title = index == 9 ? "最後一個分頁" : "分頁 \(index)"
+            let menuItem = named(
+                title,
+                #selector(BrowserWindowController.selectTab(_:)),
+                "\(index)",
+                [.command],
+                tag: index - 1
+            )
+            menu.addItem(menuItem)
+        }
+
+        item.submenu = menu
+        return (item, menu)
+    }
+
+    // MARK: - 輔助
+
+    private static func named(
+        _ title: String,
+        _ action: Selector,
+        _ key: String = "",
+        _ mask: NSEvent.ModifierFlags = .command,
+        tag: Int = 0
+    ) -> NSMenuItem {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+        if !key.isEmpty {
+            item.keyEquivalentModifierMask = mask
+        }
+        item.tag = tag
+        return item
+    }
+}

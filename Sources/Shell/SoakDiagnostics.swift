@@ -1,0 +1,671 @@
+import AppKit
+import CEFContent
+import Foundation
+
+/// C5：長時間 soak、啟動與記憶體量測。
+///
+/// 為什麼 soak 需要專門的工具，而不是「開著 30 分鐘看看」：
+///
+/// | 要證明的事 | 肉眼會看到 | 實際要量 |
+/// |---|---|---|
+/// | 沒有 crash | 有的話 app 會消失 | main 進程活著 + 沒有新 crash report |
+/// | 沒有 renderer 崩潰 | **完全看不出**（CEF 自己顯示 Aw, Snap!） | `OnRenderProcessTerminated` 計數 |
+/// | 沒有卡死 | 「好似慢了」 | 主執行緒心跳有沒有停 |
+/// | 沒有記憶體泄漏 | 30 分鐘內看不出 | footprint 的時間序列與趨勢 |
+/// | 10 個網站真的載入了 | 只有正在看的那個 | 每個分頁的 title / url / isLoading |
+///
+/// 報告即時寫入檔案（每次取樣都覆寫整份），所以**即使中途崩潰也留有最後一刻的
+/// 數據** —— 這一點比事後整理重要，因為崩潰的現場只有那一次。
+///
+/// 環境變數：
+/// - `SCOPE_SOAK_MINUTES=30`：soak 時長（分鐘，可以是小數）
+/// - `SCOPE_SOAK_CYCLE=25`：每幾秒切換一次分頁
+/// - `SCOPE_SOAK_SAMPLE=15`：每幾秒取樣一次
+/// - `SCOPE_SOAK_REPORT=/path`：報告檔（預設 `/tmp/scope-soak/report.txt`）
+/// - `SCOPE_SOAK_TIMEOUT=90`：所有分頁完成載入的上限（秒）
+/// - `SCOPE_MEM_TEST=1`：只做單一分頁的記憶體量測（不 soak）
+@MainActor
+enum SoakDiagnostics {
+
+    /// 10 個真實網站。刻意混合靜態／動態、純文字／大量資源：
+    /// 全部挑同一類（例如 10 個靜態頁）就測不到 compositor 與計時器的行為。
+    static let sites: [String] = [
+        "https://example.com/",
+        "https://en.wikipedia.org/wiki/Web_browser",
+        "https://news.ycombinator.com/",
+        "https://www.python.org/",
+        "https://developer.mozilla.org/en-US/docs/Web/HTTP",
+        "https://www.apple.com/",
+        "https://github.com/",
+        "https://www.bbc.com/news",
+        "https://kernel.org/",
+        "https://www.sqlite.org/index.html",
+    ]
+
+    static func scheduleIfRequested() {
+        let environment = ProcessInfo.processInfo.environment
+
+        if environment["SCOPE_MEM_TEST"] != nil {
+            MemoryProbe.start(environment)
+            return
+        }
+
+        guard let minutes = environment["SCOPE_SOAK_MINUTES"].flatMap(Double.init),
+              minutes > 0 else {
+            return
+        }
+        SoakRun(environment: environment, minutes: minutes).start()
+    }
+}
+
+// MARK: - 執行緒之間共用的小狀態
+
+/// 取樣結果需要由主執行緒寫入、由背景看門狗讀取。
+///
+/// `@unchecked Sendable` + `NSLock` 是刻意的：這些是純量與字串，不是模型物件；
+/// 用 actor 會令看門狗（必須能在主執行緒卡住時仍然運行）無法工作 —— 那正是它
+/// 存在的理由。
+final class SoakSharedState: @unchecked Sendable {
+
+    private let lock = NSLock()
+    private var lines: [String] = []
+    private var lastHeartbeat = Date()
+    private var stallCount = 0
+    private let path: String
+
+    init(path: String) {
+        self.path = path
+    }
+
+    func heartbeat() {
+        lock.lock()
+        lastHeartbeat = Date()
+        lock.unlock()
+    }
+
+    func secondsSinceHeartbeat() -> Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return Date().timeIntervalSince(lastHeartbeat)
+    }
+
+    /// 記一次卡頓。回傳目前累計次數。
+    func recordStall(_ seconds: Double) -> Int {
+        lock.lock()
+        stallCount += 1
+        let count = stallCount
+        lock.unlock()
+        append("  ⚠️ 主執行緒 \(String(format: "%.1f", seconds))s 沒有心跳（疑似卡住，累計 \(count) 次）")
+        return count
+    }
+
+    func stallTotal() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return stallCount
+    }
+
+    /// 追加一行並**立即整份寫回檔案**。
+    ///
+    /// 每次覆寫整份檔案（而不是 append）是為了讓檔案永遠是完整的：append 到一半
+    /// 被砍掉會留下半行，而那半行正好是最後一刻的數據。
+    func append(_ line: String) {
+        lock.lock()
+        lines.append(line)
+        let snapshot = lines.joined(separator: "\n") + "\n"
+        lock.unlock()
+        try? snapshot.write(toFile: path, atomically: true, encoding: .utf8)
+    }
+
+    func setHeader(_ header: [String]) {
+        lock.lock()
+        lines = header
+        let snapshot = lines.joined(separator: "\n") + "\n"
+        lock.unlock()
+        try? snapshot.write(toFile: path, atomically: true, encoding: .utf8)
+    }
+}
+
+// MARK: - soak
+
+@MainActor
+private final class SoakRun {
+
+    private let environment: [String: String]
+    private let minutes: Double
+    private let reportPath: String
+    private let cycle: Double
+    private let sampleInterval: Double
+    private let loadTimeout: Double
+
+    private var controller: BrowserWindowController?
+    private var window: NSWindow?
+
+    private var shared: SoakSharedState!
+    private var startTime = Date()
+    private var sampleTimer: Timer?
+    private var rotateTimer: Timer?
+    private var endTimer: Timer?
+    private var watchdog: DispatchSourceTimer?
+
+    private var sampleIndex = 0
+    private var expectedSamples = 0
+    private var activeIndex = 0
+    private var cycles = 0
+
+    /// CPU 百分比用增量算，所以要有上一次的累計值。
+    private var previousCPUTime: UInt64 = 0
+    private var previousSampleTime = Date()
+
+    private var firstFootprint: UInt64 = 0
+    private var baselineFootprint: UInt64 = 0
+    private var peakFootprint: UInt64 = 0
+    private var lastFootprint: UInt64 = 0
+    private var lastRendererCount = 0
+    private var lastHelperCount = 0
+    private var lastMainFootprint: UInt64 = 0
+
+    private var crashReportsBefore = 0
+    private var openStartedAt = Date()
+    private var baselineElapsed: Double = 0
+    private var siteStatus: [(url: String, title: String, loaded: Bool, readyState: String)] = []
+
+    init(environment: [String: String], minutes: Double) {
+        self.environment = environment
+        self.minutes = minutes
+        self.reportPath = environment["SCOPE_SOAK_REPORT"] ?? "/tmp/scope-soak/report.txt"
+        self.cycle = environment["SCOPE_SOAK_CYCLE"].flatMap(Double.init) ?? 25
+        self.sampleInterval = environment["SCOPE_SOAK_SAMPLE"].flatMap(Double.init) ?? 15
+        self.loadTimeout = environment["SCOPE_SOAK_TIMEOUT"].flatMap(Double.init) ?? 90
+    }
+
+    // MARK: 入口
+
+    func start() {
+        try? FileManager.default.createDirectory(
+            atPath: (reportPath as NSString).deletingLastPathComponent,
+            withIntermediateDirectories: true)
+
+        shared = SoakSharedState(path: reportPath)
+        shared.setHeader([
+            "== Scope soak ==",
+            "開始：\(ISO8601DateFormatter().string(from: Date()))",
+            String(format: "計劃：%.1f 分鐘 / %d 個網站 / 每 %.0fs 切換 / 每 %.0fs 取樣",
+                   minutes, SoakDiagnostics.sites.count, cycle, sampleInterval),
+            "報告：\(reportPath)",
+            "",
+        ])
+
+        crashReportsBefore = Self.crashReportCount()
+        waitForWindow(attempt: 0)
+    }
+
+    private func waitForWindow(attempt: Int) {
+        guard attempt < 150 else {
+            shared.append("失敗：等不到可用的視窗")
+            print("[soak] 等不到視窗")
+            exit(2)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+            MainActor.assumeIsolated {
+                guard let controller = NSApp.windows
+                    .compactMap({ $0.windowController as? BrowserWindowController })
+                    .first,
+                    let window = controller.window,
+                    window.isVisible,
+                    let surface = controller.debugActiveCEFSurface,
+                    surface.isBrowserCreated
+                else {
+                    self.waitForWindow(attempt: attempt + 1)
+                    return
+                }
+                self.controller = controller
+                self.window = window
+                self.openSites()
+            }
+        }
+    }
+
+    // MARK: 開網站
+
+    private func openSites() {
+        guard let controller else { return }
+        print("[soak] 載入 \(SoakDiagnostics.sites.count) 個真實網站…")
+        shared.append("載入 \(SoakDiagnostics.sites.count) 個網站…")
+        openStartedAt = Date()
+
+        // 第一個分頁已經存在（about:blank），直接導航；其餘開新分頁。
+        if let first = SoakDiagnostics.sites.first, let url = URL(string: first) {
+            controller.debugActiveSurface?.load(url)
+        }
+        for raw in SoakDiagnostics.sites.dropFirst() {
+            guard let url = URL(string: raw) else { continue }
+            controller.openNewTab(url: url)
+        }
+
+        activeIndex = 0
+        waitForLoads(deadline: Date().addingTimeInterval(loadTimeout))
+    }
+
+    /// 等所有分頁完成載入。
+    ///
+    /// **不可以只看 `isLoading == false`。** 剛開的分頁 `isLoading` 本來就是
+    /// false（請求都未開始），所以第一版在 0 秒就得出「10/10 已載入」——
+    /// 一個完全錯、但看起來很合理的結果。所以：
+    ///   1. 至少等 3 秒，才信「全部 loading 結束」
+    ///   2. 之後逐個分頁用 JS 讀 `document.readyState` 與 `location.href`
+    ///      （`isLoading` 分不出「載完」與「失敗」，`readyState` 分得出）
+    private func waitForLoads(deadline: Date) {
+        guard let controller else { return }
+        let pending = controller.debugTabs.filter(\.isLoading).count
+        let waited = Date().timeIntervalSince(openStartedAt)
+
+        if (pending == 0 && waited >= 3) || Date() > deadline {
+            probeAllTabs()
+            return
+        }
+
+        after(0.5) { self.waitForLoads(deadline: deadline) }
+    }
+
+    /// 逐個分頁問 renderer：`readyState|location.href`。
+    ///
+    /// 序列而不是並行：`probeJavaScript` 靠 `console.log` 回話，一次問 10 個
+    /// 會令輸出交錯難讀；而這一步只做一次，慢一兩秒不影響結果。
+    private func probeAllTabs() {
+        guard let controller else { return }
+        let surfaces = controller.debugCEFSurfaces
+        let tabs = controller.debugTabs
+        guard surfaces.count == tabs.count, !surfaces.isEmpty else {
+            finishLoadReport([])
+            return
+        }
+
+        var results: [(title: String, url: String, ready: String)] = []
+
+        func step(_ index: Int) {
+            guard index < surfaces.count else {
+                finishLoadReport(results)
+                return
+            }
+            surfaces[index].debugProbe("document.readyState + '|' + location.href") { value in
+                results.append((title: tabs[index].title,
+                                url: tabs[index].url,
+                                ready: value))
+                step(index + 1)
+            }
+        }
+        step(0)
+    }
+
+    private func finishLoadReport(_ results: [(title: String, url: String, ready: String)]) {
+        siteStatus = results.map { item in
+            let parts = item.ready.split(separator: "|", maxSplits: 1).map(String.init)
+            let state = parts.first ?? "?"
+            let href = parts.count > 1 ? parts[1] : ""
+            let loaded = (state == "complete" || state == "interactive")
+                && !href.isEmpty && href != "about:blank"
+            return (url: item.url, title: item.title, loaded: loaded, readyState: state)
+        }
+
+        let loadedCount = siteStatus.filter(\.loaded).count
+        shared.append("分頁載入：\(loadedCount)/\(siteStatus.count) readyState 正常"
+                      + String(format: "（等了 %.0fs）", Date().timeIntervalSince(openStartedAt)))
+        for site in siteStatus {
+            shared.append("   \(site.loaded ? "✓" : "✗") [\(site.readyState)] "
+                          + "\(site.title.prefix(36)) — \(site.url)")
+        }
+        shared.append("")
+        print("[soak] 載入完成：\(loadedCount)/\(siteStatus.count)")
+        beginSampling()
+    }
+
+    // MARK: 取樣
+
+    private func beginSampling() {
+        startTime = Date()
+        expectedSamples = Int(minutes * 60 / sampleInterval) + 1
+        previousSampleTime = startTime
+        let processes = ProcessSampler.bundleProcesses()
+        previousCPUTime = processes.reduce(0) { $0 + $1.cpuTime }
+            + ProcessSampler.ownFootprint().cpuTime
+
+        sample(reason: "00 起始")
+        firstFootprint = lastFootprint
+
+        sampleTimer = Timer.scheduledTimer(withTimeInterval: sampleInterval, repeats: true) { _ in
+            MainActor.assumeIsolated { self.sample(reason: nil) }
+        }
+        rotateTimer = Timer.scheduledTimer(withTimeInterval: cycle, repeats: true) { _ in
+            MainActor.assumeIsolated { self.rotate() }
+        }
+        endTimer = Timer.scheduledTimer(withTimeInterval: minutes * 60, repeats: false) { _ in
+            MainActor.assumeIsolated { self.finish() }
+        }
+        startWatchdog()
+
+        print("[soak] 開始計時：\(minutes) 分鐘")
+    }
+
+    /// 主執行緒心跳。看門狗跑在背景隊列，所以主執行緒卡住時它仍然活著 ——
+    /// 「app 沒有 crash 但已經不能動」是 soak 必須抓到的一種失敗。
+    private func startWatchdog() {
+        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        let threshold = max(sampleInterval * 2, 20)
+        // 明確用區域常數捕捉：`[shared]` 這種寫法在 Swift 6 會變成捕捉 self
+        // 的屬性，而 `DispatchSource` 的 handler 是 @Sendable —— 那會編不過。
+        let state = shared!
+        timer.schedule(deadline: .now() + threshold, repeating: 2)
+
+        // **一定要標明 `@Sendable`。** 這個 method 是 `@MainActor`，而在
+        // actor 隔離的上下文裡建立的非 Sendable closure 會**繼承**該隔離。
+        // 於是 handler 形式上是 MainActor，實際在背景隊列執行 —— 編譯器不會
+        // 阻止，但 Swift 6 runtime 每次呼叫都會印：
+        //   warning: data race detected: @MainActor function ... was not called on the main thread
+        // 實測在 48 秒的短跑裡就印了 15 次（每 2 秒一次）。
+        // 加 `@Sendable` 之後它才是真正的 nonisolated 閉包。
+        let handler: @Sendable () -> Void = {
+            let gap = state.secondsSinceHeartbeat()
+            if gap > threshold {
+                _ = state.recordStall(gap)
+                // 心跳歸零，避免同一次卡頓每 2 秒被記一次。
+                state.heartbeat()
+            }
+        }
+        timer.setEventHandler(handler: handler)
+        timer.resume()
+        watchdog = timer
+    }
+
+    private func sample(reason: String?) {
+        guard let controller else { return }
+        shared.heartbeat()
+
+        let processes = ProcessSampler.bundleProcesses()
+        let own = ProcessSampler.ownFootprint()
+        let totalCPU = processes.reduce(0) { $0 + $1.cpuTime } + own.cpuTime
+        let wall = Date().timeIntervalSince(previousSampleTime)
+        let cpuDelta = totalCPU >= previousCPUTime ? totalCPU - previousCPUTime : 0
+        previousCPUTime = totalCPU
+        previousSampleTime = Date()
+
+        let renderers = processes.filter { $0.path.contains("Helper (Renderer)") }.count
+        let footprint = ProcessSampler.totalFootprint(processes) + own.footprint
+        let elapsed = Date().timeIntervalSince(startTime)
+
+        sampleIndex += 1
+        lastFootprint = footprint
+        lastRendererCount = renderers
+        lastHelperCount = processes.count
+        lastMainFootprint = own.footprint
+        peakFootprint = max(peakFootprint, footprint)
+
+        // 5 分鐘之後才當作「穩定基線」：前幾分鐘瀏覽器仍在建快取、開連線，
+        // 用第一秒的數字去判斷泄漏，所有東西都會「泄漏」。
+        if baselineFootprint == 0, elapsed >= min(300, minutes * 60 / 6) {
+            baselineFootprint = footprint
+            baselineElapsed = elapsed
+        }
+
+        // `wall` 太短就不要算百分比：結束取樣與上一個樣本可能只差 20ms，
+        // 除以極小的分母會得出「124% CPU」這種看起來像 bug 的數字（實測見過）。
+        let cpuPercent = wall > 0.5 ? Double(cpuDelta) / 1e9 / wall * 100 : 0
+        // 不用 `String(format:)` 拼 `%@`：`formatBytes` 回 Swift String，
+        // 而 `%@` 的寬度修飾在不同平台上行為不一致。直接插值最穩。
+        let line = "t=" + String(format: "%5.0fs", elapsed)
+            + " 分頁=\(String(format: "%2d", controller.tabCount))"
+            + " renderer=\(String(format: "%2d", renderers))"
+            + " helper=\(String(format: "%2d", processes.count))"
+            + " 總mem=\(formatBytes(footprint))"
+            + " 主進程=\(formatBytes(own.footprint))"
+            + " CPU=" + String(format: "%5.1f%%", cpuPercent)
+            + " 終止=\(CEFEngine.rendererTerminations)"
+            + (reason.map { "  ← \($0)" } ?? "")
+        shared.append(line)
+
+        if reason != nil || sampleIndex % 8 == 0 {
+            print("[soak] \(line)")
+        }
+    }
+
+    // MARK: 輪換
+
+    private func rotate() {
+        guard let controller, controller.tabCount > 0 else { return }
+        activeIndex = (activeIndex + 1) % controller.tabCount
+        controller.debugActivate(index: activeIndex)
+
+        if activeIndex == 0 {
+            // 每完成一輪（10 個分頁各看過一次）就重新載入當前頁，
+            // 令 soak 不只是「靜態開著」—— 有導航、有網絡、有新的 renderer 工作。
+            cycles += 1
+            controller.debugActiveSurface?.reload()
+            shared.append("  ↻ 第 \(cycles) 輪完成，重新載入第 1 個分頁")
+        }
+    }
+
+    // MARK: 收尾
+
+    private func finish() {
+        sampleTimer?.invalidate()
+        rotateTimer?.invalidate()
+        endTimer?.invalidate()
+        watchdog?.cancel()
+        watchdog = nil
+
+        sample(reason: "結束")
+        let elapsed = Date().timeIntervalSince(startTime)
+        let crashReportsAfter = Self.crashReportCount()
+        let newCrashes = max(0, crashReportsAfter - crashReportsBefore)
+        let terminations = CEFEngine.rendererTerminations
+        let stalls = shared.stallTotal()
+        let loadedSites = siteStatus.filter(\.loaded).count
+
+        let growth: Double
+        if baselineFootprint > 0 {
+            growth = (Double(lastFootprint) - Double(baselineFootprint))
+                / Double(baselineFootprint) * 100
+        } else {
+            growth = 0
+        }
+
+        var lines = [
+            "",
+            "== 總結 ==",
+            String(format: "時長 %.2f 分鐘（取樣 %d 次 / 預期 %d）",
+                   elapsed / 60, sampleIndex, expectedSamples),
+            "分頁 \(controller?.tabCount ?? 0)（開始 10）；"
+                + "renderer \(lastRendererCount)、helper \(lastHelperCount)",
+            "記憶體 起始 \(formatBytes(firstFootprint)) → 結束 \(formatBytes(lastFootprint))"
+                + "（峰值 \(formatBytes(peakFootprint))，"
+                + String(format: "%.0fs 基線 ", baselineElapsed)
+                + "\(formatBytes(baselineFootprint))"
+                + String(format: "，變化 %+.1f%%）", growth),
+            "主進程 footprint \(formatBytes(lastMainFootprint))",
+            "renderer 非正常結束 \(terminations) 次",
+            "主執行緒卡頓 \(stalls) 次",
+            "新 crash report \(newCrashes) 份",
+            "網站載入 \(loadedSites)/\(siteStatus.count)",
+        ]
+
+        // 判定。每一條都對應一個「肉眼看不到」的失敗模式。
+        var failures: [String] = []
+        if sampleIndex < Int(Double(expectedSamples) * 0.8) {
+            failures.append("取樣數不足（\(sampleIndex)/\(expectedSamples)）")
+        }
+        if terminations > 0 {
+            failures.append("renderer 崩潰 \(terminations) 次")
+        }
+        if stalls > 0 {
+            failures.append("主執行緒卡頓 \(stalls) 次")
+        }
+        if newCrashes > 0 {
+            failures.append("新增 crash report \(newCrashes) 份")
+        }
+        if growth > 35 {
+            failures.append(String(format: "記憶體增長 %.1f%%（門檻 35%%）", growth))
+        }
+        if (controller?.tabCount ?? 0) != 10 {
+            failures.append("分頁數變成 \(controller?.tabCount ?? 0)（應為 10）")
+        }
+        if loadedSites < 7 {
+            failures.append("只有 \(loadedSites)/10 個網站載入成功")
+        }
+
+        lines.append("")
+        if failures.isEmpty {
+            lines.append("結果：PASS")
+        } else {
+            lines.append("結果：FAIL — \(failures.joined(separator: "；"))")
+        }
+
+        for line in lines {
+            shared.append(line)
+            print("[soak] \(line)")
+        }
+
+        if failures.isEmpty {
+            // 走正常的退出流程：這裡同時測「帶著 10 個已載入網站 quit」，
+            // 那是 C1 修過的那條路，值得每次 soak 都再走一次。
+            print("[soak] PASS，走正常退出流程")
+            NSApp.terminate(nil)
+        } else {
+            print("[soak] FAIL")
+            exit(2)
+        }
+    }
+
+    static func crashReportCount() -> Int {
+        let dir = ("~/Library/Logs/DiagnosticReports" as NSString).expandingTildeInPath
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []
+        return names.filter { $0.hasPrefix("Scope-") && $0.hasSuffix(".ips") }.count
+    }
+}
+
+// MARK: - 單一分頁記憶體
+
+/// `SCOPE_MEM_TEST=1`：量「1 個分頁」的成本。
+///
+/// 分兩次：新分頁頁面（引擎本身的底），然後載入一個真實網站。兩個數字的差
+/// 才是「一個網頁」的成本，而 baseline 是「就算不開網頁也要付」的部分 ——
+/// 之後 M3 做休眠時，能省的只有前者。
+@MainActor
+private enum MemoryProbe {
+
+    static func start(_ environment: [String: String]) {
+        let target = environment["SCOPE_MEM_URL"] ?? "https://example.com/"
+        print("[mem] 目標：\(target)")
+
+        waitForReady(attempt: 0) { controller in
+            baseline(controller) {
+                load(target, into: controller) {
+                    after(2.0) {
+                        let snapshot = measure(label: "真實網站")
+                        report(target: target, snapshot: snapshot)
+                        exit(0)
+                    }
+                }
+            }
+        }
+    }
+
+    private static func waitForReady(attempt: Int,
+                                     _ body: @escaping @MainActor (BrowserWindowController) -> Void) {
+        guard attempt < 150 else {
+            print("[mem] 等不到可用的視窗")
+            exit(2)
+        }
+        after(0.2) {
+            guard let controller = NSApp.windows
+                .compactMap({ $0.windowController as? BrowserWindowController })
+                .first,
+                controller.window?.isVisible == true,
+                let surface = controller.debugActiveCEFSurface,
+                surface.isBrowserCreated
+            else {
+                waitForReady(attempt: attempt + 1, body)
+                return
+            }
+            body(controller)
+        }
+    }
+
+    private static func baseline(_ controller: BrowserWindowController,
+                                 _ next: @escaping @MainActor () -> Void) {
+        // 新分頁頁面（about:blank 換成的內建頁）已經載入，等一拍讓 renderer 完成首次繪製。
+        after(1.5) {
+            let snapshot = measure(label: "新分頁（內建頁）")
+            print("[mem] 新分頁：總 \(formatBytes(snapshot.total))"
+                  + "（主進程 \(formatBytes(snapshot.main))，renderer \(snapshot.renderers)）")
+            next()
+        }
+    }
+
+    private static func load(_ raw: String, into controller: BrowserWindowController,
+                             _ next: @escaping @MainActor () -> Void) {
+        guard let url = URL(string: raw) else {
+            print("[mem] 網址無效：\(raw)")
+            exit(2)
+        }
+        controller.debugActiveSurface?.load(url)
+
+        // 等載入完成：`isLoading` 由 store 更新，輪詢它比猜時間可靠。
+        var waited = 0.0
+        func poll() {
+            after(0.25) {
+                waited += 0.25
+                let tab = controller.debugTabs.first
+                if tab?.isLoading == false || waited > 30 {
+                    print(String(format: "[mem] 載入結束（%.1fs）title=%@", waited, tab?.title ?? "nil"))
+                    next()
+                } else {
+                    poll()
+                }
+            }
+        }
+        poll()
+    }
+
+    struct Snapshot {
+        let label: String
+        let main: UInt64
+        let helpers: UInt64
+        let renderers: Int
+        let helperCount: Int
+        var total: UInt64 { main + helpers }
+    }
+
+    static func measure(label: String) -> Snapshot {
+        let processes = ProcessSampler.bundleProcesses()
+        let own = ProcessSampler.ownFootprint()
+        return Snapshot(label: label,
+                        main: own.footprint,
+                        helpers: ProcessSampler.totalFootprint(processes),
+                        renderers: processes.filter { $0.path.contains("Helper (Renderer)") }.count,
+                        helperCount: processes.count)
+    }
+
+    private static func report(target: String, snapshot: Snapshot) {
+        print("")
+        print("== 單一分頁記憶體 ==")
+        print("主進程            \(formatBytes(snapshot.main))")
+        print("helper（\(snapshot.helperCount) 個）  \(formatBytes(snapshot.helpers))")
+        print("總計              \(formatBytes(snapshot.total))")
+        print("renderer 數       \(snapshot.renderers)")
+        print("頁面              \(target)")
+        print("")
+        print("結果：PASS")
+    }
+}
+
+/// 在主執行緒延後執行。
+///
+/// 用 `DispatchQueue.main.asyncAfter` 而不是 `Timer`：`Timer` 需要 run loop
+/// 轉動才觸發，而診斷流程有時在 `CefInitialize` 阻塞期間排程 —— 那段時間
+/// run loop 不轉，一次過排的 timer 會在恢復時全部補跑（C2 踩過）。
+@MainActor
+private func after(_ seconds: Double, _ body: @escaping @MainActor () -> Void) {
+    DispatchQueue.main.asyncAfter(deadline: .now() + seconds) {
+        MainActor.assumeIsolated(body)
+    }
+}

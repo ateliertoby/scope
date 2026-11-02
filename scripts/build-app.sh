@@ -1,0 +1,159 @@
+#!/bin/bash
+# 組出可執行的 Scope.app（M1：含 CEF）。
+# 用法： ./scripts/build-app.sh [debug|release]
+# 說明： 不需要 Xcode、不需要 CMake，只用 Command Line Tools。
+#        --disable-sandbox 在一般 terminal 無害，在受限環境（例如 CI 沙箱）則必需。
+#
+# 一個 .app 裡面有五個 bundle：主 app + 四個 CEF helper。簽名必須由內而外
+# （helper → framework → 主 app），順序錯了 codesign 會留下無效的 seal，
+# 而症狀只是「app 開不起來」，不會告訴你原因。
+
+set -euo pipefail
+
+CONFIG="${1:-debug}"
+NAME="Scope"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+APP="$ROOT/build/${NAME}.app"
+CEF="$ROOT/vendor/cef"
+FRAMEWORK_NAME="Chromium Embedded Framework"
+
+cd "$ROOT"
+
+# ---------------------------------------------------------------- 依賴
+"$ROOT/scripts/fetch-cef.sh"
+"$ROOT/scripts/build-cef-wrapper.sh"
+
+# ---------------------------------------------------------------- 編譯
+echo "==> swift build -c $CONFIG"
+swift build -c "$CONFIG" --disable-sandbox
+
+BIN_DIR="$(swift build -c "$CONFIG" --disable-sandbox --show-bin-path)"
+for bin in "$NAME" ScopeSelfTest ScopeHelper; do
+  if [[ ! -x "$BIN_DIR/$bin" ]]; then
+    echo "error: 找不到執行檔 $BIN_DIR/$bin" >&2
+    exit 1
+  fi
+done
+
+# ---------------------------------------------------------------- 組裝
+echo "==> 組裝 $APP"
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
+
+cp "$BIN_DIR/$NAME" "$APP/Contents/MacOS/$NAME"
+# ScopeSelfTest 只在開發時用（C0–C1 的驗收入口），M5 打包前要移除。
+cp "$BIN_DIR/ScopeSelfTest" "$APP/Contents/MacOS/ScopeSelfTest"
+cp "$ROOT/Resources/Info.plist" "$APP/Contents/Info.plist"
+# 新分頁頁面。CEFSurface 用 Bundle.main 找它（about:blank 會被導到這裡）；
+# 找不到就退回真正的空白頁，所以直接 swift run 也不會壞。
+cp "$ROOT/Resources/newtab.html" "$APP/Contents/Resources/newtab.html"
+# C2 的輸入測試頁（焦點／點擊／鍵盤／滾輪）。只在診斷時載入，不是使用者會見到的頁面。
+cp "$ROOT/Resources/selftest.html" "$APP/Contents/Resources/selftest.html"
+
+# SwiftPM 產生的資源 bundle（目前沒有，但保留以免日後加資源時漏掉）
+for bundle in "$BIN_DIR"/*.bundle; do
+  [[ -e "$bundle" ]] || continue
+  cp -R "$bundle" "$APP/Contents/Resources/"
+done
+
+# ---------------------------------------------------------------- framework
+# ditto 比 cp -R 快，而且會保留 bundle 內的 symlink 與 metadata。
+echo "==> 複製 framework（約 341MB）"
+FRAMEWORK_SRC="$CEF/Release/${FRAMEWORK_NAME}.framework"
+FRAMEWORK_DST="$APP/Contents/Frameworks/${FRAMEWORK_NAME}.framework"
+ditto "$FRAMEWORK_SRC" "$FRAMEWORK_DST"
+
+# ---------------------------------------------------------------- helper ×4
+# 後綴（" (GPU)" 等）不能改：寫死在 CEF 的 cmake/cef_variables.cmake。
+# 前綴不能改：CEF 用**進程名**（不是 CFBundleName）去拼 helper 名。
+make_helper_for() {
+  local base="$1"       # 進程名，例如 Scope
+  local suffix="$2"     # "" / " (GPU)" / " (Renderer)" / " (Alerts)"
+  local id_suffix="$3"  # "" / ".gpu" / ".renderer" / ".alerts"
+  local label="${base} Helper${suffix}"
+  local bundle="$APP/Contents/Frameworks/${label}.app"
+
+  mkdir -p "$bundle/Contents/MacOS"
+  cp "$BIN_DIR/ScopeHelper" "$bundle/Contents/MacOS/${label}"
+  sed -e "s|__NAME__|${label}|g" \
+      -e "s|__EXECUTABLE__|${label}|g" \
+      -e "s|__IDENTIFIER__|app.scope.browser.helper${id_suffix}|g" \
+      "$ROOT/Resources/Helper-Info.plist" > "$bundle/Contents/Info.plist"
+
+  plutil -lint "$bundle/Contents/Info.plist" > /dev/null
+
+  # 檔名與 CFBundleExecutable 必須一致，否則 launchd 找不到執行檔，
+  # 而症狀會是 CEF log 裡一行 "GPU process launch failed"。
+  local declared
+  declared="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$bundle/Contents/Info.plist")"
+  if [[ "$declared" != "${label}" ]]; then
+    echo "error: $label 的 CFBundleExecutable 是 '$declared'" >&2
+    exit 1
+  fi
+}
+
+make_helper() { make_helper_for "$NAME" "$1" "$2"; }
+
+echo "==> 組裝 helper ×4"
+make_helper "" ""
+make_helper " (GPU)" ".gpu"
+make_helper " (Renderer)" ".renderer"
+make_helper " (Alerts)" ".alerts"
+
+# ---------------------------------------------------------------- 自我測試的 helper
+# 實測（2026-10-29）：CEF 找 helper 用的是**進程名**（argv[0] 的 basename），
+# 不是 CFBundleName，也不是主 app 的 CFBundleExecutable。
+# 所以 `Scope.app/Contents/MacOS/ScopeSelfTest` 會去找
+# `ScopeSelfTest Helper*.app` —— 而不是 `Scope Helper*.app`。
+# 這個發現是靠「CEF 從未 exec 過 helper」對比「把名字改對就馬上起三個子進程」得出的。
+#
+# 正式 app 的進程名就是 Scope，所以上面四個已經正確；這裡只是為診斷工具
+# 多造一組，讓自我測試跑在與正式 app 完全相同的 bundle 裡。
+if [[ "${SCOPE_SELFTEST_HELPERS:-0}" == "1" ]]; then
+  echo "==> 額外組裝 ScopeSelfTest 的 helper ×4（診斷用）"
+  make_helper_for "ScopeSelfTest" "" ""
+  make_helper_for "ScopeSelfTest" " (GPU)" ".gpu"
+  make_helper_for "ScopeSelfTest" " (Renderer)" ".renderer"
+  make_helper_for "ScopeSelfTest" " (Alerts)" ".alerts"
+fi
+
+plutil -lint "$APP/Contents/Info.plist" > /dev/null
+
+# ---------------------------------------------------------------- 簽名
+echo "==> ad-hoc 簽名（由內而外）"
+# 1) framework。CEF 出廠時是 linker-signed 的 adhoc 簽名（Sealed Resources=none），
+#    外層 app 一旦把它當成 nested code 封進自己的 seal，--verify 就會報
+#    "code has no resources but signature indicates they must be present"。
+#    所以要自己重簽一次，讓它成為一個「有資源 seal」的正常 bundle。
+#    341MB、220 個 locale 目錄，實測約 6 秒。
+codesign --force --sign - "$FRAMEWORK_DST" 2>/dev/null
+
+# 2) 四個 helper
+# 用 "* Helper*.app" 而不是 "${NAME} Helper*.app"：診斷用的
+# ScopeSelfTest Helper* 也要簽，否則 --verify 會失敗。
+for helper in "$APP/Contents/Frameworks/"*" Helper"*.app; do
+  codesign --force --sign - "$helper" 2>/dev/null
+done
+
+# 3) 主 app（不用 --deep：nested code 已經逐一簽過，--deep 只會掩蓋問題）
+codesign --force --sign - "$APP" 2>/dev/null
+
+if ! codesign --verify --deep --strict "$APP" 2>/dev/null; then
+  echo "warning: codesign --verify 未通過，列出細節：" >&2
+  codesign --verify --deep --strict --verbose=2 "$APP" || true
+fi
+
+# ---------------------------------------------------------------- 報告
+echo ""
+echo "==> 完成：$APP"
+echo ""
+echo "    大小      $(du -sh "$APP" | cut -f1)"
+echo "    簽名      $(codesign -dv "$APP" 2>&1 | grep -m1 'Identifier=' | sed 's/Identifier=//')"
+echo ""
+echo "    目錄結構："
+find "$APP/Contents" -maxdepth 3 -mindepth 1 \
+  \( -name "*.framework" -o -name "*.app" -o -path "*/MacOS/*" -o -name "Info.plist" \) \
+  | sed "s|$APP/Contents|      |" | sort
+echo ""
+echo "    開： open \"$APP\""
+echo "    測試： \"$APP/Contents/MacOS/ScopeSelfTest\""

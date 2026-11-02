@@ -1,0 +1,168 @@
+#import <AppKit/AppKit.h>
+#import <Foundation/Foundation.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+/// CEF 引擎的生命週期。
+///
+/// 這一層是 Swift 與 CEF 之間唯一的介面。Swift 看不到任何 CEF 型別、
+/// 看不到 C++、也看不到 `CefRefPtr` 的記憶體模型 —— 那些全部留在
+/// `ScopeEngine.mm` 裡面。
+///
+/// 為什麼不用 Swift 直接呼叫 CEF 的 C API：做得到，但會把 ref-counting
+/// 與 callback 的執行緒假設帶進 Swift，換來的是更難查的 crash。
+@interface ScopeEngine : NSObject
+
+/// 載入 framework 並呼叫 `CefInitialize`。
+///
+/// 必須在主執行緒、`NSApplication` 已建立、且尚未進入 `app.run()` 之前呼叫。
+/// 若回傳 YES，之後必須在程式結束前呼叫 `+shutdown`。
++ (BOOL)startWithCachePath:(NSString *)cachePath
+                    locale:(nullable NSString *)locale;
+
+/// 跑 CEF 的訊息泵，阻塞到 app 結束。
+///
+/// 這**不是** `[NSApp run]` 的等價品：CEF 的文件寫明「用它取代 app 自己提供的
+/// 訊息泵」。實測差別是決定性的 —— 用 `[NSApp run]` 時 `CreateBrowser` 回 true，
+/// 但 `OnAfterCreated` 永遠不會來（工作排在 CEF 的 UI thread 佇列上，沒有人抽）；
+/// 改用這個之後 browser 正常建立。
+///
+/// macOS 上它內部會驅動 Cocoa 的 run loop，所以視窗、選單、事件都照常運作。
++ (void)runMessageLoop;
+
+/// 呼叫 `CefShutdown`。必須在主執行緒，且 app 即將結束時。
++ (void)shutdown;
+
++ (BOOL)isRunning;
+
+/// 診斷用：把「編譯期版本（標頭）」與「執行期版本（framework）」並列。
+///
+/// 兩個版本必須一致。不一致代表 vendor/cef 換過但 wrapper 沒重編，
+/// 這種情況下 CEF 會用 API hash 檢查直接 crash，而且在 crash 之前
+/// 完全看不出原因。
++ (NSString *)versionString;
+
+/// CEF 自己的 log（含子進程啟動失敗的訊息）。用於診斷。
++ (NSString *)logPath;
+
+/// 由啟動到現在，renderer 進程非正常結束的次數（`OnRenderProcessTerminated`）。
+///
+/// 為什麼需要這個：主進程活著不代表沒有問題。renderer 崩了之後 CEF 會顯示
+/// 「Aw, Snap!」或自動重載，主進程一切正常 —— 只看「app 有冇死」會漏掉這一整類
+/// 失敗。長時間 soak 必須把這個數字算進驗收，否則「30 分鐘無 crash」可能只是
+/// 「30 分鐘內主進程冇死」。
+///
+/// 這是 monotonic 計數，不會歸零。
++ (NSInteger)rendererTerminationCount;
+
+@end
+
+#pragma mark - 瀏覽器視圖
+
+@class ScopeBrowserView;
+
+/// 從 CEF 回報給殼層的事件。
+///
+/// 全部在主執行緒回報。CEF 的 browser process UI thread 在 macOS 上就是
+/// 主執行緒，所以不需要再 hop 一次 —— 但這也意味著這些方法裡面不可以做
+/// 任何慢操作，否則會直接卡住整個 Web 引擎。
+/// 全部方法都是 @required（沒有 @optional）。
+///
+/// 理由：ObjC 呼叫 @optional 方法前必須自己 `respondsToSelector:`，忘了寫就是
+/// `unrecognized selector` 直接拋例外 —— 實測在 `OnAfterCreated` 上撞過一次。
+/// 兩邊都是我們的程式碼，與其依賴執行期檢查，不如讓編譯器要求全部實作。
+@protocol ScopeBrowserViewDelegate <NSObject>
+- (void)scopeBrowserDidStartLoading:(ScopeBrowserView *)view;
+- (void)scopeBrowserDidFinishLoading:(ScopeBrowserView *)view;
+- (void)scopeBrowser:(ScopeBrowserView *)view didChangeTitle:(nullable NSString *)title;
+- (void)scopeBrowser:(ScopeBrowserView *)view didChangeURL:(nullable NSString *)url;
+- (void)scopeBrowser:(ScopeBrowserView *)view didFailLoadWithMessage:(NSString *)message;
+/// 瀏覽器真的建立完成（`OnAfterCreated`）。在這之前 `loadURLString:` 只會排隊。
+- (void)scopeBrowserDidCreate:(ScopeBrowserView *)view;
+/// 瀏覽器已完全關閉（`OnBeforeClose`）。之後才可以安全銷毀這個 view。
+- (void)scopeBrowserDidClose:(ScopeBrowserView *)view;
+
+/// renderer 進程非正常結束（崩潰、被 OOM killer 殺、launch 失敗）。
+///
+/// `status` 是 `cef_termination_status_t`（1=非零退出、2=被殺、3=segfault、
+/// 4=OOM、5=launch failed）；`errorCode` 是 Chrome「Aw, Snap!」頁會顯示的碼。
+- (void)scopeBrowser:(ScopeBrowserView *)view
+    didTerminateRendererWithStatus:(NSInteger)status
+                         errorCode:(NSInteger)errorCode
+                           message:(NSString *)message;
+@end
+
+/// 一個 CEF 瀏覽器的宿主視圖（windowed 模式，不是 OSR）。
+///
+/// 這個 view 本身不是 CEF 的 view，而是它的**父視圖**：`CreateBrowser` 之後
+/// CEF 會把自己建立的原生 view 掛進來，尺寸跟隨這裡。所以殼層任何移除／隱藏／
+/// 移動的動作都只會動到這個容器，不會直接干擾 CEF 的視圖樹。
+///
+/// 為什麼是 windowed 而不是 OSR：OSR 等於自己實作輸入法。見 M1 計劃 D4。
+@interface ScopeBrowserView : NSView
+
+@property (nonatomic, weak, nullable) id<ScopeBrowserViewDelegate> delegate;
+
+/// 引擎已就緒且 `OnAfterCreated` 已回報。
+@property (nonatomic, readonly) BOOL isBrowserCreated;
+@property (nonatomic, readonly) BOOL canGoBack;
+@property (nonatomic, readonly) BOOL canGoForward;
+
+/// 最近一次由頁面回報的標題與網址（未建立時為 nil）。
+@property (nonatomic, readonly, copy, nullable) NSString *pageTitle;
+@property (nonatomic, readonly, copy, nullable) NSString *pageURL;
+
+/// 建立瀏覽器。必須在 `CefInitialize` 成功之後、主執行緒呼叫。
+/// 重複呼叫會被忽略，所以「建立」是幂等的。
+- (void)createBrowserIfNeeded;
+
+/// 載入網址。瀏覽器未建立時會先排隊，`OnAfterCreated` 之後自動送出。
+- (void)loadURLString:(NSString *)urlString;
+- (void)reload;
+- (void)stopLoading;
+- (void)goBack;
+- (void)goForward;
+
+/// 非同步關閉。收到 `scopeBrowserDidClose:` 之後才算真的結束。
+- (void)closeBrowser;
+
+/// 把鍵盤焦點交給頁面內容。分頁被切換到前景時呼叫。
+///
+/// **焦點一定要交給 CEF 自己那層 view**（`-cefContentView`），不是交給這個容器。
+/// 原因：`RenderWidgetHostViewCocoa` 才是 `NSTextInputClient` 的實作 ——
+/// 輸入法（含中文選字窗）、keyDown、mouseDown 全部由它處理。把它上一層的
+/// 容器設成 first responder，等於把鍵盤事件交到一個不認識它們的 NSView，
+/// 症狀是「打不到字，但完全不報錯」。
+- (void)focusContent;
+
+/// CEF 自己建立的原生 view（`GetWindowHandle()`）。未建立時 nil。
+///
+/// 診斷與焦點管理用。它是這個 view 的子視圖，CEF 建立之後才有。
+@property (nonatomic, readonly, nullable) NSView *cefContentView;
+
+#pragma mark 診斷（不需要螢幕截圖權限）
+
+/// 在頁面的主 frame 執行一段 **JS 表達式**，把 `String(結果)` 交回。
+///
+/// 通道是 `console.log`：`CefDisplayHandler::OnConsoleMessage` 是 CEF 提供、
+/// 唯一可以「由頁面回話給宿主」而不需要 `CefV8Handler` 的雙向通訊。
+/// 每一條訊息帶一個 token，所以可以同時有多個未完成的查詢。
+///
+/// 為什麼需要它：`GetText()` 只拿得到渲染後的文字，拿不到
+/// `document.activeElement`、`textarea.value`、`scrollY` —— 而 C2 要驗的
+/// 正好是這三樣。沒有這個通道，「打字有沒有進去」只能靠肉眼。
+///
+/// 2 秒內沒有回覆就回報「(逾時)」，不會讓呼叫者永遠等下去。
+- (void)probeJavaScript:(NSString *)expression
+             completion:(void (^)(NSString *result))completion;
+
+/// `GetMainFrame()->GetText()` —— 證明 renderer 真的建了 DOM。
+- (void)fetchTextWithCompletion:(void (^)(NSString *text))completion;
+
+/// `PrintToPDF` —— 證明 layout 與 paint 都跑過。
+- (void)writePDFToPath:(NSString *)path
+            completion:(void (^)(BOOL ok, NSString * _Nullable message))completion;
+
+@end
+
+NS_ASSUME_NONNULL_END

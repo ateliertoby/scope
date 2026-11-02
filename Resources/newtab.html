@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>新分頁</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root {
+    color-scheme: light dark;
+    --fg: #1d1d1f;
+    --muted: #86868b;
+    --line: rgba(0, 0, 0, 0.08);
+    --card: rgba(0, 0, 0, 0.03);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --fg: #f5f5f7;
+      --muted: #8e8e93;
+      --line: rgba(255, 255, 255, 0.10);
+      --card: rgba(255, 255, 255, 0.05);
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    font: 14px/1.6 -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang TC", sans-serif;
+    color: var(--fg);
+    background: Canvas;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    -webkit-font-smoothing: antialiased;
+  }
+  main {
+    width: min(560px, 82vw);
+    margin-top: -6vh;
+  }
+  h1 {
+    font-size: 26px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    margin: 0 0 4px;
+  }
+  p.sub {
+    margin: 0 0 28px;
+    color: var(--muted);
+    font-size: 13px;
+  }
+  ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    border-top: 1px solid var(--line);
+  }
+  li {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 10px 2px;
+    border-bottom: 1px solid var(--line);
+    color: var(--muted);
+    font-size: 13px;
+  }
+  kbd {
+    font: 12px/1 ui-monospace, "SF Mono", Menlo, monospace;
+    color: var(--fg);
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    padding: 4px 7px;
+    white-space: nowrap;
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1>Scope</h1>
+  <p class="sub">M1 · 內容層已接上 Chromium。這是內建的新分頁頁面。</p>
+  <ul>
+    <li><span>命令面板</span><kbd>⌘K</kbd></li>
+    <li><span>新分頁 / 關閉分頁</span><kbd>⌘T</kbd> <kbd>⌘W</kbd></li>
+    <li><span>重開已關閉的分頁</span><kbd>⇧⌘T</kbd></li>
+    <li><span>切換分頁</span><kbd>⌘1</kbd> … <kbd>⌘9</kbd></li>
+  </ul>
+</main>
+</body>
+</html>

@@ -1,0 +1,159 @@
+== Scope soak ==
+開始：2026-11-01T09:56:05Z
+計劃：30.0 分鐘 / 10 個網站 / 每 25s 切換 / 每 15s 取樣
+報告：/tmp/scope-soak/report-30min.txt
+
+載入 10 個網站…
+分頁載入：10/10 readyState 正常（等了 8s）
+   ✓ [complete] Example Domain — https://example.com/
+   ✓ [complete] Web browser - Wikipedia — https://en.wikipedia.org/wiki/Web_browser
+   ✓ [complete] Hacker News — https://news.ycombinator.com/
+   ✓ [complete] Welcome to Python.org — https://www.python.org/
+   ✓ [complete] HTTP: Hypertext Transfer Protocol |  — https://developer.mozilla.org/en-US/docs/Web/HTTP
+   ✓ [complete] Apple — https://www.apple.com/
+   ✓ [complete] GitHub · Change is constant. GitHub  — https://github.com/
+   ✓ [complete] BBC News - Breaking news, video and  — https://www.bbc.com/news
+   ✓ [complete] The Linux Kernel Archives — https://kernel.org/
+   ✓ [complete] SQLite Home Page — https://www.sqlite.org/index.html
+
+t=    0s 分頁=10 renderer=17 helper=20 總mem=2.25 GB 主進程=126.8 MB CPU=  0.0% 終止=0  ← 00 起始
+t=   15s 分頁=10 renderer=23 helper=26 總mem=2.07 GB 主進程=138.3 MB CPU= 57.1% 終止=0
+t=   30s 分頁=10 renderer=23 helper=26 總mem=2.01 GB 主進程=138.5 MB CPU= 52.1% 終止=0
+t=   45s 分頁=10 renderer=24 helper=27 總mem=2.08 GB 主進程=142.2 MB CPU= 52.0% 終止=0
+t=   60s 分頁=10 renderer=24 helper=27 總mem=1.92 GB 主進程=131.5 MB CPU= 43.3% 終止=0
+t=   75s 分頁=10 renderer=24 helper=27 總mem=1.96 GB 主進程=134.6 MB CPU= 38.3% 終止=0
+t=   90s 分頁=10 renderer=24 helper=27 總mem=1.97 GB 主進程=131.8 MB CPU= 35.4% 終止=0
+t=  105s 分頁=10 renderer=24 helper=27 總mem=1.97 GB 主進程=132.3 MB CPU= 45.8% 終止=0
+t=  120s 分頁=10 renderer=24 helper=27 總mem=2.03 GB 主進程=132.1 MB CPU= 45.9% 終止=0
+t=  135s 分頁=10 renderer=24 helper=27 總mem=2.01 GB 主進程=132.2 MB CPU= 46.4% 終止=0
+t=  150s 分頁=10 renderer=24 helper=27 總mem=2.01 GB 主進程=132.1 MB CPU= 46.3% 終止=0
+t=  165s 分頁=10 renderer=24 helper=27 總mem=1.98 GB 主進程=132.7 MB CPU= 49.1% 終止=0
+t=  180s 分頁=10 renderer=24 helper=27 總mem=1.83 GB 主進程=132.8 MB CPU= 33.0% 終止=0
+t=  195s 分頁=10 renderer=24 helper=27 總mem=1.62 GB 主進程=133.1 MB CPU= 10.6% 終止=0
+t=  210s 分頁=10 renderer=24 helper=27 總mem=1.59 GB 主進程=135.1 MB CPU=  9.7% 終止=0
+t=  225s 分頁=10 renderer=24 helper=27 總mem=1.61 GB 主進程=134.3 MB CPU=  4.3% 終止=0
+t=  240s 分頁=10 renderer=24 helper=27 總mem=1.62 GB 主進程=142.3 MB CPU=  9.7% 終止=0
+  ↻ 第 1 輪完成，重新載入第 1 個分頁
+t=  255s 分頁=10 renderer=24 helper=27 總mem=1.59 GB 主進程=141.0 MB CPU=  8.1% 終止=0
+t=  270s 分頁=10 renderer=24 helper=27 總mem=1.57 GB 主進程=140.8 MB CPU=  4.1% 終止=0
+t=  285s 分頁=10 renderer=24 helper=27 總mem=1.58 GB 主進程=140.8 MB CPU=  4.5% 終止=0
+t=  300s 分頁=10 renderer=24 helper=27 總mem=1.56 GB 主進程=141.0 MB CPU=  2.7% 終止=0
+t=  315s 分頁=10 renderer=24 helper=27 總mem=1.59 GB 主進程=152.1 MB CPU=  7.7% 終止=0
+t=  330s 分頁=10 renderer=24 helper=27 總mem=1.61 GB 主進程=144.5 MB CPU=  3.2% 終止=0
+t=  345s 分頁=10 renderer=24 helper=27 總mem=1.63 GB 主進程=144.3 MB CPU=  5.0% 終止=0
+t=  360s 分頁=10 renderer=24 helper=27 總mem=1.60 GB 主進程=144.3 MB CPU=  3.3% 終止=0
+t=  375s 分頁=10 renderer=24 helper=27 總mem=1.60 GB 主進程=151.7 MB CPU=  6.9% 終止=0
+t=  390s 分頁=10 renderer=24 helper=27 總mem=1.68 GB 主進程=144.7 MB CPU=  5.0% 終止=0
+t=  405s 分頁=10 renderer=24 helper=27 總mem=1.80 GB 主進程=144.8 MB CPU= 16.3% 終止=0
+t=  420s 分頁=10 renderer=24 helper=27 總mem=1.78 GB 主進程=144.6 MB CPU= 44.2% 終止=0
+t=  435s 分頁=10 renderer=24 helper=27 總mem=1.64 GB 主進程=146.5 MB CPU= 23.8% 終止=0
+t=  450s 分頁=10 renderer=24 helper=27 總mem=1.63 GB 主進程=152.6 MB CPU= 12.3% 終止=0
+t=  465s 分頁=10 renderer=24 helper=27 總mem=1.63 GB 主進程=160.0 MB CPU=  8.8% 終止=0
+t=  480s 分頁=10 renderer=24 helper=27 總mem=1.68 GB 主進程=162.8 MB CPU= 19.5% 終止=0
+t=  495s 分頁=10 renderer=24 helper=27 總mem=1.64 GB 主進程=161.7 MB CPU= 12.1% 終止=0
+  ↻ 第 2 輪完成，重新載入第 1 個分頁
+t=  510s 分頁=10 renderer=24 helper=27 總mem=1.64 GB 主進程=163.1 MB CPU= 12.0% 終止=0
+t=  525s 分頁=10 renderer=24 helper=27 總mem=1.61 GB 主進程=163.1 MB CPU=  4.5% 終止=0
+t=  540s 分頁=10 renderer=24 helper=27 總mem=1.61 GB 主進程=163.1 MB CPU=  2.0% 終止=0
+t=  555s 分頁=10 renderer=24 helper=27 總mem=1.69 GB 主進程=180.5 MB CPU=  9.0% 終止=0
+t=  570s 分頁=10 renderer=24 helper=27 總mem=1.62 GB 主進程=175.3 MB CPU=  7.5% 終止=0
+t=  585s 分頁=10 renderer=24 helper=27 總mem=1.66 GB 主進程=175.3 MB CPU=  4.2% 終止=0
+t=  600s 分頁=10 renderer=24 helper=27 總mem=1.66 GB 主進程=175.5 MB CPU=  7.3% 終止=0
+t=  615s 分頁=10 renderer=24 helper=27 總mem=1.68 GB 主進程=178.6 MB CPU=  9.3% 終止=0
+t=  630s 分頁=10 renderer=24 helper=27 總mem=1.74 GB 主進程=171.0 MB CPU=  5.6% 終止=0
+t=  645s 分頁=10 renderer=24 helper=27 總mem=1.71 GB 主進程=170.9 MB CPU=  1.5% 終止=0
+t=  660s 分頁=10 renderer=24 helper=27 總mem=1.81 GB 主進程=171.0 MB CPU= 29.8% 終止=0
+t=  675s 分頁=10 renderer=24 helper=27 總mem=1.86 GB 主進程=175.2 MB CPU= 51.9% 終止=0
+t=  690s 分頁=10 renderer=24 helper=27 總mem=1.73 GB 主進程=178.8 MB CPU= 12.8% 終止=0
+t=  705s 分頁=10 renderer=24 helper=27 總mem=1.70 GB 主進程=182.0 MB CPU= 16.2% 終止=0
+t=  720s 分頁=10 renderer=24 helper=27 總mem=1.72 GB 主進程=187.4 MB CPU= 20.8% 終止=0
+t=  735s 分頁=10 renderer=24 helper=27 總mem=1.73 GB 主進程=186.9 MB CPU= 13.6% 終止=0
+t=  750s 分頁=10 renderer=24 helper=27 總mem=1.73 GB 主進程=187.5 MB CPU= 23.7% 終止=0
+  ↻ 第 3 輪完成，重新載入第 1 個分頁
+t=  765s 分頁=10 renderer=24 helper=27 總mem=1.65 GB 主進程=186.8 MB CPU=  8.6% 終止=0
+t=  780s 分頁=10 renderer=24 helper=27 總mem=1.67 GB 主進程=186.8 MB CPU=  6.5% 終止=0
+t=  795s 分頁=10 renderer=24 helper=27 總mem=1.72 GB 主進程=188.0 MB CPU= 12.1% 終止=0
+t=  810s 分頁=10 renderer=24 helper=27 總mem=1.64 GB 主進程=186.8 MB CPU=  6.3% 終止=0
+t=  825s 分頁=10 renderer=24 helper=27 總mem=1.64 GB 主進程=186.8 MB CPU=  0.8% 終止=0
+t=  840s 分頁=10 renderer=24 helper=27 總mem=1.67 GB 主進程=186.8 MB CPU=  7.0% 終止=0
+t=  855s 分頁=10 renderer=24 helper=27 總mem=1.74 GB 主進程=187.7 MB CPU= 12.2% 終止=0
+t=  870s 分頁=10 renderer=24 helper=27 總mem=1.64 GB 主進程=186.7 MB CPU=  5.5% 終止=0
+t=  885s 分頁=10 renderer=24 helper=27 總mem=1.73 GB 主進程=186.6 MB CPU=  2.3% 終止=0
+t=  900s 分頁=10 renderer=24 helper=27 總mem=1.72 GB 主進程=186.9 MB CPU=  2.1% 終止=0
+t=  915s 分頁=10 renderer=24 helper=27 總mem=1.93 GB 主進程=187.4 MB CPU= 55.2% 終止=0
+t=  930s 分頁=10 renderer=24 helper=27 總mem=1.79 GB 主進程=187.0 MB CPU= 46.5% 終止=0
+t=  945s 分頁=10 renderer=24 helper=27 總mem=1.68 GB 主進程=187.0 MB CPU= 17.7% 終止=0
+t=  960s 分頁=10 renderer=24 helper=27 總mem=1.79 GB 主進程=188.2 MB CPU= 27.4% 終止=0
+t=  975s 分頁=10 renderer=24 helper=27 總mem=1.79 GB 主進程=187.1 MB CPU= 17.0% 終止=0
+t=  990s 分頁=10 renderer=24 helper=27 總mem=1.69 GB 主進程=187.1 MB CPU= 23.8% 終止=0
+  ↻ 第 4 輪完成，重新載入第 1 個分頁
+t= 1005s 分頁=10 renderer=24 helper=27 總mem=1.80 GB 主進程=187.0 MB CPU= 30.5% 終止=0
+t= 1020s 分頁=10 renderer=24 helper=27 總mem=1.70 GB 主進程=187.0 MB CPU=  8.3% 終止=0
+t= 1035s 分頁=10 renderer=24 helper=27 總mem=1.75 GB 主進程=188.0 MB CPU= 15.0% 終止=0
+t= 1050s 分頁=10 renderer=24 helper=27 總mem=1.68 GB 主進程=186.9 MB CPU=  7.0% 終止=0
+t= 1065s 分頁=10 renderer=24 helper=27 總mem=1.67 GB 主進程=187.0 MB CPU=  1.8% 終止=0
+t= 1080s 分頁=10 renderer=24 helper=27 總mem=1.71 GB 主進程=187.0 MB CPU=  6.5% 終止=0
+t= 1095s 分頁=10 renderer=24 helper=27 總mem=1.80 GB 主進程=188.5 MB CPU= 16.8% 終止=0
+t= 1110s 分頁=10 renderer=24 helper=27 總mem=1.70 GB 主進程=186.8 MB CPU= 14.9% 終止=0
+t= 1125s 分頁=10 renderer=24 helper=27 總mem=1.68 GB 主進程=186.8 MB CPU=  1.2% 終止=0
+t= 1140s 分頁=10 renderer=24 helper=27 總mem=1.78 GB 主進程=186.8 MB CPU=  2.8% 終止=0
+t= 1155s 分頁=10 renderer=24 helper=27 總mem=1.99 GB 主進程=187.5 MB CPU= 28.1% 終止=0
+t= 1170s 分頁=10 renderer=24 helper=27 總mem=1.90 GB 主進程=187.0 MB CPU= 52.3% 終止=0
+t= 1185s 分頁=10 renderer=24 helper=27 總mem=1.76 GB 主進程=187.0 MB CPU= 36.3% 終止=0
+t= 1200s 分頁=10 renderer=24 helper=27 總mem=1.82 GB 主進程=189.1 MB CPU= 32.4% 終止=0
+t= 1215s 分頁=10 renderer=24 helper=27 總mem=1.84 GB 主進程=187.3 MB CPU= 22.8% 終止=0
+t= 1230s 分頁=10 renderer=24 helper=27 總mem=1.92 GB 主進程=187.8 MB CPU= 38.2% 終止=0
+t= 1245s 分頁=10 renderer=24 helper=27 總mem=1.85 GB 主進程=187.3 MB CPU= 32.0% 終止=0
+  ↻ 第 5 輪完成，重新載入第 1 個分頁
+t= 1260s 分頁=10 renderer=24 helper=27 總mem=1.83 GB 主進程=187.5 MB CPU= 25.6% 終止=0
+t= 1275s 分頁=10 renderer=24 helper=27 總mem=1.86 GB 主進程=188.1 MB CPU= 25.1% 終止=0
+t= 1290s 分頁=10 renderer=24 helper=27 總mem=1.77 GB 主進程=187.5 MB CPU= 10.3% 終止=0
+t= 1305s 分頁=10 renderer=24 helper=27 總mem=1.78 GB 主進程=187.6 MB CPU=  1.5% 終止=0
+t= 1320s 分頁=10 renderer=24 helper=27 總mem=1.77 GB 主進程=187.5 MB CPU=  1.0% 終止=0
+t= 1335s 分頁=10 renderer=24 helper=27 總mem=1.90 GB 主進程=187.8 MB CPU= 23.6% 終止=0
+t= 1350s 分頁=10 renderer=24 helper=27 總mem=1.95 GB 主進程=187.6 MB CPU= 13.3% 終止=0
+t= 1365s 分頁=10 renderer=24 helper=27 總mem=1.76 GB 主進程=187.2 MB CPU=  6.4% 終止=0
+t= 1380s 分頁=10 renderer=24 helper=27 總mem=1.85 GB 主進程=187.2 MB CPU=  2.8% 終止=0
+t= 1395s 分頁=10 renderer=24 helper=27 總mem=1.93 GB 主進程=187.8 MB CPU= 17.1% 終止=0
+t= 1410s 分頁=10 renderer=24 helper=27 總mem=1.93 GB 主進程=187.4 MB CPU= 40.0% 終止=0
+t= 1425s 分頁=10 renderer=24 helper=27 總mem=1.93 GB 主進程=187.4 MB CPU= 46.1% 終止=0
+t= 1440s 分頁=10 renderer=24 helper=27 總mem=1.95 GB 主進程=188.8 MB CPU= 43.4% 終止=0
+t= 1455s 分頁=10 renderer=24 helper=27 總mem=1.96 GB 主進程=187.4 MB CPU= 27.3% 終止=0
+t= 1470s 分頁=10 renderer=24 helper=27 總mem=1.95 GB 主進程=188.0 MB CPU= 56.9% 終止=0
+t= 1485s 分頁=10 renderer=24 helper=27 總mem=1.97 GB 主進程=187.4 MB CPU= 23.5% 終止=0
+t= 1500s 分頁=10 renderer=24 helper=27 總mem=1.87 GB 主進程=187.4 MB CPU= 23.6% 終止=0
+  ↻ 第 6 輪完成，重新載入第 1 個分頁
+t= 1515s 分頁=10 renderer=24 helper=27 總mem=1.94 GB 主進程=187.9 MB CPU= 50.3% 終止=0
+t= 1530s 分頁=10 renderer=24 helper=27 總mem=1.91 GB 主進程=187.3 MB CPU=  3.0% 終止=0
+t= 1545s 分頁=10 renderer=24 helper=27 總mem=1.89 GB 主進程=187.3 MB CPU=  1.4% 終止=0
+t= 1560s 分頁=10 renderer=24 helper=27 總mem=1.88 GB 主進程=187.3 MB CPU=  2.6% 終止=0
+t= 1575s 分頁=10 renderer=24 helper=27 總mem=1.93 GB 主進程=187.5 MB CPU= 23.8% 終止=0
+t= 1590s 分頁=10 renderer=24 helper=27 總mem=2.10 GB 主進程=187.1 MB CPU= 19.4% 終止=0
+t= 1605s 分頁=10 renderer=24 helper=27 總mem=1.86 GB 主進程=187.1 MB CPU=  3.8% 終止=0
+t= 1620s 分頁=10 renderer=24 helper=27 總mem=1.83 GB 主進程=187.1 MB CPU=  1.1% 終止=0
+t= 1635s 分頁=10 renderer=24 helper=27 總mem=2.07 GB 主進程=187.6 MB CPU= 24.9% 終止=0
+t= 1650s 分頁=10 renderer=24 helper=27 總mem=1.97 GB 主進程=187.2 MB CPU= 13.6% 終止=0
+t= 1665s 分頁=10 renderer=24 helper=27 總mem=2.06 GB 主進程=187.2 MB CPU= 53.0% 終止=0
+t= 1680s 分頁=10 renderer=24 helper=27 總mem=2.02 GB 主進程=187.3 MB CPU= 54.7% 終止=0
+t= 1695s 分頁=10 renderer=24 helper=27 總mem=1.90 GB 主進程=187.4 MB CPU= 36.8% 終止=0
+t= 1710s 分頁=10 renderer=24 helper=27 總mem=2.05 GB 主進程=187.3 MB CPU= 61.6% 終止=0
+t= 1725s 分頁=10 renderer=24 helper=27 總mem=2.05 GB 主進程=187.3 MB CPU= 28.2% 終止=0
+t= 1740s 分頁=10 renderer=24 helper=27 總mem=2.05 GB 主進程=187.3 MB CPU= 31.6% 終止=0
+  ↻ 第 7 輪完成，重新載入第 1 個分頁
+t= 1755s 分頁=10 renderer=24 helper=27 總mem=2.09 GB 主進程=187.5 MB CPU= 68.0% 終止=0
+t= 1770s 分頁=10 renderer=24 helper=27 總mem=1.94 GB 主進程=187.1 MB CPU= 16.5% 終止=0
+t= 1785s 分頁=10 renderer=24 helper=27 總mem=1.94 GB 主進程=187.1 MB CPU=  1.6% 終止=0
+t= 1800s 分頁=10 renderer=24 helper=27 總mem=1.94 GB 主進程=187.0 MB CPU=  1.0% 終止=0
+t= 1800s 分頁=10 renderer=24 helper=27 總mem=1.91 GB 主進程=187.1 MB CPU=  0.0% 終止=0  ← 結束
+
+== 總結 ==
+時長 30.00 分鐘（取樣 122 次 / 預期 121）
+分頁 10（開始 10）；renderer 24、helper 27
+記憶體 起始 2.25 GB → 結束 1.91 GB（峰值 2.25 GB，300s 基線 1.56 GB，變化 +22.3%）
+主進程 footprint 187.1 MB
+renderer 非正常結束 0 次
+主執行緒卡頓 0 次
+新 crash report 0 份
+網站載入 10/10
+
+結果：PASS
