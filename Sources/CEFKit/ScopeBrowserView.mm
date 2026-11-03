@@ -8,12 +8,18 @@
 #include "include/cef_life_span_handler.h"
 #include "include/cef_load_handler.h"
 #include "include/cef_process_message.h"
+#include "include/cef_request.h"
 #include "include/cef_request_handler.h"
+#include "include/cef_resource_request_handler.h"
+#include "include/cef_response.h"
 #include "include/cef_string_visitor.h"
 #include "include/cef_values.h"
 #include "include/wrapper/cef_helpers.h"
 
+#include "ResourceLedgerBridge.h"
+
 #include <atomic>
+#include <chrono>
 #include <map>
 #include <mutex>
 #include <set>
@@ -140,6 +146,97 @@ void HandshakeLog(NSString *line) {
 - (void)cefRequestsFocus;
 @end
 
+// MARK: - 網路記帳 handler（IO 執行緒）
+
+/// 每個請求一個實例。
+///
+/// CEF 對每個請求呼叫一次 `GetResourceRequestHandler`，所以「開始時間」可以直接
+/// 存在實例裡，不需要用 request id 去對一張表 —— 那張表一定會漏（取消的請求
+/// 沒有完成回呼），漏掉的那一筆會永遠留在記憶體裡，還會在 id 重用時接到錯的請求。
+class ScopeResourceRecorder : public CefResourceRequestHandler {
+ public:
+  ScopeResourceRecorder(int browserID, int resourceType,
+                        const CefString &url, const CefString &firstParty)
+      : browser_id_(browserID),
+        resource_type_(resourceType),
+        url_(url.ToString()),
+        first_party_(firstParty.ToString()) {}
+
+  ReturnValue OnBeforeResourceLoad(CefRefPtr<CefBrowser> browser,
+                                   CefRefPtr<CefFrame> frame,
+                                   CefRefPtr<CefRequest> request,
+                                   CefRefPtr<CefCallback> callback) override {
+    // 重定向時 CEF 會再叫一次（同一個 request、同一個 handler）。
+    // 每次重設開始時間，令 duration 是「最後一段」而不是整條鏈；但開始只數一次，
+    // 否則一條重定向會被算成三個請求。
+    started_ = std::chrono::steady_clock::now();
+    if (!counted_start_) {
+      counted_start_ = true;
+      ScopeResourceNoteStarted();
+    }
+    return RV_CONTINUE;
+  }
+
+  /// 收到回應標頭。**不可以改 response，所以回 false。**
+  ///
+  /// 這是唯一能分開「伺服器幾時回應」與「整份文件幾時讀完」的地方。
+  bool OnResourceResponse(CefRefPtr<CefBrowser> browser,
+                          CefRefPtr<CefFrame> frame,
+                          CefRefPtr<CefRequest> request,
+                          CefRefPtr<CefResponse> response) override {
+    if (!got_response_) {
+      got_response_ = true;
+      ttfb_ms_ = std::chrono::duration<double, std::milli>(
+                     std::chrono::steady_clock::now() - started_).count();
+    }
+    return false;
+  }
+
+  void OnResourceLoadComplete(CefRefPtr<CefBrowser> browser,
+                              CefRefPtr<CefFrame> frame,
+                              CefRefPtr<CefRequest> request,
+                              CefRefPtr<CefResponse> response,
+                              URLRequestStatus status,
+                              int64_t received_content_length) override {
+    // 取消（導航打斷、window.stop()）不是「0 bytes 的正常請求」。
+    // 混進去會令平均值與排行榜都失真，所以分開數。
+    if (status == UR_CANCELED) {
+      ScopeResourceNoteCancelled();
+      return;
+    }
+    const auto elapsed = std::chrono::steady_clock::now() - started_;
+    const double milliseconds =
+        std::chrono::duration<double, std::milli>(elapsed).count();
+    // 重定向之後 request 的 URL 才是最終那個。用完成時的，不要用開始時的。
+    std::string url =
+        request != nullptr ? request->GetURL().ToString() : std::string();
+    if (url.empty()) {
+      url = url_;
+    }
+    const int status_code = response != nullptr ? response->GetStatus() : 0;
+    // received_content_length 是實際收到的 body bytes。快取命中是 0 —— 那是
+    // 「量到 0」，不是「量不到」；負值才代表不知道。兩者在 Swift 那邊分開。
+    ScopeResourceRecord(browser_id_, resource_type_, url.c_str(),
+                        first_party_.c_str(), received_content_length,
+                        milliseconds, got_response_ ? ttfb_ms_ : -1.0,
+                        status_code);
+  }
+
+ private:
+  const int browser_id_;
+  const int resource_type_;
+  const std::string url_;
+  const std::string first_party_;
+  std::chrono::steady_clock::time_point started_ =
+      std::chrono::steady_clock::now();
+  bool counted_start_ = false;
+  /// 重定向會令 `OnResourceResponse` 多次觸發；只記第一次（真正的第一口位元組）。
+  bool got_response_ = false;
+  double ttfb_ms_ = -1;
+
+  IMPLEMENT_REFCOUNTING(ScopeResourceRecorder);
+};
+
 // MARK: - Client（CefClient + 四個 handler）
 
 /// 一個 browser 一個 client。
@@ -211,6 +308,31 @@ class ScopeClient : public CefClient,
   }
 
   // --- CefRequestHandler ---
+
+  /// 每個請求都會經過這裡（**IO 執行緒**）。
+  ///
+  /// 回傳非 null 之後 `OnBeforeResourceLoad`／`OnResourceLoadComplete` 才會被呼叫。
+  /// **絕對不可以碰 `view_`** —— 那是 UI 執行緒的東西，在 IO 執行緒讀它是資料競爭，
+  /// 而症狀是隨機的怪數字，不是 crash。這裡只取 `browser->GetIdentifier()`
+  /// （文件保證任何執行緒可讀）。
+  CefRefPtr<CefResourceRequestHandler> GetResourceRequestHandler(
+      CefRefPtr<CefBrowser> browser,
+      CefRefPtr<CefFrame> frame,
+      CefRefPtr<CefRequest> request,
+      bool is_navigation,
+      bool is_download,
+      const CefString &request_initiator,
+      bool &disable_default_handling) override {
+    if (request == nullptr) {
+      return nullptr;
+    }
+    // 不要動 disable_default_handling：那是「這個請求交給 embedder 自己處理」。
+    // 我們只是旁觀者，設成 true 會令整個網站載不出來。
+    const int browserID = browser != nullptr ? browser->GetIdentifier() : -1;
+    return new ScopeResourceRecorder(browserID, (int)request->GetResourceType(),
+                                     request->GetURL(),
+                                     request->GetFirstPartyForCookies());
+  }
 
   void OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser,
                                  TerminationStatus status,
@@ -618,6 +740,13 @@ class ScopeClient : public CefClient,
   CefRefPtr<CefBrowser> browser = [self browser];
   if (browser != nullptr) {
     browser->Reload();
+  }
+}
+
+- (void)reloadIgnoringCache {
+  CefRefPtr<CefBrowser> browser = [self browser];
+  if (browser != nullptr) {
+    browser->ReloadIgnoreCache();
   }
 }
 

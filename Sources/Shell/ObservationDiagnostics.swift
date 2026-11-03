@@ -24,6 +24,17 @@ enum ObservationDiagnostics {
     /// 重複的那個是唯一能驗「兩個 tab 共用一個 renderer」的場景，
     /// 而這個場景正是 D2 攤分規則存在的理由。
     private static var sites: [String] {
+        // `SCOPE_OBS_SITES="url1,url2"` 可以換掉預設清單。用途：把「5 個站同時載入」
+        // 拆成「一個站單獨載入」來對照 —— 兩者的耗時差很遠，而原因可能是排隊
+        // 而不是伺服器（C2 就是靠這個拆開一個 10 秒的 document）。
+        if let override = ProcessInfo.processInfo.environment["SCOPE_OBS_SITES"] {
+            let list = override.split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            if !list.isEmpty {
+                return list
+            }
+        }
         let base = Array(SoakDiagnostics.sites.prefix(4))
         return base + [base[0]]
     }
@@ -42,6 +53,13 @@ enum ObservationDiagnostics {
     private static var terminationsBeforeKill = 0
     private static var closedBrowserID: Int?
 
+    /// C2：累積的網路記帳。排空是消費性的，所以整個診斷只養一個。
+    private static var ledger = NetworkLedger()
+    /// 軟重載／硬重載那一段的量。兩個要對照。
+    private static var softReloadUsage = (bytes: UInt64(0), requests: 0)
+    private static var hardReloadUsage = (bytes: UInt64(0), requests: 0)
+    private static var reloadTabID: UUID?
+
     // MARK: - 入口
 
     /// `SCOPE_OBS_TEST=1`
@@ -58,6 +76,7 @@ enum ObservationDiagnostics {
         try? FileManager.default.removeItem(atPath: logPath)
         FileManager.default.createFile(atPath: sentinelPath, contents: Data())
         Observation.resetHandshake()
+        ResourceStream.reset()
     }
 
     private static func waitForWindow(attempt: Int) {
@@ -87,7 +106,7 @@ enum ObservationDiagnostics {
 
     private static func start() {
         print("")
-        print("== M2 C0／C1：握手、取樣、歸因 ==")
+        print("== M2 C0／C1／C2：握手、取樣、歸因、網路記帳 ==")
         for (index, site) in sites.enumerated() {
             print("        \(index): \(site)")
         }
@@ -193,6 +212,302 @@ enum ObservationDiagnostics {
         }
     }
 
+    // MARK: - C2：網路記帳
+
+    /// 上一份網路報告。`tabUsage` 用它，避免重複排空（排空是消費性的）。
+    ///
+    /// 用 optional 而不是「造一份空報告」：`NetworkReport` 的成員初始化器是
+    /// internal，而且一份「看起來像真的」的空報告比 nil 更危險 —— 它會令
+    /// 「還沒有資料」與「量到 0」再次混在一起。
+    private static var lastNetworkReport: NetworkReport?
+
+    /// 把引擎的環排空 → 轉成 `ResourceEvent` → 餵給 ledger → 回一份報告。
+    ///
+    /// 轉換刻意逐個欄位寫出來，不用一行 `map`：漏一個欄位（例如 `urlTruncated`）
+    /// 不會編譯失敗，只會令報告安靜地少一種資訊。
+    @discardableResult
+    private static func drainNetwork() -> NetworkReport {
+        let samples = ResourceStream.drain()
+        let tabs = controller.map { $0.debugTabs } ?? []
+        var tabIDByBrowser: [Int: UUID] = [:]
+        var titles: [UUID: String] = [:]
+        for tab in tabs {
+            tabIDByBrowser[tab.browserIdentifier] = tab.id
+            titles[tab.id] = tab.title
+        }
+        let events = samples.map { sample in
+            ResourceEvent(sequence: sample.sequence,
+                          browserID: sample.browserID,
+                          rawType: sample.rawType,
+                          url: sample.url,
+                          firstParty: sample.firstParty,
+                          transferBytes: sample.transferBytes,
+                          durationMS: sample.durationMS,
+                          ttfbMS: sample.ttfbMS,
+                          httpStatus: sample.httpStatus,
+                          urlTruncated: sample.urlTruncated,
+                          tabID: tabIDByBrowser[sample.browserID])
+        }
+        ledger.noteEngineCounters(dropped: ResourceStream.droppedEvents,
+                                  cancelled: ResourceStream.cancelledRequests)
+        ledger.ingest(events)
+        let report = ledger.report(titles: titles)
+        lastNetworkReport = report
+        return report
+    }
+
+    /// 每個分頁目前的 bytes／條數，用來算「這一段去了哪裡」。
+    private static func rowSnapshot() -> [UUID: (bytes: UInt64, requests: Int)] {
+        var result: [UUID: (bytes: UInt64, requests: Int)] = [:]
+        for row in lastNetworkReport?.tabs ?? [] {
+            result[row.id] = (row.bytes, row.requestCount)
+        }
+        return result
+    }
+
+    /// 印出「相對上一份報告，哪些分頁變了」。
+    ///
+    /// 為什麼需要：重載之後如果某個分頁顯示 0 條，有兩種完全不同的原因 ——
+    /// 「真的沒有請求」與「有請求但歸到別處」。只看單一分頁的數字分不出來。
+    private static func printDeltas(since before: [UUID: (bytes: UInt64, requests: Int)]) {
+        for row in lastNetworkReport?.tabs ?? [] {
+            let old = before[row.id] ?? (0, 0)
+            if row.bytes != old.bytes || row.requestCount != old.requests {
+                let bytes = row.bytes >= old.bytes ? row.bytes - old.bytes : 0
+                let requests = max(0, row.requestCount - old.requests)
+                print("        → [\(row.id.uuidString.prefix(8))] \(row.title.prefix(18)) +"
+                      + "\(formatByteCount(bytes))／+\(requests) 條")
+            }
+        }
+    }
+
+    private static func tabUsage(_ id: UUID) -> (bytes: UInt64, requests: Int) {
+        guard let row = lastNetworkReport?.tabs.first(where: { $0.id == id }) else {
+            return (0, 0)
+        }
+        return (row.bytes, row.requestCount)
+    }
+
+    private static func networkAccounting() {
+        let report = drainNetwork()
+        print("")
+        print("[obs] 網路：排空 \(ResourceStream.completedRequests) 條完成、"
+              + "\(ResourceStream.cancelledRequests) 條取消；環容量 \(ResourceStream.drainCapacity)")
+        printNetworkTable(report)
+        checkNetwork(report)
+        advance()
+    }
+
+    /// 軟重載：量一份「有快取」的 baseline，之後與硬重載對照。
+    ///
+    /// 這個對照是 C2 的關鍵：如果兩種重載收到的 bytes 一樣，代表我們的記帳
+    /// 根本沒有跟著真實網路流量走（可能每個請求都報同一個數字，或者全部 0）。
+    private static func softReload() {
+        guard let found = controller,
+              let tab = found.debugTabs.first,
+              let surface = found.debugSurface(at: 0) else {
+            print("[obs] 找不到可分頁，跳過重載對照")
+            advance()
+            return
+        }
+        reloadTabID = tab.id
+        found.debugActivate(index: 0)
+        drainNetwork()
+        let before = tabUsage(tab.id)
+        // 引擎側的計數器：用它分辨「完全沒有請求」與「有請求但歸到別處」。
+        // 只有分頁 bytes 的話，兩者都會顯示 0，而 0 看起來一樣。
+        let startedBefore = ResourceStream.startedRequests
+        let completedBefore = ResourceStream.completedRequests
+        let rowsBefore = rowSnapshot()
+        print("")
+        print("[obs] 軟重載 tab #0（\(tab.title)）id=\(tab.id.uuidString.prefix(8))"
+              + "，surface bid=\(surface.browserIdentifier)")
+        surface.reload()
+        after(6.0) {
+            drainNetwork()
+            let now = tabUsage(tab.id)
+            softReloadUsage = (now.bytes >= before.bytes ? now.bytes - before.bytes : 0,
+                               max(0, now.requests - before.requests))
+            print("        軟重載收到 \(formatByteCount(softReloadUsage.bytes))／\(softReloadUsage.requests) 條"
+                  + "（引擎：開始 \(ResourceStream.startedRequests - startedBefore)"
+                  + "、完成 \(ResourceStream.completedRequests - completedBefore)）")
+            printDeltas(since: rowsBefore)
+            advance()
+        }
+    }
+
+    /// 硬重載（繞過快取）：bytes 一定要上升。
+    private static func hardReload() {
+        guard let found = controller,
+              let tabID = reloadTabID,
+              let tab = found.debugTabs.first(where: { $0.id == tabID }),
+              let surface = found.debugSurface(at: tab.index) else {
+            print("[obs] 找不到可分頁，跳過硬重載")
+            advance()
+            return
+        }
+        let before = tabUsage(tabID)
+        let startedBefore = ResourceStream.startedRequests
+        let completedBefore = ResourceStream.completedRequests
+        let rowsBefore = rowSnapshot()
+        print("")
+        print("[obs] 硬重載（繞過快取）tab #0（\(tab.title)）id=\(tab.id.uuidString.prefix(8))"
+              + "，surface bid=\(surface.browserIdentifier)")
+        surface.reloadIgnoringCache()
+        after(6.0) {
+            let report = drainNetwork()
+            let now = tabUsage(tabID)
+            hardReloadUsage = (now.bytes >= before.bytes ? now.bytes - before.bytes : 0,
+                               max(0, now.requests - before.requests))
+            print("        硬重載收到 \(formatByteCount(hardReloadUsage.bytes))／\(hardReloadUsage.requests) 條"
+                  + "（引擎：開始 \(ResourceStream.startedRequests - startedBefore)"
+                  + "、完成 \(ResourceStream.completedRequests - completedBefore)"
+                  + "；軟重載 \(formatByteCount(softReloadUsage.bytes))／\(softReloadUsage.requests) 條）")
+            printDeltas(since: rowsBefore)
+
+            check("硬重載真的重新下載（bytes > 0）", hardReloadUsage.bytes > 0,
+                  detail: formatByteCount(hardReloadUsage.bytes))
+            check("硬重載收到的 bytes 不少於軟重載", hardReloadUsage.bytes >= softReloadUsage.bytes,
+                  detail: "\(formatByteCount(softReloadUsage.bytes)) → \(formatByteCount(hardReloadUsage.bytes))")
+            // 對照組：如果軟重載完全命中快取（0 bytes）而硬重載不是 0，
+            // 那就直接證明記帳跟著真實流量走。
+            if softReloadUsage.bytes == 0 {
+                print("        對照成立：軟重載 0 bytes（全快取），硬重載 "
+                      + formatByteCount(hardReloadUsage.bytes))
+            }
+            print("        累計總量 \(formatByteCount(report.totalBytes))／\(report.totalRequests) 條")
+            advance()
+        }
+    }
+
+    private static func printNetworkTable(_ report: NetworkReport) {
+        print("")
+        print("[obs] 用量（事件 \(report.totalRequests) 條；丟棄 \(report.droppedEvents)"
+              + "；跳號 \(report.sequenceGaps)；截斷 \(report.truncatedURLs)"
+              + "；未知 bytes \(report.unknownByteRequests) 條）")
+        print("        #  bytes      條數  第三方  未知  分頁")
+        for (rank, row) in report.rankedByBytes().enumerated() {
+            let share = row.thirdPartyShare.map { String(format: "%3.0f%%", $0 * 100) } ?? "  —"
+            print("        \(rank + 1)  " + formatByteCount(row.bytes)
+                    .padding(toLength: 9, withPad: " ", startingAt: 0)
+                  + " \(String(format: "%4d", row.requestCount))   \(share)"
+                  + "   \(String(format: "%3d", row.unknownByteRequests))   \(row.title.prefix(30))")
+        }
+        let types = ResourceType.allCases.compactMap { type -> String? in
+            guard let bytes = report.bytesByType[type], bytes > 0 else { return nil }
+            return "\(type.rawValue) \(formatByteCount(bytes))"
+        }
+        print("        類型：" + (types.isEmpty ? "（無）" : types.joined(separator: "／")))
+        print("        合計 \(formatByteCount(report.totalBytes))／\(report.totalRequests) 條"
+              + "（已歸因 \(formatByteCount(report.attributedBytes))"
+              + " + 未歸屬 \(formatByteCount(report.unattributedBytes))）"
+              + "  一致=\(report.isConsistent ? "是" : "否")")
+
+        // 每個分頁只列前 3 個來源：全部列出來會令輸出長得沒有人想看。
+        print("")
+        print("[obs] 每個分頁的來源前三")
+        for row in report.rankedByBytes() {
+            print("        \(row.title.prefix(28))")
+            for origin in row.origins.prefix(3) {
+                print("          \(origin.isThirdParty ? "第三方" : "第一方")  "
+                      + formatByteCount(origin.bytes).padding(toLength: 9, withPad: " ", startingAt: 0)
+                      + " \(String(format: "%3d", origin.requestCount)) 條  \(origin.origin)")
+            }
+            if row.hiddenOriginCount > 0 {
+                print("          其他 \(row.hiddenOriginCount) 個來源："
+                      + formatByteCount(row.otherOriginBytes + row.overflowBytes))
+            }
+        }
+
+        print("")
+        print("[obs] 最慢的 \(report.slowest.count) 條資源")
+        for slow in report.slowest {
+            let bytes = slow.bytes.map { formatByteCount(UInt64(max($0, 0))) } ?? "—"
+            let ttfb = slow.ttfbMS.map { String(format: "TTFB %.0fms", $0) } ?? "TTFB —"
+            print("        \(String(format: "%7.1f", slow.durationMS))ms  "
+                  + slow.type.rawValue.padding(toLength: 8, withPad: " ", startingAt: 0)
+                  + " \(slow.httpStatus)  \(ttfb.padding(toLength: 13, withPad: " ", startingAt: 0))"
+                  + bytes.padding(toLength: 9, withPad: " ", startingAt: 0)
+                  + " \(slow.url.prefix(64))")
+        }
+    }
+
+    private static func checkNetwork(_ report: NetworkReport) {
+        check("有記到網路請求", report.totalRequests > 0, detail: "\(report.totalRequests) 條")
+
+        // **空資料是所有斷言的沉默殺手。**
+        //
+        // 第一版沒有這條：把請求記帳整個關掉之後，只有 4 條紅，另外 6 條照樣綠 ——
+        // 「每個分頁的來源加總 = 該分頁 bytes（0 個分頁全部對得上）」、
+        // 「網址全部消毒過（0 條全部乾淨）」這些在零資料時全部成立。
+        // 有這條之後，「有沒有量到」與「量得對不對」就是兩件分開的事。
+        let expectedTabs = controller?.debugTabs.count ?? 0
+        check("報告涵蓋所有分頁", expectedTabs > 0 && report.tabs.count == expectedTabs,
+              detail: "\(report.tabs.count)/\(expectedTabs)")
+        check("沒有因為環滿而丟棄事件", report.droppedEvents == 0,
+              detail: "丟棄 \(report.droppedEvents)／容量 \(ResourceStream.drainCapacity)")
+        check("事件序號沒有跳號", report.sequenceGaps == 0, detail: "跳號 \(report.sequenceGaps)")
+
+        // C1 那條不變式的網路版：每個分頁的來源加總必須等於它的 bytes。
+        // 少了 `otherOriginBytes`／`overflowBytes` 這兩塊，「只顯示前 5 名」與
+        // 「有來源沒被算」在畫面上長得一模一樣。
+        let badTabs = report.tabs.filter { row in
+            row.origins.reduce(UInt64(0)) { $0 + $1.bytes }
+                + row.otherOriginBytes + row.overflowBytes != row.bytes
+        }
+        check("每個分頁的來源加總 = 該分頁 bytes",
+              badTabs.isEmpty && report.tabs.count == expectedTabs,
+              detail: badTabs.isEmpty ? "\(report.tabs.count) 個分頁全部對得上"
+                                      : badTabs.map(\.title).joined(separator: ", "))
+
+        check("歸因總和 = 網路總量", report.isConsistent && report.totalBytes > 0,
+              detail: "\(formatByteCount(report.attributedBytes)) + "
+                    + "\(formatByteCount(report.unattributedBytes)) = \(formatByteCount(report.totalBytes))")
+
+        let silent = report.tabs.filter { $0.requestCount == 0 }
+        check("每個分頁都有網路用量", silent.isEmpty && report.tabs.count == expectedTabs,
+              detail: silent.isEmpty ? "\(report.tabs.count)/\(report.tabs.count)"
+                                     : "缺：\(silent.map(\.title).joined(separator: ", "))")
+
+        // 型別映射如果壞了，所有東西都會掉進 other，而畫面完全正常。
+        let withBytes = ResourceType.allCases.filter { (report.bytesByType[$0] ?? 0) > 0 }
+        check("型別映射不是全部掉進 other", withBytes.count >= 3,
+              detail: withBytes.map(\.rawValue).joined(separator: "／"))
+
+        // 第一方判定的反向守衛：如果規則錯成「全部都是第三方」，
+        // 第三方佔比會變成 100%，而那個數字看起來很有說服力。
+        let allThirdParty = report.tabs.filter { $0.bytes > 0 && $0.thirdPartyBytes >= $0.bytes }
+        check("每個分頁都有第一方用量（不是全部被判成第三方）",
+              allThirdParty.isEmpty && report.tabs.count == expectedTabs,
+              detail: allThirdParty.isEmpty ? "全部有第一方用量"
+                                            : allThirdParty.map(\.title).joined(separator: ", "))
+
+        let ordered = zip(report.slowest, report.slowest.dropFirst())
+            .allSatisfy { $0.durationMS >= $1.durationMS }
+        check("最慢資源有 5 條而且按耗時遞減", report.slowest.count == 5 && ordered,
+              detail: report.slowest.map { String(format: "%.0f", $0.durationMS) }
+                .joined(separator: "／"))
+        // TTFB 有沒有真的被填進去？不驗這一條，它就只是裝飾 —— 不存在的欄位
+        // 與「全部都是 nil」在畫面上長得一樣（都是「TTFB —」）。
+        let withTTFB = report.slowest.filter { $0.ttfbMS != nil }
+        check("最慢資源多數有 TTFB（代表 OnResourceResponse 真的被呼叫）",
+              withTTFB.count >= 3,
+              detail: "\(withTTFB.count)/\(report.slowest.count) 條有")
+        check("TTFB 不會大於總耗時",
+              report.slowest.allSatisfy { ($0.ttfbMS ?? 0) <= $0.durationMS + 1 },
+              detail: report.slowest.compactMap { $0.ttfbMS.map { String(format: "%.0f", $0) } }
+                .joined(separator: "／"))
+
+        check("最慢資源都有正的耗時",
+              report.slowest.count == 5 && report.slowest.allSatisfy { $0.durationMS > 0 })
+
+        let dirty = report.slowest.filter { $0.url.contains("?") || $0.url.contains("#") }
+        check("報告裡的網址全部消毒過（沒有 query／fragment）",
+              dirty.isEmpty && report.slowest.count == 5,
+              detail: dirty.isEmpty ? "\(report.slowest.count) 條全部乾淨"
+                                    : dirty.first?.url ?? "")
+    }
+
     // MARK: - 報告
 
     private static func buildReport() -> ResourceReport {
@@ -232,7 +547,7 @@ enum ObservationDiagnostics {
         print("        #  CPU%      RSS        進程  狀態      分頁")
         for (rank, row) in report.rankedByCPU().enumerated() {
             let cpu = row.cpuPercent.map { String(format: "%6.1f", $0) } ?? "     —"
-            let memory = (row.footprintBytes.map { formatBytes($0) } ?? "—")
+            let memory = (row.footprintBytes.map { formatByteCount($0) } ?? "—")
                 .padding(toLength: 9, withPad: " ", startingAt: 0)
             let shared = row.isShared ? "（共用）" : ""
             print("        \(rank + 1)  \(cpu)  \(memory)"
@@ -243,13 +558,13 @@ enum ObservationDiagnostics {
 
         let unattributed = report.unattributed
         print("        未歸屬 renderer：\(unattributed.rendererPIDs.count) 個，"
-              + formatBytes(unattributed.rendererBytes)
-              + "；GPU \(formatBytes(unattributed.gpuBytes))"
-              + "；network \(formatBytes(unattributed.networkBytes))"
-              + "；storage \(formatBytes(unattributed.storageBytes))")
-        print("        renderer 合計 \(formatBytes(report.allRendererBytes))"
-              + "（已歸因 \(formatBytes(report.attributedRendererBytes))"
-              + " + 未歸屬 \(formatBytes(unattributed.rendererBytes))）"
+              + formatByteCount(unattributed.rendererBytes)
+              + "；GPU \(formatByteCount(unattributed.gpuBytes))"
+              + "；network \(formatByteCount(unattributed.networkBytes))"
+              + "；storage \(formatByteCount(unattributed.storageBytes))")
+        print("        renderer 合計 \(formatByteCount(report.allRendererBytes))"
+              + "（已歸因 \(formatByteCount(report.attributedRendererBytes))"
+              + " + 未歸屬 \(formatByteCount(unattributed.rendererBytes))）"
               + "  一致=\(report.isConsistent ? "是" : "否")")
     }
 
@@ -305,9 +620,9 @@ enum ObservationDiagnostics {
 
         // 這是 C1 的核心不變式。漏算與重複算都會令它變 false。
         check("歸因總和 = renderer 總和", report.isConsistent,
-              detail: "\(formatBytes(report.attributedRendererBytes))"
-                    + " + \(formatBytes(report.unattributed.rendererBytes))"
-                    + " = \(formatBytes(report.allRendererBytes))")
+              detail: "\(formatByteCount(report.attributedRendererBytes))"
+                    + " + \(formatByteCount(report.unattributed.rendererBytes))"
+                    + " = \(formatByteCount(report.allRendererBytes))")
 
         let measured = report.tabs.filter { $0.footprintBytes != nil }
         check("每個 tab 都有 RSS 讀數", measured.count == report.tabs.count,
@@ -358,7 +673,7 @@ enum ObservationDiagnostics {
         try? FileManager.default.removeItem(atPath: sentinelPath)
         print("")
         if failures.isEmpty {
-            print("結果：PASS（M2 C0＋C1）")
+            print("結果：PASS（M2 C0＋C1＋C2）")
             exit(0)
         }
         print("結果：FAIL —— \(failures.joined(separator: "、"))")
@@ -375,9 +690,12 @@ enum ObservationDiagnostics {
         switch index {
         case 0: openTabs()
         case 1: firstSample()
-        case 2: killRenderer()
-        case 3: verifyAfterKill()
-        case 4: closeTabAndVerify()
+        case 2: networkAccounting()
+        case 3: softReload()
+        case 4: hardReload()
+        case 5: killRenderer()
+        case 6: verifyAfterKill()
+        case 7: closeTabAndVerify()
         default: finish()
         }
     }

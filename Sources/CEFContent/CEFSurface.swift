@@ -120,6 +120,11 @@ public final class CEFSurface: NSObject, ContentSurface {
         browserView.reload()
     }
 
+    /// 繞過快取重載。給 C2 的對照用（見 `ObservationDiagnostics`）。
+    public func reloadIgnoringCache() {
+        browserView.reloadIgnoringCache()
+    }
+
     public func goBack() {
         browserView.goBack()
     }

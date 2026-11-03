@@ -241,12 +241,18 @@ struct TabSample {
 struct ResourceSample {
     let tabID: UUID
     let origin: String
-    let url: URL
+    let url: URL             // 進聚合層之前已去掉 query／fragment（M2 D7）
     let type: ResourceType   // document/script/css/image/font/xhr/media/other
-    let transferBytes: Int
-    let durationMS: Double
+    let transferBytes: Int   // < 0 → 未知，不是 0（快取命中才是 0）
+    let durationMS: Double   // 由開始載入到「整份內容讀完」
+    let ttfbMS: Double?      // 由開始載入到「收到回應標頭」；nil = 未知
     let isThirdParty: Bool
 }
+
+// durationMS 與 ttfbMS 不可以合併成一個數字。實測（2026-11-03）同一個
+// wikipedia 主文件：TTFB 230ms、duration 9664ms。前者是伺服器幾時回應，
+// 後者幾乎等於整頁載入時間；只有一個數字時，兩種完全不同的原因
+// （伺服器慢 / 頁面大）會長得一模一樣。
 
 struct LongTaskSample {
     let tabID: UUID

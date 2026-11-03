@@ -144,9 +144,20 @@ public final class ObservationSampler: @unchecked Sendable {
         let isDue = lastFullScanTick.map { tickCount - $0 >= Self.fullScanEveryNTicks } ?? true
         if isDue {
             lastFullScanTick = tickCount
+            // 角色（renderer／gpu／network…）要讀 argv（`KERN_PROCARGS2`），比
+            // `proc_pidpath` 貴得多。**已經知道的不再問一次**：全掃只為「發現
+            // 新的進程」，不是為「重新判斷舊的」。
+            //
+            // 這不是微觀優化：C0 加上角色判斷之後，全掃由 24–39ms 升到約 200ms，
+            // 15 秒一次就吃掉 1.3% 一個核心 —— 一個觀察工具自己不應該這樣。
+            // 取捨：同一個 pid 在兩次全掃之間若被系統回收再重用，角色會是舊的；
+            // 但它必須仍然是「我們 bundle 裡的 helper」才會留在清單裡，
+            // 而那種情況下的誤差只是分組顯示，不會影響總量。
+            let previousRoles = tracked
             var refreshed: [Int32: String] = [:]
             for child in ProcessSampler.bundleProcesses() {
-                refreshed[child.pid] = ProcessSampler.role(pid: child.pid).rawValue
+                refreshed[child.pid] = previousRoles[child.pid]
+                    ?? ProcessSampler.role(pid: child.pid).rawValue
             }
             tracked = refreshed
         }

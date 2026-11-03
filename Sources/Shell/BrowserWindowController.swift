@@ -445,6 +445,17 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         store.activeTab?.surface as? CEFSurface
     }
 
+    /// 診斷用：取指定索引分頁的 surface。
+    ///
+    /// 為什麼不是「activate 然後讀 active」：`activate` 之後 `store.activeTab`
+    /// 理論上已經換了，但**先取 surface 再 activate** 是一個很容易犯的錯
+    /// （C2 第一版就是這樣，結果重載了另一個分頁，而所有數字看起來都合理）。
+    /// 直接指定索引，就沒有這個時序陷阱。
+    func debugSurface(at index: Int) -> CEFSurface? {
+        guard store.tabs.indices.contains(index) else { return nil }
+        return store.tabs[index].surface as? CEFSurface
+    }
+
     /// 診斷用：所有分頁的 CEF surface（順序與分頁一致）。
     var debugCEFSurfaces: [CEFSurface] {
         store.tabs.compactMap { $0.surface as? CEFSurface }

@@ -31,6 +31,17 @@ rm -f "$HOME/Library/Caches/app.scope.browser/SingletonLock" \
       "$HOME/Library/Caches/app.scope.browser/SingletonCookie"
 rm -f "$LOG"
 
+# 清掉 shell 的代理環境變數。
+#
+# 為什麼：真實使用時 app 由 Finder 啟動，**不會**繼承 shell 的 http_proxy；
+# 而由這裡啟動時會繼承。實測差異極大 —— 同一個 wikipedia 主文件，
+# 經沙箱代理 TTFB 10120ms，直連 102ms。量測環境與真實環境不一致，
+# 量到的數字就沒有意义（C2 差一點把「代理」寫成「網站慢」）。
+# 要保留代理就跑 `SCOPE_OBS_KEEP_PROXY=1 ./scripts/observe.sh`。
+if [ -z "${SCOPE_OBS_KEEP_PROXY:-}" ]; then
+  unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
+fi
+
 SCOPE_OBS_TEST=1 "$APP/Contents/MacOS/Scope" > "$LOG" 2>&1 &
 PID=$!
 

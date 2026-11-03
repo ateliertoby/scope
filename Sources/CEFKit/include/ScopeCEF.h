@@ -126,6 +126,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// 載入網址。瀏覽器未建立時會先排隊，`OnAfterCreated` 之後自動送出。
 - (void)loadURLString:(NSString *)urlString;
 - (void)reload;
+/// 重載並繞過快取（等同 Chrome 的 ⇧⌘R）。
+///
+/// C2 用它做對照：同一個頁面「軟重載」與「硬重載」收到的 bytes 應該不同，
+/// 若兩者一樣，代表我們的記帳根本沒有跟著真的網路流量走。
+- (void)reloadIgnoringCache;
 - (void)stopLoading;
 - (void)goBack;
 - (void)goForward;
