@@ -330,6 +330,103 @@ run_cef() {
   expect_contains "⌘3 切換分頁" "$nav_log" "PASS  ⌘3 切到第 3 個分頁"
   expect_contains "⌘9 切到最後一個分頁" "$nav_log" "PASS  ⌘9 切到第 5 個分頁"
   expect_contains "⌘1 切回第一個分頁" "$nav_log" "PASS  ⌘1 切到第 1 個分頁"
+  # --- 2i. 觀測層：歸因、面板、匯出、隱私（C5）--------------------------
+  #
+  # 這一整條路只有在「真的跑過一次」才會壞，而壞掉時大部份情況不會報錯：
+  #   歸因漏一個進程   → 排行失真，但總量仍然對得上自己
+  #   匯出把 nil 寫成 0 → 「不知道」變成「沒在用」，兩者是相反結論
+  #   消毒漏一條       → 帶 token 的網址進了要貼給人看的檔案
+  #
+  # 用 `scripts/observe.sh` 而不是在回歸裡再寫一次：它已經有 timeout、
+  # 清 Singleton 鎖、以及「進程死了但沒有結論 = crash」的判斷。這裡只斷言
+  # 它的結論，另外自己再讀一次那兩個報告檔（跨進程驗檔案契約）。
+  local obs_log="$OUT/observability.log"
+  local obs_reports="$OUT/reports"
+  kill_scope
+  rm -f "$obs_log"
+  rm -rf "$obs_reports"
+  mkdir -p "$obs_reports"
+  SCOPE_OBS_REPORT_DIR="$obs_reports" ./scripts/observe.sh "$obs_log" > /dev/null 2>&1
+  exit_code=$?
+
+  echo "  （5 個真站 → 取樣 → 面板：排序／3 次點擊 → 匯出 → 殺 renderer → 關分頁）"
+  expect_exit "觀測層診斷全部通過" "$exit_code" "0"
+  expect_absent "觀測層診斷沒有 FAIL" "$obs_log" "  FAIL  "
+  expect_contains "診斷跑到結論" "$obs_log" "結果：PASS（M2 C0＋C1＋C2＋C3＋C4）"
+  expect_contains "歸因總和 = renderer 總和" "$obs_log" "PASS  歸因總和 = renderer 總和"
+  expect_contains "每個分頁都對到 renderer" "$obs_log" "PASS  每個 tab 都對到至少一個 pid"
+  expect_contains "renderer 死後不是若無其事" "$obs_log" "PASS  殺掉 renderer 之後沒有若無其事（state=stale）"
+  expect_contains "面板推窄內容區" "$obs_log" "PASS  內容區真的被推窄"
+  expect_contains "3 次互動到單一來源" "$obs_log" "PASS  總共 3 次互動"
+  expect_contains "面板更新成本有兩組樣本" "$obs_log" "PASS  兩組都有樣本"
+  expect_contains "匯出不含個資" "$obs_log" "PASS  匯出：報告不含 query／fragment／本機路徑"
+
+  # 檔案層：跨進程再驗一次契約（記憶體內的斷言看不到編碼與換行的問題）。
+  if python3 - "$obs_reports/scope-c4-report.json" <<'PY'
+import json, sys
+try:
+    document = json.load(open(sys.argv[1]))
+except Exception as error:
+    print(f"讀不到 JSON：{error}")
+    sys.exit(1)
+if document.get("schema") != "scope.observability/1":
+    print(f"schema 不對：{document.get('schema')}")
+    sys.exit(1)
+if not document.get("tabs"):
+    print("沒有分頁")
+    sys.exit(1)
+if not document["network"]["consistent"]:
+    print("網路歸因不一致")
+    sys.exit(1)
+if not document["renderer"]["consistent"]:
+    print("renderer 歸因不一致")
+    sys.exit(1)
+# nil 必須是 null，不可以是 0。
+for tab in document["tabs"]:
+    if tab["cpuPercent"] == 0 and tab["cpuSamples"] == 0:
+        print(f"分頁 {tab['title']} 把「量不到」寫成 0")
+        sys.exit(1)
+slow = document.get("slowest") or []
+if any("?" in (item.get("url") or "") for item in slow):
+    print("報告裡有未消毒的網址")
+    sys.exit(1)
+sys.exit(0)
+PY
+  then
+    pass "匯出 JSON 契約成立（schema／歸因／nil 不是 0／網址已消毒）"
+  else
+    fail "匯出 JSON 契約不成立"
+  fi
+
+  if grep -q "/Users/" "$obs_reports/scope-c4-report.md" 2>/dev/null; then
+    fail "Markdown 報告含本機路徑"
+  else
+    pass "Markdown 報告不含本機路徑"
+  fi
+
+  # 對照組：`SCOPE_OBS_OFF=1` 必須真的關掉資料路徑。
+  #
+  # 沒有這一條，那個開關可能只是印一行字而仍然在取樣 —— 於是 C5 的 A/B
+  # 兩邊都是「開」，量到 0 差距，而我會把它寫成「觀測層免費」。
+  local obs_off_log="$OUT/observability-off.log"
+  local obs_off_report="$OUT/observability-off.md"
+  kill_scope
+  rm -f "$obs_off_log" "$obs_off_report"
+  SCOPE_OBS_OFF=1 SCOPE_VISIT_SITES="https://example.com" \
+    SCOPE_EXPORT_REPORT="$obs_off_report" SCOPE_EXPORT_AFTER=6 SCOPE_EXPORT_QUIT=1 \
+    "$APP" > "$obs_off_log" 2>&1
+  exit_code=$?
+
+  echo "  （SCOPE_OBS_OFF=1 → 匯出應該被拒絕，而不是匯出一份空殼）"
+  expect_exit "關掉觀測層之後 app 正常退出" "$exit_code" "0"
+  expect_contains "觀測層真的停用" "$obs_off_log" "觀測層已停用（SCOPE_OBS_OFF=1）"
+  expect_contains "沒有樣本時匯出被拒絕" "$obs_off_log" "還沒有樣本，無法匯出"
+  expect_absent "沒有寫出一份空殼報告" "$obs_off_log" "統計："
+  if [[ -f "$obs_off_report" ]]; then
+    fail "關掉觀測層之後仍然寫出了報告檔"
+  else
+    pass "關掉觀測層之後沒有產出報告檔"
+  fi
 }
 
 run_quit() {

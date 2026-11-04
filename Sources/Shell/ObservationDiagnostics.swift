@@ -805,7 +805,15 @@ enum ObservationDiagnostics {
               detail: "\(withMedian.count)/\(openTabs) 個有中位數")
 
         // 真的寫檔：內容、格式、以及檔案本身再掃一次。
-        let base = URL(fileURLWithPath: NSTemporaryDirectory())
+        //
+        // 目錄可以用 `SCOPE_OBS_REPORT_DIR` 指定。預設是 NSTemporaryDirectory()，
+        // 但那是每個 app 實例自己的隨機目錄（`/var/folders/.../T/`）——
+        // `scripts/regress.sh` 要讀這兩個檔案再驗一次，所以它會指定自己的路徑。
+        let reportDirectory = ProcessInfo.processInfo.environment["SCOPE_OBS_REPORT_DIR"]
+            ?? NSTemporaryDirectory()
+        try? FileManager.default.createDirectory(atPath: reportDirectory,
+                                                 withIntermediateDirectories: true)
+        let base = URL(fileURLWithPath: reportDirectory)
             .appendingPathComponent("scope-c4-report")
         let markdownURL = base.appendingPathExtension("md")
         let jsonURL = base.appendingPathExtension("json")

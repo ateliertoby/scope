@@ -50,6 +50,12 @@ enum SoakDiagnostics {
             return
         }
 
+        // `SCOPE_IDLE_PROBE=<秒>`：閒置探針（C5 用來量觀測層自己的成本）。
+        if let seconds = environment["SCOPE_IDLE_PROBE"].flatMap(Double.init), seconds > 0 {
+            IdleProbe.start(environment, seconds: seconds)
+            return
+        }
+
         guard let minutes = environment["SCOPE_SOAK_MINUTES"].flatMap(Double.init),
               minutes > 0 else {
             return
@@ -170,6 +176,13 @@ private final class SoakRun {
     private var baselineElapsed: Double = 0
     private var siteStatus: [(url: String, title: String, loaded: Bool, readyState: String)] = []
 
+    /// 每次取樣的整機 CPU %（全部本 app 的進程合計）。
+    ///
+    /// 為什麼要留全部樣本而不是只在總結時讀一個瞬時值：C5 要答的是
+    /// 「觀測層有沒有令瀏覽變慢」，而這個問題只有**分佈**答得到 ——
+    /// 兩個瞬時值比出來的差距，大部份是「剛好有人在載入」而不是觀測層。
+    private var cpuSamples: [Double] = []
+
     init(environment: [String: String], minutes: Double) {
         self.environment = environment
         self.minutes = minutes
@@ -193,6 +206,9 @@ private final class SoakRun {
             String(format: "計劃：%.1f 分鐘 / %d 個網站 / 每 %.0fs 切換 / 每 %.0fs 取樣",
                    minutes, SoakDiagnostics.sites.count, cycle, sampleInterval),
             "報告：\(reportPath)",
+            // 這一行看似多餘，但一份沒有寫明條件的 soak 報告，兩天後
+            // 完全無法與另一份比較 —— 而 C5 的全部結論都建立在可比性上。
+            "觀測層：\(environment["SCOPE_OBS_OFF"] != nil ? "關（SCOPE_OBS_OFF=1）" : "開")",
             "",
         ])
 
@@ -410,6 +426,11 @@ private final class SoakRun {
         // `wall` 太短就不要算百分比：結束取樣與上一個樣本可能只差 20ms，
         // 除以極小的分母會得出「124% CPU」這種看起來像 bug 的數字（實測見過）。
         let cpuPercent = wall > 0.5 ? Double(cpuDelta) / 1e9 / wall * 100 : 0
+        // 只在有真實時間窗時記錄。第一個樣本的 `wall` 可能是 20ms，那時的
+        // 百分比是除出來的噪音（實測見過 124%），放進中位數會污染整個分佈。
+        if wall > 0.5 {
+            cpuSamples.append(cpuPercent)
+        }
         // 不用 `String(format:)` 拼 `%@`：`formatBytes` 回 Swift String，
         // 而 `%@` 的寬度修飾在不同平台上行為不一致。直接插值最穩。
         let line = "t=" + String(format: "%5.0fs", elapsed)
@@ -488,6 +509,42 @@ private final class SoakRun {
             "網站載入 \(loadedSites)/\(siteStatus.count)",
         ]
 
+        // CPU 分佈。這一段是 C5 的「觀測層有沒有拖慢」的證據來源：
+        // 同一個 soak、同一個網站清單，只差 `SCOPE_OBS_OFF` 一個開關。
+        let sortedCPU = cpuSamples.sorted()
+        let cpuMedian = sortedCPU.isEmpty ? 0 : sortedCPU[sortedCPU.count / 2]
+        let cpuMean = sortedCPU.isEmpty ? 0 : sortedCPU.reduce(0, +) / Double(sortedCPU.count)
+        let cpuMax = sortedCPU.last ?? 0
+        lines.append(String(format: "CPU（整機 %%）：中位 %.2f／平均 %.2f／最大 %.2f（%d 個樣本）",
+                            cpuMedian, cpuMean, cpuMax, sortedCPU.count))
+
+        let observationOff = ProcessInfo.processInfo.environment["SCOPE_OBS_OFF"] != nil
+        let cost = ObservationSampler.shared.current().cost
+        // 三段成本分開列。soak 的整機 CPU 裡，觀測層只是其中一小塊 ——
+        // 但這一塊正是 C5 要交代的，所以要能單獨讀出來。
+        let feedResourceMS = controller?.debugObservationFeed.resourceMeanMilliseconds ?? 0
+        let feedNetworkMS = controller?.debugObservationFeed.networkMeanMilliseconds ?? 0
+        if observationOff {
+            lines.append("觀測層：關（SCOPE_OBS_OFF=1）")
+        } else {
+            lines.append(String(format: "觀測層：開（取樣 %.2fms／資源 %.2fms／網路 %.2fms"
+                                + " = 每秒 %.1fms ≈ %.2f%% 一個核心）",
+                                cost.averageMilliseconds, feedResourceMS, feedNetworkMS,
+                                cost.averageMilliseconds + feedResourceMS + feedNetworkMS,
+                                (cost.averageMilliseconds + feedResourceMS + feedNetworkMS) / 10))
+        }
+
+        // 兩行機器可讀的鍵值：`scripts/soak-ab.sh` 用它做 A/B。人看的資訊在上面，
+        // 這一行只服務對照腳本 —— 混在一起會令上面的句子愈來愈難讀。
+        lines.append(String(format: "AB cpu median=%.2f mean=%.2f max=%.2f samples=%d",
+                            cpuMedian, cpuMean, cpuMax, sortedCPU.count))
+        if observationOff {
+            lines.append("AB obs off")
+        } else {
+            lines.append(String(format: "AB obs on ticks=%d sample_median_ms=%.2f sample_mean_ms=%.2f",
+                                cost.samples, cost.medianMilliseconds, cost.averageMilliseconds))
+        }
+
         // 判定。每一條都對應一個「肉眼看不到」的失敗模式。
         var failures: [String] = []
         if sampleIndex < Int(Double(expectedSamples) * 0.8) {
@@ -539,6 +596,161 @@ private final class SoakRun {
         let dir = ("~/Library/Logs/DiagnosticReports" as NSString).expandingTildeInPath
         let names = (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []
         return names.filter { $0.hasPrefix("Scope-") && $0.hasSuffix(".ips") }.count
+    }
+}
+
+// MARK: - 閒置探針（觀測層自己的成本）
+
+/// `SCOPE_IDLE_PROBE=<秒>`：一個空白分頁、不做任何事，量整機 CPU。
+///
+/// **為什麼要另開一個模式**：用 soak 的 A/B（10 個真實網站）直接比 ON／OFF
+/// 是不行的 —— 每次載入的頁面內容都不同（廣告、追蹤、跨站 iframe），實測兩臂
+/// 可以是 19 與 18 個 renderer。多出的那一個進程本身就要 CPU，而它與觀測層
+/// 完全無關。於是差值裡混進了內容差異（實測 8.2pp），而觀測層自己的成本是
+/// 0.2% 等級 —— 兩者相差 40 倍，任何「結論」都只是在描述網頁而不是觀測層。
+///
+/// 閒置探針把內容固定成一個內建新分頁（不碰網絡），於是兩臂唯一的分別就是
+/// `SCOPE_OBS_OFF`。**這是唯一能把「觀測層的成本」從「網頁的成本」分出來的量法。**
+@MainActor
+private enum IdleProbe {
+
+    /// 取樣間隔。5 秒足夠長到 CPU 時間差有意義，短到 60 秒內有 12 個樣本。
+    private static let interval: Double = 5
+
+    static func start(_ environment: [String: String], seconds: Double) {
+        let path = environment["SCOPE_SOAK_REPORT"] ?? "/tmp/scope-soak/idle.txt"
+        let shared = SoakSharedState(path: path)
+        let observationOff = environment["SCOPE_OBS_OFF"] != nil
+        shared.setHeader([
+            "== Scope 閒置探針 ==",
+            "開始：\(ISO8601DateFormatter().string(from: Date()))",
+            String(format: "計劃：%.0f 秒、每 %.0fs 取樣、1 個內建新分頁", seconds, interval),
+            "觀測層：\(observationOff ? "關（SCOPE_OBS_OFF=1）" : "開")",
+            "",
+        ])
+
+        waitForWindow(attempt: 0) {
+            // 等一拍：新分頁頁面載入 + 首次繪製。
+            after(3.0) {
+                // 第一個樣本只建立基準，不計入分佈。
+                var previous = cpuTime()
+                var previousTime = Date()
+                var samples: [Double] = []
+                let total = Int(seconds / interval)
+
+                // 區域函式不繼承外層 closure 的 actor 隔離（同 ReportExport 的
+                // `finish`）—— 少了 `@MainActor`，`after()` 與 `interval` 都會
+                // 被當成 nonisolated 而編不過。
+                @MainActor func tick(_ index: Int) {
+                    guard index <= total else {
+                        finish(shared, samples: samples, observationOff: observationOff,
+                               path: path, seconds: seconds)
+                        return
+                    }
+                    after(interval) {
+                        let now = cpuTime()
+                        let wall = Date().timeIntervalSince(previousTime)
+                        let delta = now >= previous ? now - previous : 0
+                        previous = now
+                        previousTime = Date()
+                        let percent = wall > 0.5 ? Double(delta) / 1e9 / wall * 100 : 0
+                        if wall > 0.5 {
+                            samples.append(percent)
+                            shared.append(String(format: "t=%3.0fs CPU=%.2f%%",
+                                                 Double(index) * interval, percent))
+                            print(String(format: "[idle] t=%3.0fs CPU=%.2f%%",
+                                         Double(index) * interval, percent))
+                        }
+                        tick(index + 1)
+                    }
+                }
+                tick(1)
+            }
+        }
+    }
+
+    private static func waitForWindow(attempt: Int, _ body: @escaping @MainActor () -> Void) {
+        guard attempt < 150 else {
+            print("[idle] 等不到可用的視窗")
+            exit(2)
+        }
+        after(0.2) {
+            guard let controller = NSApp.windows
+                .compactMap({ $0.windowController as? BrowserWindowController })
+                .first,
+                controller.window?.isVisible == true,
+                let surface = controller.debugActiveCEFSurface,
+                surface.isBrowserCreated
+            else {
+                waitForWindow(attempt: attempt + 1, body)
+                return
+            }
+            body()
+        }
+    }
+
+    /// 全部本 app 進程的累計 CPU 時間（奈秒）。與 soak 用同一個來源，
+    /// 這樣兩個模式的數字才可以直接比較。
+    private static func cpuTime() -> UInt64 {
+        let processes = ProcessSampler.bundleProcesses()
+        return processes.reduce(0) { $0 + $1.cpuTime } + ProcessSampler.ownFootprint().cpuTime
+    }
+
+    private static func finish(_ shared: SoakSharedState,
+                               samples: [Double],
+                               observationOff: Bool,
+                               path: String,
+                               seconds: Double) {
+        guard samples.count >= 4 else {
+            shared.append("結果：FAIL — 樣本不足（\(samples.count)）")
+            print("[idle] 樣本不足：\(samples.count)")
+            exit(2)
+        }
+        let sorted = samples.sorted()
+        let median = sorted[sorted.count / 2]
+        let mean = sorted.reduce(0, +) / Double(sorted.count)
+        let maxValue = sorted.last ?? 0
+        let cost = ObservationSampler.shared.current().cost
+
+        var lines = [
+            "",
+            "== 總結 ==",
+            String(format: "時長 %.0f 秒、樣本 %d 個", seconds, samples.count),
+            String(format: "CPU（整機 %%）：中位 %.2f／平均 %.2f／最大 %.2f", median, mean, maxValue),
+        ]
+        if observationOff {
+            lines.append("觀測層：關（SCOPE_OBS_OFF=1）")
+        } else {
+            // 三段分開列：取樣（背景隊列）／資源歸因／網路報告（兩者都在主執行緒）。
+            // 「合計」換算成「一個核心的百分比」—— 那個數字才可以與觀測到的
+            // CPU 差值直接對照，而不是各自猜。
+            let feed = NSApp.windows
+                .compactMap { $0.windowController as? BrowserWindowController }
+                .first?.debugObservationFeed
+            let resourceMS = feed?.resourceMeanMilliseconds ?? 0
+            let networkMS = feed?.networkMeanMilliseconds ?? 0
+            let totalMS = cost.averageMilliseconds + resourceMS + networkMS
+            lines.append(String(format: "觀測層：開（取樣 %.2fms／資源 %.2fms／網路 %.2fms"
+                                + " = 每秒 %.1fms ≈ %.2f%% 一個核心）",
+                                cost.averageMilliseconds, resourceMS, networkMS,
+                                totalMS, totalMS / 10))
+        }
+        lines.append(String(format: "AB cpu median=%.2f mean=%.2f max=%.2f samples=%d",
+                            median, mean, maxValue, samples.count))
+        if observationOff {
+            lines.append("AB obs off")
+        } else {
+            lines.append(String(format: "AB obs on ticks=%d sample_median_ms=%.2f sample_mean_ms=%.2f",
+                                cost.samples, cost.medianMilliseconds, cost.averageMilliseconds))
+        }
+        lines.append("")
+        lines.append("結果：PASS")
+        for line in lines {
+            shared.append(line)
+            print("[idle] \(line)")
+        }
+        print("[idle] 報告：\(path)")
+        exit(0)
     }
 }
 

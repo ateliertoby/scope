@@ -100,15 +100,31 @@ enum ReportExport {
 
         Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { _ in
             MainActor.assumeIsolated {
+                // 失敗也要照樣退出。
+                //
+                // 第一版在三條失敗路徑上直接 `return`，於是
+                // `SCOPE_EXPORT_REPORT=… SCOPE_EXPORT_QUIT=1` 在「沒有樣本」時
+                // 會留在這裡直到外面的 timeout 把它殺掉 —— 而 log 看起來像
+                // 「跑到一半卡住」，不像「匯出被拒絕」。兩者要查的地方完全不同。
+                // 區域函式**不會**繼承外層 closure 的 actor 隔離（巢狀 func 是
+                // 獨立的宣告），所以要自己標 `@MainActor` —— 否則 `NSApp.terminate`
+                // 會報 “call to main actor-isolated instance method in a
+                // synchronous nonisolated context”，而那段訊息完全沒提到區域函式。
+                @MainActor func finish() {
+                    if quitAfter {
+                        NSApp.terminate(nil)
+                    }
+                }
+
                 guard let controller = NSApp.windows
                     .compactMap({ $0.windowController as? BrowserWindowController })
                     .first else {
                     print("[report] 找不到視窗，無法匯出")
-                    return
+                    return finish()
                 }
                 guard let document = document(from: controller.observation) else {
                     print("[report] 還沒有樣本，無法匯出（等久一點再試）")
-                    return
+                    return finish()
                 }
                 do {
                     try write(document, to: URL(fileURLWithPath: path))
@@ -126,9 +142,7 @@ enum ReportExport {
                 print("[report] 統計：\(document.tabs.count) 個分頁、"
                       + "\(document.network.totalRequests) 條請求、"
                       + "取樣 \(String(format: "%.0f", document.metadata.samplingSeconds)) 秒")
-                if quitAfter {
-                    NSApp.terminate(nil)
-                }
+                finish()
             }
         }
     }

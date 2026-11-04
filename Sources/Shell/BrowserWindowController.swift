@@ -184,6 +184,20 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     /// 半年後若有人想把這裡改成「開面板才取樣」，請先讀 C5 的量測：沒有 baseline
     /// 的話，打開面板的頭 5 秒會全部顯示 `—`，而 `—` 看起來像壞了。
     private func startObservation() {
+        // `SCOPE_OBS_OFF=1`：整個觀測層不啟動（不取樣、不排空、不聚合）。
+        //
+        // **它存在的唯一理由是 A/B 量測**（C5）：要證明「觀測層沒有拖慢瀏覽」，
+        // 就必須有一個真的關掉它的對照組。沒有這個開關，我只能比較「有觀測層的
+        // 今天」與「沒有觀測層的 M1 基線」—— 而那兩者相隔幾天、CEF 版本與網站
+        // 都不同，量到的差異不能歸給觀測層。
+        //
+        // 關掉之後：面板永遠空白、匯出會拒絕（沒有樣本）。這是刻意的 ——
+        // 一個「看起來有數字但其實沒量」的對照組，比沒有對照組更危險。
+        if ProcessInfo.processInfo.environment["SCOPE_OBS_OFF"] != nil {
+            print("[obs] 觀測層已停用（SCOPE_OBS_OFF=1）：不取樣、不排空、不聚合")
+            return
+        }
+
         observation.tabsProvider = { [weak self] in self?.debugTabs ?? [] }
         observation.onSnapshot = { [weak self] snapshot in
             self?.applyObservation(snapshot)

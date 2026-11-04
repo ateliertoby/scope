@@ -80,6 +80,15 @@ final class ObservationFeed {
     /// 分頁清單。由 `BrowserWindowController` 注入 —— 這一層不認識視窗。
     var tabsProvider: (() -> [BrowserWindowController.DebugTabInfo])?
 
+    /// 兩個階段各自花多少毫秒（指數移動平均）。
+    ///
+    /// 為什麼要長期平均而不是印最後一次：C5 量到觀測層令閒置 CPU 由 0.86% 升到
+    /// 2.02%，而取樣器自報只有 2ms／秒 —— 中間約 9ms／秒不知去向。要找出它，
+    /// 必須分開「資源歸因」與「網路報告」兩段，而且要看平均值（單次樣本在
+    /// 0.1–3ms 之間跳，看不出趨勢）。EMA 每個 tick 只是一個乘加，可以常駐。
+    private(set) var resourceMeanMilliseconds: Double = 0
+    private(set) var networkMeanMilliseconds: Double = 0
+
     /// 每次成功聚合之後呼叫（主執行緒）。
     var onSnapshot: ((Snapshot) -> Void)?
 
@@ -92,9 +101,23 @@ final class ObservationFeed {
     /// 開始 1Hz 取樣。重複呼叫是安全的（已經在跑就什麼都不做）。
     func start() {
         guard timer == nil else { return }
-        ObservationSampler.shared.start()
+        // `SCOPE_OBS_HZ`：取樣頻率（預設 1Hz）。
+        //
+        // **這個旋鈕是為了回答一個量測出來的疑問，不是為了調參數**：C5 的閒置
+        // 探針顯示觀測層令閒置 CPU 升約 1.2pp，但它自己量到的工時只有
+        // 0.17pp（取樣 1.15ms + 歸因 0.5ms）。差額不在「做什麼」，而可能在
+        // 「每秒醒一次」本身的代價（run loop、CEF 訊息泵、合成器都可能被叫醒）。
+        // 如果降到 0.5Hz 之後差額減半，那個假設就成立 —— 然後才談要不要
+        // 改成「閒置時降頻」。
+        //
+        // **兩條 timer 一定要同一個頻率**：取樣器（背景隊列）與排空（主隊列）
+        // 各自獨立計時。只降一邊的話，另一邊照樣每秒醒 —— 那就不是在測
+        // 「頻率的代價」，而是在測「其中一條 timer 還在不在」。
+        let hz = ProcessInfo.processInfo.environment["SCOPE_OBS_HZ"].flatMap(Double.init) ?? 1
+        let interval = hz > 0 ? 1.0 / hz : 1.0
+        ObservationSampler.shared.start(interval: interval)
         let source = DispatchSource.makeTimerSource(queue: .main)
-        source.schedule(deadline: .now() + 1.0, repeating: 1.0, leeway: .milliseconds(150))
+        source.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(150))
         source.setEventHandler { [weak self] in
             MainActor.assumeIsolated {
                 // 明確丟棄回傳值：`assumeIsolated` 是泛型的，讓它推導成
@@ -162,12 +185,19 @@ final class ObservationFeed {
         let networkEnd = DispatchTime.now().uptimeNanoseconds
 
         tickCount += 1
+        let resourceMS = Double(resourcesEnd - resourcesStart) / 1_000_000
+        let networkMS = Double(networkEnd - resourcesEnd) / 1_000_000
+        // α = 0.1：大約是最近 10 個樣本的平均。1Hz 之下就是「最近 10 秒」，
+        // 足夠穩定，又跟得上「打開面板之後變貴」這種變化。
+        resourceMeanMilliseconds += (resourceMS - resourceMeanMilliseconds) * 0.1
+        networkMeanMilliseconds += (networkMS - networkMeanMilliseconds) * 0.1
+
         let snapshot = Snapshot(
             resources: resources,
             network: network,
             sampledAt: Date(),
-            resourceMilliseconds: Double(resourcesEnd - resourcesStart) / 1_000_000,
-            networkMilliseconds: Double(networkEnd - resourcesEnd) / 1_000_000
+            resourceMilliseconds: resourceMS,
+            networkMilliseconds: networkMS
         )
         recordCPU(resources)
         if firstSampleAt == nil {
