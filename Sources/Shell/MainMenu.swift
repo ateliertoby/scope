@@ -91,6 +91,10 @@ enum MainMenu {
         let menu = NSMenu(title: "檢視")
 
         menu.addItem(named("重新載入", #selector(BrowserWindowController.reloadPage(_:)), "r"))
+        menu.addItem(.separator())
+        // ⌘⇧E：用量面板。與 Chrome 的 ⌘⇧J（DevTools）不同鍵，因為這不是 DevTools ——
+        // 它是我們自己的 L1 觀測層，將來會與 trace 按鈕放在一起。
+        menu.addItem(named("用量面板", #selector(BrowserWindowController.toggleObservationPanel(_:)), "e", [.command, .shift]))
         // 全螢幕刻意不放自己的項目：AppKit 會自動為「檢視」選單注入一個，
         // 兩者並存會出現兩個全螢幕。系統注入那個會隨 zh-Hant 在地化變中文。
 

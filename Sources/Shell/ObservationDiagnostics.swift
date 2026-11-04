@@ -53,12 +53,13 @@ enum ObservationDiagnostics {
     private static var terminationsBeforeKill = 0
     private static var closedBrowserID: Int?
 
-    /// C2：累積的網路記帳。排空是消費性的，所以整個診斷只養一個。
-    private static var ledger = NetworkLedger()
     /// 軟重載／硬重載那一段的量。兩個要對照。
     private static var softReloadUsage = (bytes: UInt64(0), requests: 0)
     private static var hardReloadUsage = (bytes: UInt64(0), requests: 0)
     private static var reloadTabID: UUID?
+    /// C3：量面板更新成本時的起點樣本數與剩餘 tick 數。
+    private static var costBaseline = 0
+    private static var costTicksLeft = 0
 
     // MARK: - 入口
 
@@ -98,6 +99,9 @@ enum ObservationDiagnostics {
                 return
             }
             controller = found
+            // feed 在視窗建立時就開始跑了（L1 常駐）。診斷要從零開始，
+            // 否則上一輪的累計會令「有記到請求」這種斷言假性通過。
+            found.debugObservationFeed.reset()
             start()
         }
     }
@@ -106,7 +110,7 @@ enum ObservationDiagnostics {
 
     private static func start() {
         print("")
-        print("== M2 C0／C1／C2：握手、取樣、歸因、網路記帳 ==")
+        print("== M2 C0／C1／C2／C3：握手、取樣、歸因、網路記帳、面板 ==")
         for (index, site) in sites.enumerated() {
             print("        \(index): \(site)")
         }
@@ -187,6 +191,25 @@ enum ObservationDiagnostics {
               CEFEngine.rendererTerminations > terminationsBeforeKill,
               detail: "\(terminationsBeforeKill) → \(CEFEngine.rendererTerminations)")
 
+        // 面板那一邊：stale 的分頁必須顯示「—」，不是 0。
+        // 這一條與 C1 的三態是同一件事的 UI 版 —— 型別對了，畫面仍然可以錯
+        // （例如 `row.cpuPercent ?? 0`）。
+        controller?.debugRefreshObservation()
+        if let panelRow = controller?.debugPanelRows.first(where: { $0.id == killedTabID }) {
+            print("        面板對這個分頁：state=\(panelRow.state.rawValue)"
+                  + "、CPU=\(panelRow.cpuPercent.map { String(format: "%.1f%%", $0) } ?? "—")"
+                  + "、記憶體=\(panelRow.footprintBytes.map { formatByteCount($0) } ?? "—")")
+            // 兩層都要驗：資料層是 nil，**顯示層是「—」**。
+            // 只驗前者，畫面仍然可以寫成 `cpuPercent ?? 0` 而全部通過。
+            let shown = panelRow.displayValue(for: .cpu)
+            check("殺掉 renderer 之後面板顯示「—」而不是 0",
+                  panelRow.cpuPercent == nil && panelRow.footprintBytes == nil && shown == "—",
+                  detail: "\(panelRow.state.rawValue)，顯示「\(shown)」")
+        } else {
+            check("殺掉 renderer 之後面板仍然找得到這個分頁", false,
+                  detail: "面板沒有這一行")
+        }
+
         advance()
     }
 
@@ -200,6 +223,11 @@ enum ObservationDiagnostics {
         closedBrowserID = last.browserIdentifier
         print("")
         print("[obs] 關掉最後一個分頁（bid=\(last.browserIdentifier)）…")
+        // 先讓面板停在這個分頁的來源清單：關掉之後應該退回總覽，
+        // 而不是停在一個不存在的分頁上（那時按「返回」也不知去哪）。
+        let drilled = controller!.debugPanelTapRow(id: last.id)
+        print("        關閉前面板在：\(controller!.debugPanelLevel)"
+              + (drilled ? "" : "（面板沒有這一行）"))
         controller!.debugCloseTab(index: last.index)
         after(3.0) {
             let mapping = Observation.rendererPIDsByBrowser
@@ -208,6 +236,9 @@ enum ObservationDiagnostics {
                   + "，舊 bid 仍在 = \(stillThere ? "是" : "否")")
             check("關掉分頁之後映射表忘記它", !stillThere,
                   detail: "bid=\(closedBrowserID.map(String.init) ?? "?")")
+            check("關掉正在看的分頁之後面板退回總覽",
+                  controller?.debugPanelLevel == "overview",
+                  detail: controller?.debugPanelLevel ?? "?")
             advance()
         }
     }
@@ -221,39 +252,18 @@ enum ObservationDiagnostics {
     /// 「還沒有資料」與「量到 0」再次混在一起。
     private static var lastNetworkReport: NetworkReport?
 
-    /// 把引擎的環排空 → 轉成 `ResourceEvent` → 餵給 ledger → 回一份報告。
+    /// 叫 feed 立刻量一次（與 1Hz tick 完全同一條路），回傳最新的網路報告。
     ///
-    /// 轉換刻意逐個欄位寫出來，不用一行 `map`：漏一個欄位（例如 `urlTruncated`）
-    /// 不會編譯失敗，只會令報告安靜地少一種資訊。
+    /// **不自己在這裡排空**：`ResourceStream.drain()` 是消費性的。C2 的時候
+    /// 只有診斷在用，所以自己養一個 ledger 沒有問題；C3 加了面板之後，
+    /// 面板的 feed 每 1Hz 也在排空 —— 兩邊各自排空會令其中一邊永遠是空的，
+    /// 而且兩邊都不會報錯，只會顯示 0。
     @discardableResult
-    private static func drainNetwork() -> NetworkReport {
-        let samples = ResourceStream.drain()
-        let tabs = controller.map { $0.debugTabs } ?? []
-        var tabIDByBrowser: [Int: UUID] = [:]
-        var titles: [UUID: String] = [:]
-        for tab in tabs {
-            tabIDByBrowser[tab.browserIdentifier] = tab.id
-            titles[tab.id] = tab.title
-        }
-        let events = samples.map { sample in
-            ResourceEvent(sequence: sample.sequence,
-                          browserID: sample.browserID,
-                          rawType: sample.rawType,
-                          url: sample.url,
-                          firstParty: sample.firstParty,
-                          transferBytes: sample.transferBytes,
-                          durationMS: sample.durationMS,
-                          ttfbMS: sample.ttfbMS,
-                          httpStatus: sample.httpStatus,
-                          urlTruncated: sample.urlTruncated,
-                          tabID: tabIDByBrowser[sample.browserID])
-        }
-        ledger.noteEngineCounters(dropped: ResourceStream.droppedEvents,
-                                  cancelled: ResourceStream.cancelledRequests)
-        ledger.ingest(events)
-        let report = ledger.report(titles: titles)
-        lastNetworkReport = report
-        return report
+    private static func refreshNetwork() -> NetworkReport? {
+        guard let controller else { return nil }
+        let snapshot = controller.debugObservationFeed.refreshNow()
+        lastNetworkReport = snapshot?.network
+        return snapshot?.network
     }
 
     /// 每個分頁目前的 bytes／條數，用來算「這一段去了哪裡」。
@@ -289,7 +299,11 @@ enum ObservationDiagnostics {
     }
 
     private static func networkAccounting() {
-        let report = drainNetwork()
+        guard let report = refreshNetwork() else {
+            print("[obs] 沒有網路報告，跳過 C2 段")
+            advance()
+            return
+        }
         print("")
         print("[obs] 網路：排空 \(ResourceStream.completedRequests) 條完成、"
               + "\(ResourceStream.cancelledRequests) 條取消；環容量 \(ResourceStream.drainCapacity)")
@@ -312,7 +326,7 @@ enum ObservationDiagnostics {
         }
         reloadTabID = tab.id
         found.debugActivate(index: 0)
-        drainNetwork()
+        refreshNetwork()
         let before = tabUsage(tab.id)
         // 引擎側的計數器：用它分辨「完全沒有請求」與「有請求但歸到別處」。
         // 只有分頁 bytes 的話，兩者都會顯示 0，而 0 看起來一樣。
@@ -324,7 +338,7 @@ enum ObservationDiagnostics {
               + "，surface bid=\(surface.browserIdentifier)")
         surface.reload()
         after(6.0) {
-            drainNetwork()
+            refreshNetwork()
             let now = tabUsage(tab.id)
             softReloadUsage = (now.bytes >= before.bytes ? now.bytes - before.bytes : 0,
                                max(0, now.requests - before.requests))
@@ -355,7 +369,11 @@ enum ObservationDiagnostics {
               + "，surface bid=\(surface.browserIdentifier)")
         surface.reloadIgnoringCache()
         after(6.0) {
-            let report = drainNetwork()
+            guard let report = refreshNetwork() else {
+                print("[obs] 沒有網路報告，跳過硬重載斷言")
+                advance()
+                return
+            }
             let now = tabUsage(tabID)
             hardReloadUsage = (now.bytes >= before.bytes ? now.bytes - before.bytes : 0,
                                max(0, now.requests - before.requests))
@@ -508,7 +526,245 @@ enum ObservationDiagnostics {
                                     : dirty.first?.url ?? "")
     }
 
-    // MARK: - 報告
+    // MARK: - C3：用量面板
+
+    /// 面板收起時：不佔空間，內容區等於視窗寬度。
+    private static func panelClosedBaseline() {
+        guard let found = controller else { return advance() }
+        print("")
+        print("[obs] C3：用量面板（⌘⇧E）")
+        found.debugSetObservationPanel(false)
+        print("        收起：內容區 \(Int(found.debugContentWidth))pt／視窗 "
+              + "\(Int(found.debugWindowContentWidth))pt／面板 \(Int(found.debugPanelWidth))pt")
+        check("面板預設不佔空間",
+              !found.debugObservationVisible && found.debugPanelWidth == 0,
+              detail: "寬度 \(Int(found.debugPanelWidth))pt")
+        check("收起時內容區 = 視窗寬度",
+              abs(found.debugContentWidth - found.debugWindowContentWidth) < 1,
+              detail: "\(Int(found.debugContentWidth)) vs \(Int(found.debugWindowContentWidth))")
+        advance()
+    }
+
+    /// 打開面板：寬度、內容區推窄、頁面真的變窄、不搶焦點。
+    private static func panelOpen() {
+        guard let found = controller else { return advance() }
+        let responderBefore = found.debugFirstResponder
+        let widthBefore = found.debugContentWidth
+
+        found.debugToggleObservationPanel()
+        found.debugRefreshObservation()
+
+        let responderAfter = found.debugFirstResponder
+        let sameResponder: Bool
+        switch (responderBefore, responderAfter) {
+        case let (before?, after?): sameResponder = before === after
+        case (nil, nil): sameResponder = true
+        default: sameResponder = false
+        }
+
+        let pushed = (widthBefore - found.debugContentWidth)
+        print("        打開：內容區 \(Int(widthBefore))pt → \(Int(found.debugContentWidth))pt"
+              + "（推窄 \(Int(pushed))pt）；面板 \(Int(found.debugPanelWidth))pt")
+        print("        first responder："
+              + (responderAfter.map { String(describing: type(of: $0)) } ?? "（無）"))
+
+        check("面板打開了", found.debugObservationVisible)
+        check("面板寬度 = \(Int(ObservationPanelView.width))pt",
+              abs(found.debugPanelWidth - ObservationPanelView.width) < 1,
+              detail: "\(Int(found.debugPanelWidth))pt")
+        check("內容區真的被推窄（不是蓋在頁面上面）",
+              abs(pushed - ObservationPanelView.width) < 1,
+              detail: "推窄 \(Int(pushed))pt")
+        check("頁面視圖跟著變窄（CEF 收到 resize）",
+              abs((found.debugSurfaceViewWidth ?? 0) - found.debugContentWidth) < 1,
+              detail: "surface \(Int(found.debugSurfaceViewWidth ?? 0))pt vs 內容區 "
+                    + "\(Int(found.debugContentWidth))pt")
+        // 這是 D5 的核心：⌘⇧E 是「看」，不是「離開正在打字的欄位」。
+        check("開面板不搶焦點", sameResponder,
+              detail: sameResponder ? "first responder 不變" : "焦點被搶走了")
+        check("面板列數 = 分頁數（含已關閉的分頁要另計）",
+              found.debugPanelRows.filter { $0.isOpen }.count == found.debugTabs.count,
+              detail: "\(found.debugPanelRows.filter { $0.isOpen }.count)/\(found.debugTabs.count)"
+                    + "（另有 \(found.debugPanelRows.filter { !$0.isOpen }.count) 行已關閉）")
+        advance()
+    }
+
+    /// 三種排序的第一名都要與報告一致 —— 面板不可以自己算一套。
+    private static func panelRanking() {
+        guard let found = controller else { return advance() }
+        found.debugRefreshObservation()
+        guard let latest = found.debugObservationFeed.latest else {
+            print("[obs] 沒有快照，跳過排序斷言")
+            return advance()
+        }
+
+        found.debugPanelSetSort(.cpu)
+        let topCPU = latest.resources.rankedByCPU().first
+        check("CPU 排序：第一名與資源報告一致",
+              found.debugPanelRows.first?.id == topCPU?.id,
+              detail: found.debugPanelRows.first?.title ?? "（空）")
+
+        found.debugPanelSetSort(.memory)
+        let topMemory = latest.resources.rankedByFootprint().first
+        check("記憶體排序：第一名與資源報告一致",
+              found.debugPanelRows.first?.id == topMemory?.id,
+              detail: found.debugPanelRows.first?.title ?? "（空）")
+
+        found.debugPanelSetSort(.network)
+        let topNetwork = latest.network.rankedByBytes().first
+        check("網路排序：第一名與網路報告一致",
+              found.debugPanelRows.first?.id == topNetwork?.id,
+              detail: found.debugPanelRows.first?.title ?? "（空）")
+
+        // 逐行對照：面板顯示的每一個數字都必須來自報告。
+        var mismatched: [String] = []
+        for row in found.debugPanelRows {
+            let resource = latest.resources.tabs.first { $0.id == row.id }
+            let network = latest.network.tabs.first { $0.id == row.id }
+            if resource?.cpuPercent != row.cpuPercent { mismatched.append("\(row.title):CPU") }
+            if resource?.footprintBytes != row.footprintBytes { mismatched.append("\(row.title):RSS") }
+            if network?.bytes != row.networkBytes { mismatched.append("\(row.title):bytes") }
+        }
+        check("面板顯示的數字全部來自報告（沒有自己算一套）", mismatched.isEmpty,
+              detail: mismatched.isEmpty ? "\(found.debugPanelRows.count) 行全部對得上"
+                                         : mismatched.joined(separator: ", "))
+
+        if let totals = found.debugPanelTotals, let network = latest.network.tabs.isEmpty ? nil : latest.network {
+            check("面板的總量 = 網路報告的總量",
+                  totals.bytes == network.totalBytes && totals.requests == network.totalRequests,
+                  detail: "面板 \(formatByteCount(totals.bytes))／\(totals.requests) 條"
+                        + "，報告 \(formatByteCount(network.totalBytes))／\(network.totalRequests) 條")
+            check("面板標示的歸因一致 = 報告的歸因一致",
+                  totals.consistent == (latest.resources.isConsistent && network.isConsistent),
+                  detail: totals.consistent ? "兩邊都一致" : "兩邊都不一致")
+        }
+        found.debugPanelSetSort(.cpu)
+        advance()
+    }
+
+    /// 3 次互動到單一來源：⌘⇧E → 點分頁 → 點來源，然後逐層返回。
+    private static func panelDrilldown() {
+        guard let found = controller else { return advance() }
+        let rows = found.debugPanelRows
+        guard let index = rows.firstIndex(where: { $0.origins.count > 0 }) else {
+            print("[obs] 沒有帶來源的分頁，跳過 3 次點擊")
+            return advance()
+        }
+        let target = rows[index]
+
+        print("")
+        print("[obs] 3 次互動：⌘⇧E（已開）→ 點「\(target.title.prefix(20))」→ 點第一個來源")
+        found.debugPanelTapRow(index)
+        check("第 2 次互動之後在「來源清單」",
+              found.debugPanelLevel == "origins",
+              detail: found.debugPanelLevel)
+        check("來源清單不是空的", (found.debugPanelRows.first?.origins.count ?? 0) > 0,
+              detail: "\(target.origins.count) 個來源")
+
+        found.debugPanelTapOrigin(0)
+        let detail = found.debugPanelFocusedOriginDetail
+        print("        單一來源：\(detail?.origin ?? "（無）")  "
+              + (detail.map { formatByteCount($0.bytes) } ?? "—")
+              + "／\(detail?.requests ?? 0) 條"
+              + (detail.map { $0.share.map { s in String(format: "／%.0f%%", s * 100) } ?? "" } ?? ""))
+        check("第 3 次互動之後在「單一來源」",
+              found.debugPanelLevel == "origin", detail: found.debugPanelLevel)
+        check("總共 3 次互動（開面板 + 兩次點擊）",
+              found.debugPanelInteractionCount == 3,
+              detail: "\(found.debugPanelInteractionCount) 次")
+        check("單一來源有數字（bytes > 0、份額在 0…1）",
+              (detail?.bytes ?? 0) > 0 && (detail?.share ?? -1) >= 0 && (detail?.share ?? 2) <= 1,
+              detail: detail.map { "\(formatByteCount($0.bytes))，份額 "
+                + String(format: "%.1f%%", ($0.share ?? 0) * 100) } ?? "（nil）")
+
+        found.debugPanelBack()
+        check("返回之後回到來源清單", found.debugPanelLevel == "origins", detail: found.debugPanelLevel)
+        found.debugPanelBack()
+        check("再返回之後回到總覽", found.debugPanelLevel == "overview", detail: found.debugPanelLevel)
+        advance()
+    }
+
+    /// 面板每次更新要花多少時間（A/B 對照）。
+    ///
+    /// **為什麼不是只量「有面板」那一組**：量度的邊界是「由 tick 開始到主執行緒
+    /// 空閒」，而 CEF 的訊息泵、取樣器、其他 timer 都在同一條主執行緒上。
+    /// 只量有面板那一組，得出的數字是整個 app 的（第一版就是 13.5ms，
+    /// 差一點被我寫成「面板很慢」）。
+    ///
+    /// 所以量兩組：面板開著 8 個 tick、關著 8 個 tick，同一個 tick 來源、
+    /// 同一條路徑。**差值**才是面板的代價。
+    private static func panelUpdateCost() {
+        guard let found = controller else { return advance() }
+        print("")
+        print("[obs] 面板更新成本（A/B：開著 8 tick vs 關著 8 tick，同一個量度）")
+        countTicks(8) {
+            found.debugSetObservationPanel(false)
+            countTicks(8) {
+                found.debugSetObservationPanel(true)
+                reportPanelCost()
+            }
+        }
+    }
+
+    private static func countTicks(_ ticks: Int, then: @escaping @MainActor () -> Void) {
+        guard ticks > 0 else { return then() }
+        after(1.0) { countTicks(ticks - 1, then: then) }
+    }
+
+    private static func median(_ values: [Double]) -> Double {
+        guard !values.isEmpty else { return 0 }
+        return values.sorted()[values.count / 2]
+    }
+
+    private static func percentile(_ values: [Double], _ fraction: Double) -> Double {
+        guard !values.isEmpty else { return 0 }
+        let sorted = values.sorted()
+        return sorted[min(sorted.count - 1, Int(Double(sorted.count) * fraction))]
+    }
+
+    private static func reportPanelCost() {
+        guard let found = controller else { return advance() }
+        let openSamples = Array(found.debugSettledSamples(panelVisible: true).suffix(8))
+        let closedSamples = Array(found.debugSettledSamples(panelVisible: false).suffix(8))
+
+        guard openSamples.count >= 6, closedSamples.count >= 6 else {
+            // 「量度器沒有跑」與「跑得很快」在畫面上都是 0，要分開講。
+            check("兩組都有樣本（量度器真的在跑）", false,
+                  detail: "開著 \(openSamples.count)、關著 \(closedSamples.count)")
+            return advance()
+        }
+
+        let openMedian = median(openSamples)
+        let closedMedian = median(closedSamples)
+        let delta = openMedian - closedMedian
+        print("        面板開著：中位 " + String(format: "%.2fms", openMedian)
+              + "／p95 " + String(format: "%.2fms", percentile(openSamples, 0.95)))
+        print("        面板關著：中位 " + String(format: "%.2fms", closedMedian)
+              + "／p95 " + String(format: "%.2fms", percentile(closedSamples, 0.95)))
+        print("        → 面板引起的額外主執行緒時間：中位 "
+              + String(format: "%+.2fms", delta)
+              + "（tick 同步段 \(String(format: "%.2f", found.debugPanelUpdateMilliseconds))ms）")
+
+        check("兩組都有樣本（量度器真的在跑）",
+              openSamples.count >= 6 && closedSamples.count >= 6,
+              detail: "開著 \(openSamples.count)、關著 \(closedSamples.count)")
+
+        // 基線不可能是 0：主執行緒每次 tick 都一定有工作（CEF 的訊息泵）。
+        // 如果它是 0，代表這個量度壞了，後面的差值就沒有意義。
+        check("基線不是 0（量度的邊界真的在量東西）", closedMedian > 0.05,
+              detail: String(format: "關著時中位 %.2fms", closedMedian))
+
+        // H4：面板每秒引起的額外主執行緒時間 < 8ms。
+        check("面板引起的額外時間（中位）< 8ms", delta < 8,
+              detail: String(format: "%+.2fms", delta))
+        check("面板引起的額外時間（p95）< 8ms",
+              percentile(openSamples, 0.95) - percentile(closedSamples, 0.95) < 8,
+              detail: String(format: "%+.2fms",
+                             percentile(openSamples, 0.95) - percentile(closedSamples, 0.95)))
+        advance()
+    }
+
+    // MARK: - 報告    // MARK: - 報告    // MARK: - 報告
 
     private static func buildReport() -> ResourceReport {
         let snapshot = ObservationSampler.shared.current()
@@ -673,7 +929,7 @@ enum ObservationDiagnostics {
         try? FileManager.default.removeItem(atPath: sentinelPath)
         print("")
         if failures.isEmpty {
-            print("結果：PASS（M2 C0＋C1＋C2）")
+            print("結果：PASS（M2 C0＋C1＋C2＋C3）")
             exit(0)
         }
         print("結果：FAIL —— \(failures.joined(separator: "、"))")
@@ -693,9 +949,14 @@ enum ObservationDiagnostics {
         case 2: networkAccounting()
         case 3: softReload()
         case 4: hardReload()
-        case 5: killRenderer()
-        case 6: verifyAfterKill()
-        case 7: closeTabAndVerify()
+        case 5: panelClosedBaseline()
+        case 6: panelOpen()
+        case 7: panelRanking()
+        case 8: panelDrilldown()
+        case 9: panelUpdateCost()
+        case 10: killRenderer()
+        case 11: verifyAfterKill()
+        case 12: closeTabAndVerify()
         default: finish()
         }
     }

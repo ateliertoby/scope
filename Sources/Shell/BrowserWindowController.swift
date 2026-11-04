@@ -55,6 +55,11 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     /// （尤其是中文選字到一半的時候）。
     private var focusedTabID: UUID?
 
+    /// 診斷用：SCOPE_SOAK_MINUTES / SCOPE_MEM_TEST —— C5：長時間 soak 與記憶體。
+    /// 觀察層的資料來源。**唯一擁有者**：面板與診斷共用同一個排空，
+    /// 否則兩邊會互相搶事件（排空是消費性的，搶輸那邊永遠顯示 0）。
+    private(set) lazy var observation = ObservationFeed()
+
     private var tabStrip: TabStripView { rootView.tabStrip }
     private var container: ContentContainerView { rootView.contentContainer }
 
@@ -87,6 +92,7 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         window.makeFirstResponder(rootView)
         wire()
         openNewTab()
+        startObservation()
 
         // 視窗重新成為 key（由別的 app 切回來、命令面板關閉之後）要把焦點
         // 交還給頁面，否則打字會落在一個看不見的地方。
@@ -169,8 +175,81 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         )
     }
 
-    private func storeDidChange() {
-        tabStrip.reload(tabs: store.tabs, activeID: store.activeID)
+    // MARK: - 觀測層
+
+    /// 把觀察層接起來。
+    ///
+    /// **取樣常駐**：SPEC §6.2 說「L1 永遠開啟」，指的是取樣，不是面板佔著畫面。
+    /// 所以 feed 在 app 啟動就開始跑（1Hz，約 0.7% 一個核心），面板只是顯示。
+    /// 半年後若有人想把這裡改成「開面板才取樣」，請先讀 C5 的量測：沒有 baseline
+    /// 的話，打開面板的頭 5 秒會全部顯示 `—`，而 `—` 看起來像壞了。
+    private func startObservation() {
+        observation.tabsProvider = { [weak self] in self?.debugTabs ?? [] }
+        observation.onSnapshot = { [weak self] snapshot in
+            self?.applyObservation(snapshot)
+        }
+
+        let panelStore = rootView.observationStore
+        panelStore.onClose = { [weak self] in self?.setObservationPanelVisible(false) }
+        panelStore.onSelectTab = { [weak self] id in self?.store.activate(id) }
+
+        observation.start()
+    }
+
+    /// 一份新快照 → 面板。順便量「建模型 + 推給 SwiftUI + 排版」的時間。
+    ///
+    /// 為什麼要在這裡量而不是只量 `PanelModel.build`：H4 的預算是「UI 更新 < 8ms」，
+    /// 而建模型通常只佔其中一小部分。只量前半段，就會得出一個看起來很漂亮、
+    /// 但與使用者感受無關的數字。
+    private func applyObservation(_ snapshot: ObservationFeed.Snapshot) {
+        let started = DispatchTime.now().uptimeNanoseconds
+        let store = rootView.observationStore
+        store.apply(snapshot)
+        if rootView.isObservationPanelVisible {
+            rootView.observationPanel.layoutSubtreeIfNeeded()
+        }
+        let dataElapsed = Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000
+        store.noteUpdateDuration(dataElapsed)
+
+        // 第二個數字：由 tick 開始，到主執行緒再次空閒。
+        //
+        // 為什麼需要它：SwiftUI 的 body 求值與繪製會被合併到之後的 run loop，
+        // 不在上面的同步區段之內。第一版只量同步區段，得出 0.04ms ——
+        // 一個漂亮但假的數字（差一點就寫進報告）。
+        //
+        // **但這個邊界包含的不只是面板**：CEF 的訊息泵、其他 timer 都在同一條
+        // 主執行緒上。所以它只可以與「面板關著」的同一個量度相比（差值），
+        // 不可以當成「面板用了 13ms」。診斷就是這樣用的（見 `panelUpdateCost`）。
+        let visible = rootView.isObservationPanelVisible
+        DispatchQueue.main.async { [weak store, weak self] in
+            guard let store, let self else { return }
+            let elapsed = Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000
+            store.noteSettledDuration(elapsed)
+            self.costLog.append((milliseconds: elapsed, panelVisible: visible))
+            if self.costLog.count > 300 { self.costLog.removeFirst(self.costLog.count - 300) }
+        }
+    }
+
+    /// 「由 tick 開始到主執行緒空閒」的耗時歷史，連同當時面板是否開著。
+    /// 診斷用兩組相減，得出「面板引起的額外時間」。
+    private(set) var costLog: [(milliseconds: Double, panelVisible: Bool)] = []
+
+    func setObservationPanelVisible(_ visible: Bool) {
+        guard visible != rootView.isObservationPanelVisible else { return }
+        rootView.setObservationPanelVisible(visible)
+        if visible {
+            // 由開啟面板那一刻起算「第 1 次互動」（見 `PanelNavigator`）。
+            rootView.observationStore.panelOpened()
+            // 立刻量一次：不用等最多 1 秒的下一個 tick 才有數字。
+            observation.refreshNow()
+        } else {
+            // 收起之後把鍵盤交回頁面。面板本身不接受 first responder，
+            // 但關掉一個「剛剛點過」的區域之後，焦點沒有去處是很常見的。
+            focusActiveContent()
+        }
+    }
+
+    private func storeDidChange() {        tabStrip.reload(tabs: store.tabs, activeID: store.activeID)
         container.prune(keeping: Set(store.tabs.map(\.id)))
 
         if let active = store.activeTab {
@@ -278,6 +357,9 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     @objc func goForward(_ sender: Any?) { commands.goForward() }
     @objc func showCommandPalette(_ sender: Any?) { commands.showPalette() }
     @objc func showOmnibox(_ sender: Any?) { presentOmnibox() }
+    @objc func toggleObservationPanel(_ sender: Any?) {
+        setObservationPanelVisible(!rootView.isObservationPanelVisible)
+    }
     @objc func nextTab(_ sender: Any?) { commands.nextTab() }
     @objc func previousTab(_ sender: Any?) { commands.previousTab() }
 
@@ -385,6 +467,17 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
                 self?.store.selectNext()
             }))
         }
+
+        let panelOpen = rootView.isObservationPanelVisible
+        items.append(CommandItem(
+            id: "observation-panel",
+            title: panelOpen ? "關閉用量面板" : "用量面板",
+            subtitle: "每個分頁的 CPU、記憶體、網路",
+            keywords: ["用量", "觀察", "cpu", "記憶體", "memory", "network", "panel", "observation"],
+            perform: { [weak self] in
+                self?.toggleObservationPanel(nil)
+            }
+        ))
 
         for (index, tab) in store.tabs.enumerated() {
             items.append(CommandItem(
@@ -540,4 +633,114 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
                          browserIdentifier: (tab.surface as? CEFSurface)?.browserIdentifier ?? 0)
         }
     }
+
+    // MARK: - 診斷：用量面板（C3）
+
+    var debugObservationVisible: Bool { rootView.isObservationPanelVisible }
+
+    /// 診斷用：面板與 hosting view 的外觀（深／淺色有沒有同步）。
+    var debugPanelAppearance: String { rootView.observationPanel.debugAppearance }
+    var debugObservationFeed: ObservationFeed { observation }
+
+    /// 走與選單項完全相同的路徑（`toggleObservationPanel`）。
+    func debugToggleObservationPanel() { toggleObservationPanel(nil) }
+    func debugSetObservationPanel(_ visible: Bool) { setObservationPanelVisible(visible) }
+
+    var debugPanelWidth: CGFloat { rootView.observationPanel.frame.width }
+    var debugContentWidth: CGFloat { rootView.contentContainer.frame.width }
+    var debugWindowContentWidth: CGFloat { window?.contentView?.bounds.width ?? 0 }
+    /// 頁面視圖的實際 frame。面板推窄內容區之後，它必須跟著變窄 ——
+    /// 否則「版面變窄」只是我們自己以為。
+    var debugSurfaceViewWidth: CGFloat? { store.activeTab?.surface.view.frame.width }
+    var debugFirstResponder: NSResponder? { window?.firstResponder }
+
+    var debugPanelSortMode: PanelSortMode { rootView.observationStore.sortMode }
+    func debugPanelSetSort(_ mode: PanelSortMode) { rootView.observationStore.sortMode = mode }
+
+    /// 面板目前顯示的列（已排序）。
+    ///
+    /// 直接回 `PanelRow`，不另造一個 mirror struct：mirror 是第二份真相，
+    /// 遲早會與真的那份不同步，而「測試驗的那份」與「畫面用的那份」一旦分開，
+    /// 測試就只是在驗自己。
+    var debugPanelRows: [PanelRow] { rootView.observationStore.visibleRows }
+
+    var debugPanelLevel: String {
+        switch rootView.observationStore.navigator.level {
+        case .overview: return "overview"
+        case .origins: return "origins"
+        case .origin: return "origin"
+        }
+    }
+
+    var debugPanelInteractionCount: Int {
+        rootView.observationStore.navigator.interactionCount
+    }
+
+    var debugPanelUpdateMilliseconds: Double {
+        rootView.observationStore.lastUpdateMilliseconds
+    }
+
+    var debugPanelSettledMilliseconds: Double {
+        rootView.observationStore.lastSettledMilliseconds
+    }
+
+    /// 最近 N 次「真實更新」的耗時（可選：只看面板開著或關著的樣本）。
+    func debugSettledSamples(panelVisible: Bool) -> [Double] {
+        costLog.filter { $0.panelVisible == panelVisible }.map(\.milliseconds)
+    }
+
+    var debugPanelFocusedOrigin: String? {
+        rootView.observationStore.navigator.focusedOrigin
+    }
+
+    /// 點第 `index` 行（與畫面的 `onTapGesture` 走同一個方法）。
+    @discardableResult
+    func debugPanelTapRow(_ index: Int) -> Bool {
+        let rows = rootView.observationStore.visibleRows
+        guard rows.indices.contains(index) else { return false }
+        rootView.observationStore.openOrigins(tabID: rows[index].id)
+        return true
+    }
+
+    /// 點來源清單的第 `index` 條。
+    @discardableResult
+    func debugPanelTapOrigin(_ index: Int) -> Bool {
+        guard let row = rootView.observationStore.focusedRow,
+              row.origins.indices.contains(index) else { return false }
+        rootView.observationStore.openOrigin(row.origins[index].origin, tabID: row.id)
+        return true
+    }
+
+    /// 點指定分頁那一行（不論它排在第幾）。
+    @discardableResult
+    func debugPanelTapRow(id: UUID) -> Bool {
+        let rows = rootView.observationStore.visibleRows
+        guard rows.contains(where: { $0.id == id }) else { return false }
+        rootView.observationStore.openOrigins(tabID: id)
+        return true
+    }
+
+    func debugPanelBack() { rootView.observationStore.back() }
+
+    /// 目前面板顯示的單一來源（bytes／條數／份額）。nil = 不在清單裡。
+    var debugPanelFocusedOriginDetail: (origin: String, bytes: UInt64, requests: Int,
+                                        thirdParty: Bool, share: Double?)? {
+        guard let origin = rootView.observationStore.focusedOrigin,
+              let row = rootView.observationStore.focusedRow else { return nil }
+        return (origin.origin, origin.bytes, origin.requestCount,
+                origin.isThirdParty, row.share(ofOrigin: origin.bytes))
+    }
+
+    /// 面板顯示的總量。
+    var debugPanelTotals: (bytes: UInt64, requests: Int, dropped: Int,
+                           gaps: Int, consistent: Bool)? {
+        guard let model = rootView.observationStore.model, let totals = model.totals else {
+            return nil
+        }
+        return (totals.bytes, totals.requests, totals.droppedEvents,
+                totals.sequenceGaps, model.isConsistent)
+    }
+
+    /// 強制走一次「排空 → 聚合 → 面板」的完整路徑（與 1Hz tick 相同）。
+    func debugRefreshObservation() { observation.refreshNow() }
 }

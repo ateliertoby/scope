@@ -32,6 +32,21 @@ func boot() {
         LayoutDump.scheduleLiveDump(after: seconds)
     }
 
+    // 診斷用：SCOPE_VISIT_SITES="url1,url2" —— 開機後開幾個真網站（截圖用）。
+    if let raw = ProcessInfo.processInfo.environment["SCOPE_VISIT_SITES"] {
+        LayoutDump.scheduleSiteOpen(raw)
+    }
+
+    // 診斷用：SCOPE_OPEN_PANEL=1 —— 開機幾秒後打開用量面板（給截圖／人工檢查用）。
+    if ProcessInfo.processInfo.environment["SCOPE_OPEN_PANEL"] != nil {
+        LayoutDump.schedulePanelOpen()
+    }
+
+    // 診斷用：SCOPE_DRILL_PANEL=origins|origin —— 開機後在面板裡點進去（截圖用）。
+    if let depth = ProcessInfo.processInfo.environment["SCOPE_DRILL_PANEL"] {
+        LayoutDump.schedulePanelDrill(depth)
+    }
+
     // 診斷用：SCOPE_SEND_KEYS="t,w,w" —— 代按 ⌘ 快捷鍵，驗 responder chain。
     if let raw = ProcessInfo.processInfo.environment["SCOPE_SEND_KEYS"] {
         let keys = raw.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces).lowercased() }

@@ -209,6 +209,11 @@ Chromium embedder **冇** `WKContentRuleList` 等價物。做法：
 這是產品行為，不是工程筆記：
 
 1. **L1 面板**（免費）：每個 tab 的 CPU 曲線、RSS、網路 bytes by type、top 5 慢資源。永遠開啟，1Hz 取樣。
+
+   > 實作狀態（2026-11-04，M2 C3）：即時數值、長條、來源三層鑽取、`—` 三態已完成。
+   > **CPU 曲線未做** —— 它要每個 tab 養 60 個樣本的環，而「邊個正在燒 CPU」
+   > 用即時數字已經答得到；曲線回答的是「趨勢」，跟 24 小時聚合一起排到 M2.5。
+   > 這一行留在這裡，是因為不想讓 SPEC 寫著一個不存在的功能。
 2. **L2 錄 trace**（幾分鐘）：一鍵錄 5 秒 Perfetto trace，匯出 JSON，開 Perfetto UI。
 3. **L3 符號 build**（幾小時，一次性）：當 L2 的 trace 只見到 `0x7ff...` 或見到 `cc::LayerTreeHost::...` 但你想知**為什麼**時，切到 `Debug-component` build + lldb。
 

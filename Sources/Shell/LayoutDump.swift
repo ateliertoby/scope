@@ -494,6 +494,62 @@ enum LayoutDump {
         return label
     }
 
+    /// 診斷用：`SCOPE_OPEN_PANEL=1` 時在 N 秒後打開用量面板（不退出）。
+    ///
+    /// 為什麼需要：面板的外觀只有人看得出來，而 `⌘⇧E` 在自動化裡送不到
+    /// （需要 Accessibility 權限）。這條路徑與選單項一樣走
+    /// `debugSetObservationPanel`。
+    static func schedulePanelOpen(after seconds: Double = 3) {
+        Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { _ in
+            MainActor.assumeIsolated {
+                guard let controller = NSApp.windows
+                    .compactMap({ $0.windowController as? BrowserWindowController })
+                    .first else { return }
+                controller.debugSetObservationPanel(true)
+                print("[scope] 用量面板已打開（SCOPE_OPEN_PANEL）；外觀 "
+                      + controller.debugPanelAppearance)
+            }
+        }
+    }
+
+    /// 診斷用：`SCOPE_VISIT_SITES="url1,url2"` —— 開機幾秒後開幾個真網站。
+    ///
+    /// 用途只有一個：令截圖／人工檢查看得到「有數字的」用量面板。
+    /// 預設那一版只有一個 about:blank，面板永遠是 1 行 0%。
+    static func scheduleSiteOpen(_ raw: String, after seconds: Double = 3) {
+        Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { _ in
+            MainActor.assumeIsolated {
+                guard let controller = NSApp.windows
+                    .compactMap({ $0.windowController as? BrowserWindowController })
+                    .first else { return }
+                let urls = raw.split(separator: ",").compactMap { URL(string: $0.trimmingCharacters(in: .whitespaces)) }
+                for url in urls {
+                    controller.openNewTab(url: url)
+                }
+                print("[scope] 已開 \(urls.count) 個站（SCOPE_VISIT_SITES）")
+            }
+        }
+    }
+
+    /// 診斷用：`SCOPE_DRILL_PANEL=origins|origin` —— 開機幾秒後在面板裡點進去。
+    ///
+    /// 與 `schedulePanelOpen` 分開、而且晚 2 秒：SwiftUI 的 body 求值在
+    /// 下一個 run loop 才發生，同一刻「鑽進去然後截圖」會拍到上一層。
+    static func schedulePanelDrill(_ depth: String, after seconds: Double = 5) {
+        Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { _ in
+            MainActor.assumeIsolated {
+                guard let controller = NSApp.windows
+                    .compactMap({ $0.windowController as? BrowserWindowController })
+                    .first else { return }
+                controller.debugPanelTapRow(0)
+                if depth == "origin" {
+                    controller.debugPanelTapOrigin(0)
+                }
+                print("[scope] 面板已鑽到 \(depth)（SCOPE_DRILL_PANEL）")
+            }
+        }
+    }
+
     /// 在真實運行中安排一次 dump。
     static func scheduleLiveDump(after seconds: Double) {
         Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { _ in
@@ -506,6 +562,13 @@ enum LayoutDump {
                        let controller = window.windowController as? BrowserWindowController {
                         controller.debugShowOmnibox()
                     }
+                    // 注意：面板的開啟與鑽取**不在這裡做**。
+                    //
+                    // 原因：SwiftUI 的 body 求值在下一個 run loop 才發生，
+                    // 在同一個時間點「鑽進去然後立刻截圖」會拍到上一層
+                    // （第一次就是這樣，截圖顯示總覽，看起來像鑽取壞了）。
+                    // 所以改用時間線：`SCOPE_OPEN_PANEL` 3 秒開面板、
+                    // `SCOPE_DRILL_PANEL` 5 秒鑽進去，18 秒才截圖。
                     report(window: window)
                     if let dir = ProcessInfo.processInfo.environment["SCOPE_SNAPSHOT"] {
                         snapshot(window: window, into: dir)
@@ -541,6 +604,11 @@ enum LayoutDump {
             }
             if subview is ContentContainerView {
                 write(subview, to: base.appendingPathComponent("content.png"))
+            }
+            if let panel = subview as? ObservationPanelView {
+                write(panel, to: base.appendingPathComponent("panel.png"))
+                writeLayerTree(panel, scale: window.backingScaleFactor,
+                               to: base.appendingPathComponent("panel-layer.png"))
             }
         }
     }

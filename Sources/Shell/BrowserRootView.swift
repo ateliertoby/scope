@@ -24,6 +24,12 @@ final class BrowserRootView: NSView {
     let contentContainer = ContentContainerView()
     let omnibox = OmniboxView()
 
+    /// 用量面板的狀態。放在這裡而不是 controller：面板是「視窗的一部分」，
+    /// 它的開關會改變佈局，所以與 `tabStrip`／`contentContainer` 同一層最自然。
+    /// 資料由 `ObservationFeed` 注入，這一層不認識取樣器。
+    let observationStore = ObservationPanelStore()
+    let observationPanel: ObservationPanelView
+
     /// 標準 titlebar 高度。全尺寸內容視窗下，內容區從這裡開始向下。
     private var titlebarHeight: CGFloat {
         guard let window else { return 28 }
@@ -31,13 +37,15 @@ final class BrowserRootView: NSView {
     }
 
     override init(frame frameRect: NSRect) {
+        self.observationPanel = ObservationPanelView(store: observationStore)
         super.init(frame: frameRect)
         wantsLayer = true
         // 順序不能反：內容區是 layer-backed，若 strip（非 layer-backed）先加入，
         // 它會被合成漏掉而完全不可見。strip 必須最後加入、位於最上層。
-        // 網址欄是內容區的浮層，所以夾在兩者之間：內容 → 網址欄 → strip。
+        // 網址欄是內容區的浮層，所以夾在兩者之間：內容 → 網址欄 → 面板 → strip。
         addSubview(contentContainer)
         addSubview(omnibox)
+        addSubview(observationPanel)
         addSubview(tabStrip)
     }
 
@@ -47,12 +55,30 @@ final class BrowserRootView: NSView {
 
     override var acceptsFirstResponder: Bool { true }
 
+    /// 顯示／收起用量面板。
+    ///
+    /// 面板出現時**把內容區推窄**（不是蓋在上面）。這是刻意的：蓋上去會令
+    /// 頁面右邊永遠看不到，而用量面板最不應該做的就是令人看不見東西。
+    /// 代價是 CEF 會收到 `WasResized` 並重新排版頁面 —— 這正是我們要的
+    /// （頁面應該真的變窄）。
+    func setObservationPanelVisible(_ visible: Bool) {
+        guard observationPanel.isHidden == visible else { return }
+        observationPanel.isHidden = !visible
+        needsLayout = true
+        // 立刻排版：使用者按 ⌘⇧E 之後不應該看到「等下一輪 run loop 才動」。
+        layoutSubtreeIfNeeded()
+    }
+
+    var isObservationPanelVisible: Bool { !observationPanel.isHidden }
+
     override func layout() {
         super.layout()
 
         let topInset = titlebarHeight
         let stripHeight = TabStripView.height
         let contentHeight = max(bounds.height - topInset - stripHeight, 0)
+        let panelWidth = observationPanel.isHidden ? 0 : ObservationPanelView.width
+        let contentWidth = max(bounds.width - panelWidth, 0)
 
         tabStrip.frame = NSRect(
             x: 0,
@@ -63,16 +89,23 @@ final class BrowserRootView: NSView {
         contentContainer.frame = NSRect(
             x: 0,
             y: 0,
-            width: bounds.width,
+            width: contentWidth,
+            height: contentHeight
+        )
+        observationPanel.frame = NSRect(
+            x: contentWidth,
+            y: 0,
+            width: panelWidth,
             height: contentHeight
         )
 
         // 網址欄貼在內容區上緣，左右留邊。它是浮層，不改變 contentContainer 的
         // 尺寸 —— 改變尺寸會令 CEF 收到 WasResized 並重新 layout 頁面。
+        // 面板開著的時候網址欄也要縮，否則它會壓在面板上面。
         omnibox.frame = NSRect(
             x: OmniboxView.horizontalInset,
             y: contentHeight - OmniboxView.height - OmniboxView.topInset,
-            width: max(bounds.width - OmniboxView.horizontalInset * 2, 0),
+            width: max(contentWidth - OmniboxView.horizontalInset * 2, 0),
             height: OmniboxView.height
         )
     }

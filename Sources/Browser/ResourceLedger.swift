@@ -370,7 +370,15 @@ public struct NetworkLedger: Sendable {
         }
     }
 
-    public func report(titles: [UUID: String]) -> NetworkReport {
+    /// 產生報告。
+    ///
+    /// `originsPerTab` 預設是匯出用的 5；面板會要多一點（12）才看得出來
+    /// 「這頁在跟誰說話」。**加總不變式對任何 N 都成立**：
+    /// `origins + otherOriginBytes + overflowBytes == bytes`，
+    /// 所以拉高 N 只是把「其他」桶拆細，不會改變任何總量。
+    public func report(titles: [UUID: String],
+                       originsPerTab: Int = NetworkLedger.originsInReport) -> NetworkReport {
+        let shownOrigins = max(originsPerTab, 1)
         var rows: [TabNetwork] = []
         var attributed: UInt64 = 0
 
@@ -386,7 +394,7 @@ public struct NetworkLedger: Sendable {
                     if lhs.bytes != rhs.bytes { return lhs.bytes > rhs.bytes }
                     return lhs.origin < rhs.origin
                 }
-            let hidden = max(0, origins.count - Self.originsInReport)
+            let hidden = max(0, origins.count - shownOrigins)
                 + (tab.overflowRequests > 0 ? 1 : 0)
             rows.append(TabNetwork(
                 id: tabID,
@@ -397,9 +405,9 @@ public struct NetworkLedger: Sendable {
                 thirdPartyRequestCount: tab.thirdPartyRequestCount,
                 unknownByteRequests: tab.unknownByteRequests,
                 bytesByType: tab.bytesByType,
-                origins: Array(origins.prefix(Self.originsInReport)),
+                origins: Array(origins.prefix(shownOrigins)),
                 otherOriginBytes: origins
-                    .dropFirst(Self.originsInReport)
+                    .dropFirst(shownOrigins)
                     .reduce(UInt64(0)) { $0 + $1.bytes },
                 overflowBytes: tab.overflowBytes,
                 hiddenOriginCount: hidden
