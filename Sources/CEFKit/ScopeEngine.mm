@@ -1,4 +1,9 @@
 #import "ScopeCEF.h"
+// 一定要 import 這個（不只是補一個 `extern "C"`）：它同時讓編譯器檢查
+// 「宣告的簽名」與「定義的簽名」一致。少了它，這裡的定義會用 C++ 的名字
+// 修飾，Swift 找 C 符號就找不到 —— 症狀是連結期 Undefined symbols，
+// 而編譯完全沒有警告（這個標頭的檔頭已經寫過一次同樣的教訓）。
+#include "include/ScopeObservation.h"
 
 #include "include/cef_app.h"
 #include "include/cef_version.h"
@@ -16,6 +21,10 @@
 /// crash 回報可能來自非 UI 執行緒 —— 雖然 CEF 標頭寫明這個回呼在 UI thread，
 /// 但計數器本身沒有理由依賴那個假設。
 std::atomic<int> g_rendererTerminations{0};
+
+/// 給 Swift 的 CEF 版本字串。`CEF_VERSION` 是 `cef_version.h` 的編譯期常數，
+/// 所以這個函式沒有 runtime 成本，也不會與 framework 的實際版本混淆。
+const char *ScopeEngineVersion(void) { return CEF_VERSION; }
 
 namespace {
 

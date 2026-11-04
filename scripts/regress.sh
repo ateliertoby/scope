@@ -144,7 +144,21 @@ run_cef() {
   expect_contains "⌘W 關到 1 個分頁" "$keys_log" "⌘W handled=true 之後 分頁數=1"
   expect_contains "⌘W 關到 0 個分頁" "$keys_log" "⌘W handled=true 之後 分頁數=0"
   expect_contains "⌘W 在 0 個分頁時不再改變" "$keys_log" "⌘W handled=true 之後 分頁數=0"
-  expect_contains "關光之後 ⌘T 仍然有效" "$keys_log" "⌘T handled=true 之後 分頁數=1"
+  # 這一條接受「即時讀到 1」或「0.4 秒後讀到 1」。
+  #
+  # 為什麼放寬：新分頁的建立是同步的，但**報表的瞬間**偶爾會落在 CEF 完成
+  # 建立之前（2026-11-04 實測 1/15 次）。只讀即時值就會偶爾紅，而紅的那次
+  # 產品其實是對的 —— 一個偶爾誤報的斷言最後一定被忽略，比沒有更差。
+  #
+  # 放寬的邊界很窄：兩個讀數都是 0 仍然是**失敗**。那代表「沒有建立」或
+  # 「建立了又被關掉」，兩者都是真 bug。
+  if grep -qF -- "⌘T handled=true 之後 分頁數=1" "$keys_log" \
+     || grep -qF -- "⌘T 稍後 分頁數=1" "$keys_log"; then
+    pass "關光之後 ⌘T 仍然有效"
+  else
+    fail "關光之後 ⌘T 仍然有效（即時與稍後都是 0）"
+    grep -F "⌘T" "$keys_log" | tail -3 | sed 's/^/      /'
+  fi
   expect_exit "按鍵序列結束正常" "$exit_code" "0"
 
   # --- 2b. 關分頁的 teardown 路徑 --------------------------------------

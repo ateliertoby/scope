@@ -47,6 +47,9 @@ func boot() {
         LayoutDump.schedulePanelDrill(depth)
     }
 
+    // 診斷用：SCOPE_EXPORT_REPORT=/path —— 開機 N 秒後匯出一份報告（C4 的產物）。
+    ReportExport.scheduleIfRequested()
+
     // 診斷用：SCOPE_SEND_KEYS="t,w,w" —— 代按 ⌘ 快捷鍵，驗 responder chain。
     if let raw = ProcessInfo.processInfo.environment["SCOPE_SEND_KEYS"] {
         let keys = raw.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces).lowercased() }

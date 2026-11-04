@@ -39,6 +39,44 @@ final class ObservationFeed {
     private var timer: DispatchSourceTimer?
     private(set) var tickCount = 0
 
+    /// 第一個樣本的時間。`nil` = 還沒有任何樣本。
+    ///
+    /// 報告的「累計量了幾秒」由它算出來 —— 這個數字很重要：10 秒的樣本與
+    /// 10 分鐘的樣本，同一批數字的意思完全不同（快取、JIT、GC 都還在變）。
+    private(set) var firstSampleAt: Date?
+
+    /// 由第一個樣本到現在經過多少秒。
+    var samplingSeconds: Double {
+        firstSampleAt.map { Date().timeIntervalSince($0) } ?? 0
+    }
+
+    /// 每個分頁最近的 CPU 樣本（環形，最多 60 個）。
+    ///
+    /// **為什麼要有它**：計劃 §8 的對照方法寫死「取 60 秒中位數」，理由是
+    /// 瞬時值會被「剛剛載入完」與「剛好在 GC」支配 —— 拿兩個瞬時值比，
+    /// 差距可以是 300%，而那與瀏覽器好壞無關。中位數才答得出「穩定下來之後
+    /// 這頁吃多少」。
+    private var cpuHistory: [UUID: [Double]] = [:]
+
+    /// 中位數用最近幾個樣本（1 Hz × 60 秒）。
+    static let cpuMedianWindow = 60
+
+    /// 少於這個樣本數就不算中位數 —— 5 個樣本的中位數只是「其中一個值」。
+    static let cpuMedianMinimumSamples = 10
+
+    /// 某個分頁的 CPU 中位數（單核百分比）。樣本不足回 nil。
+    func cpuMedian(for id: UUID) -> Double? {
+        guard let samples = cpuHistory[id],
+              samples.count >= Self.cpuMedianMinimumSamples else { return nil }
+        let sorted = samples.sorted()
+        return sorted[sorted.count / 2]
+    }
+
+    /// 某個分頁目前有多少個 CPU 樣本。
+    func cpuSampleCount(for id: UUID) -> Int {
+        cpuHistory[id]?.count ?? 0
+    }
+
     /// 分頁清單。由 `BrowserWindowController` 注入 —— 這一層不認識視窗。
     var tabsProvider: (() -> [BrowserWindowController.DebugTabInfo])?
 
@@ -80,6 +118,8 @@ final class ObservationFeed {
         everMapped = []
         latest = nil
         tickCount = 0
+        firstSampleAt = nil
+        cpuHistory = [:]
     }
 
     // MARK: - 量一次
@@ -129,9 +169,36 @@ final class ObservationFeed {
             resourceMilliseconds: Double(resourcesEnd - resourcesStart) / 1_000_000,
             networkMilliseconds: Double(networkEnd - resourcesEnd) / 1_000_000
         )
+        recordCPU(resources)
+        if firstSampleAt == nil {
+            firstSampleAt = snapshot.sampledAt
+        }
         latest = snapshot
         onSnapshot?(snapshot)
         return snapshot
+    }
+
+    /// 把這一輪的 CPU 樣本推進歷史。
+    ///
+    /// 只收 `ok` 且真的有數值的樣本：`pending`／`stale` 是「不知道」，
+    /// 把它們當 0 塞進歷史，中位數就會被一堆假 0 拉低 —— 那正是 C1 三態
+    /// 想避免的事，只是換一個地方發生。
+    private func recordCPU(_ report: ResourceReport) {
+        var alive: Set<UUID> = []
+        for tab in report.tabs {
+            guard tab.state == .ok, let cpu = tab.cpuPercent else { continue }
+            alive.insert(tab.id)
+            var samples = cpuHistory[tab.id] ?? []
+            samples.append(cpu)
+            if samples.count > Self.cpuMedianWindow {
+                samples.removeFirst(samples.count - Self.cpuMedianWindow)
+            }
+            cpuHistory[tab.id] = samples
+        }
+        // 關掉的分頁不要留在字典裡（它不會再更新，只會一直佔位）。
+        for id in cpuHistory.keys where !alive.contains(id) && !report.tabs.contains(where: { $0.id == id }) {
+            cpuHistory.removeValue(forKey: id)
+        }
     }
 
     private func buildResources(tabs: [BrowserWindowController.DebugTabInfo]) -> ResourceReport {

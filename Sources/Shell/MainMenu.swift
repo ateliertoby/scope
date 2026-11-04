@@ -63,6 +63,8 @@ enum MainMenu {
         menu.addItem(named("關閉分頁", #selector(BrowserWindowController.closeTab(_:)), "w"))
         menu.addItem(named("關閉視窗", #selector(NSWindow.performClose(_:)), "w", [.command, .shift]))
         menu.addItem(named("重開已關閉的分頁", #selector(BrowserWindowController.reopenClosedTab(_:)), "t", [.command, .shift]))
+        menu.addItem(.separator())
+        menu.addItem(named("匯出用量報告…", #selector(BrowserWindowController.exportReport(_:)), "s", [.command, .shift]))
 
         item.submenu = menu
         return item

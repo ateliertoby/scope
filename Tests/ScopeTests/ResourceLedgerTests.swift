@@ -81,6 +81,24 @@ struct ResourceLedgerTests {
         #expect(URLSanitizer.sanitize("https://example.com/a") == "https://example.com/a")
     }
 
+    @Test("file:// 只留檔名：報告不帶本機目錄結構")
+    func sanitizeCollapsesLocalFilePaths() {
+        // C4 實測撞到：報告的「最慢資源」出現了我們自己新分頁的完整路徑
+        // （含用戶名與專案名）。D7 早就寫了這條規則，但一直沒有實作。
+        #expect(URLSanitizer.sanitize("file:///Users/tester/Secret/contract.pdf")
+                == "file://contract.pdf")
+        #expect(URLSanitizer.sanitize("file://localhost/Users/tester/a/b.html")
+                == "file://b.html")
+        // 根目錄沒有檔名可留，但仍要是合法值（不是空字串）。
+        #expect(URLSanitizer.sanitize("file:///") == "file:")
+        // 來源分組：不同本機檔案不應該拆成幾十條來源。
+        #expect(URLSanitizer.origin("file:///Users/tester/a/one.html") == "file:")
+        #expect(URLSanitizer.origin("file:///Users/tester/b/two.html") == "file:")
+        // 對照組：http(s) 的路徑要照留 —— 收掉路徑會令報告失去意義。
+        #expect(URLSanitizer.sanitize("https://example.com/a/b?x=1")
+                == "https://example.com/a/b")
+    }
+
     @Test("origin 保留非預設埠、去掉帳號密碼")
     func originKeepsPortDropsUserInfo() {
         #expect(URLSanitizer.origin("https://user:pw@Example.COM:8443/a?b=1")

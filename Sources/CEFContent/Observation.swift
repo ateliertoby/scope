@@ -42,4 +42,12 @@ public enum Observation {
     public static func removePID(_ pid: Int32) {
         ScopeHandshakeRemovePID(pid)
     }
+
+    /// 這支 binary 編進去的 CEF 版本（例：`156.0.14+g4fa4ab5+chromium-156.0.8078.48`）。
+    ///
+    /// 寫進匯出報告的 metadata：一份量測數字如果沒有記下量它的引擎版本，
+    /// 半年後就只是一個無法比較的數字。
+    public static var engineVersion: String {
+        String(cString: ScopeEngineVersion())
+    }
 }

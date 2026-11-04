@@ -15,10 +15,29 @@ public enum URLSanitizer {
     /// crash report、未來的除錯輸出）都可能把記憶體裡的東西印出去。
     public static func sanitize(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let cut = trimmed.firstIndex(where: { $0 == "?" || $0 == "#" }) else {
-            return trimmed
+        let stripped: String
+        if let cut = trimmed.firstIndex(where: { $0 == "?" || $0 == "#" }) {
+            stripped = String(trimmed[..<cut])
+        } else {
+            stripped = trimmed
         }
-        return String(trimmed[..<cut])
+        return collapseLocalFile(stripped)
+    }
+
+    /// `file://` 只留檔名（D7）。
+    ///
+    /// **這一條是 C4 實測撞出來的**：報告的「最慢資源」裡出現了
+    /// `file:///Users/<用戶名>/WorkBuddy/<專案>/…/newtab.html` —— 我們自己
+    /// 的新分頁。那不是網頁的問題，是報告把本機目錄結構帶出去了。
+    ///
+    /// 為什麼不是「跳過 file://」：跳過就等於從報告裡消失，而「這一頁載入了
+    /// 一個本機檔案」是有用的資訊（使用者要知道自己在看本機東西）。留檔名
+    /// 兩者兼得 —— 知道有這個檔案，但不知道它在哪。
+    private static func collapseLocalFile(_ url: String) -> String {
+        guard url.lowercased().hasPrefix("file:") else { return url }
+        guard let slash = url.lastIndex(of: "/") else { return "file:" }
+        let name = String(url[url.index(after: slash)...])
+        return name.isEmpty ? "file:" : "file://\(name)"
     }
 
     /// `scheme://host[:port]`，主機小寫、不含 userinfo。
@@ -34,6 +53,11 @@ public enum URLSanitizer {
             return "(unknown)"
         }
         let scheme = clean[..<separator.lowerBound].lowercased()
+        // `file://` 已經被 `sanitize` 收成 `file://<檔名>`，但來源分組不應該
+        // 因為檔名不同而拆成幾十條 —— 「本機檔案」就是一個來源。
+        if scheme == "file" {
+            return "file:"
+        }
         let rest = clean[separator.upperBound...]
         let authority = rest.prefix { $0 != "/" && $0 != "\\" }
         // 去掉 `user:password@`。報告裡不應該出現帳號，更不應該出現密碼。

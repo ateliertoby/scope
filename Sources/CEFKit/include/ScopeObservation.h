@@ -102,6 +102,13 @@ enum {
 /// 不是 0 就代表「最慢 5 條」可能只是「最後 5 條」，報告裡一定要印出來。
 int64_t ScopeResourceDroppedCount(void);
 
+/// 這支 binary 編進去的 CEF 版本（`CEF_VERSION`，編譯期常數）。
+///
+/// 為什麼不從 framework 的 Info.plist 讀：那份文件講的是「載入了什麼」，
+/// 而報告要講的是「這份程式碼是對著哪個版本編的」。兩者在升級 CEF 之後
+/// 會短暫不一致，而那種時候正是最需要知道真相的時候。
+const char *ScopeEngineVersion(void);
+
 /// 已開始載入的請求數（`OnBeforeResourceLoad` 第一次被呼叫）。
 int64_t ScopeResourceStartedCount(void);
 

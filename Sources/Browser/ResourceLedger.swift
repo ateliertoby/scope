@@ -188,6 +188,50 @@ public struct NetworkReport: Sendable {
             return lhs.requestCount > rhs.requestCount
         }
     }
+
+    /// 把每個分頁的來源清單截短到 `limit` 個，並**重新計算**「其他來源」。
+    ///
+    /// 為什麼要重新計算而不是直接 `prefix`：`origins + otherOriginBytes +
+    /// overflowBytes == bytes` 是報告的自檢等式。只截斷不清算，等式就會
+    /// 靜靜失效 —— 而「總量對不上」是這份報告裡最不應該發生的事。
+    ///
+    /// 面板要 12 個來源（看得出「這頁在跟誰說話」），匯出只要 5 個
+    /// （計劃 §3 寫死）。兩者共用同一份 ledger，所以要有這一步。
+    public func limited(toOrigins limit: Int) -> NetworkReport {
+        let shown = max(limit, 1)
+        let trimmed = tabs.map { tab -> TabNetwork in
+            guard tab.origins.count > shown else { return tab }
+            let dropped = tab.origins.dropFirst(shown)
+            return TabNetwork(
+                id: tab.id,
+                title: tab.title,
+                bytes: tab.bytes,
+                requestCount: tab.requestCount,
+                thirdPartyBytes: tab.thirdPartyBytes,
+                thirdPartyRequestCount: tab.thirdPartyRequestCount,
+                unknownByteRequests: tab.unknownByteRequests,
+                bytesByType: tab.bytesByType,
+                origins: Array(tab.origins.prefix(shown)),
+                otherOriginBytes: tab.otherOriginBytes
+                    + dropped.reduce(UInt64(0)) { $0 + $1.bytes },
+                overflowBytes: tab.overflowBytes,
+                hiddenOriginCount: tab.hiddenOriginCount
+            )
+        }
+        return NetworkReport(tabs: trimmed,
+                             totalBytes: totalBytes,
+                             attributedBytes: attributedBytes,
+                             unattributedBytes: unattributedBytes,
+                             totalRequests: totalRequests,
+                             unattributedRequests: unattributedRequests,
+                             unknownByteRequests: unknownByteRequests,
+                             bytesByType: bytesByType,
+                             droppedEvents: droppedEvents,
+                             cancelledRequests: cancelledRequests,
+                             sequenceGaps: sequenceGaps,
+                             truncatedURLs: truncatedURLs,
+                             slowest: slowest)
+    }
 }
 
 /// 把一串事件聚合成「每個分頁／每個來源」的用量。

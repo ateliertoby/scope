@@ -360,6 +360,54 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     @objc func toggleObservationPanel(_ sender: Any?) {
         setObservationPanelVisible(!rootView.isObservationPanelVisible)
     }
+
+    /// 匯出用量報告（`⌘⇧S`）。
+    @objc func exportReport(_ sender: Any?) {
+        presentExportPanel()
+    }
+
+    /// 存檔面板 → 寫檔。
+    ///
+    /// 不做「先寫再問」：報告裡有主機名與用量，寫去哪裡應該由使用者決定。
+    /// 也不在成功之後彈視窗 —— 存檔面板本身就是確認，再彈一個 alert 只是
+    /// 多一次點擊。
+    func presentExportPanel() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = ReportExport.suggestedFilename()
+        panel.canCreateDirectories = true
+        panel.message = "匯出用量報告（.md 或 .json）"
+        panel.prompt = "匯出"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        exportReport(to: url)
+    }
+
+    /// 寫一份報告到指定路徑。診斷與腳本都走這一條。
+    @discardableResult
+    func exportReport(to url: URL) -> ReportDocument? {
+        guard let document = ReportExport.document(from: observation) else {
+            presentExportFailure("還沒有任何樣本 —— 開幾個頁面，等一秒再試。")
+            return nil
+        }
+        do {
+            try ReportExport.write(document, to: url)
+            return document
+        } catch {
+            presentExportFailure("寫入失敗：\(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    private func presentExportFailure(_ message: String) {
+        print("[report] \(message)")
+        // 只在有人看著畫面的時候彈窗。`SCOPE_EXPORT_REPORT` 是無人的，
+        // 彈一個沒人按的視窗會令腳本卡死。
+        guard ProcessInfo.processInfo.environment["SCOPE_EXPORT_REPORT"] == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = "匯出失敗"
+        alert.informativeText = message
+        alert.alertStyle = .warning
+        alert.runModal()
+    }
     @objc func nextTab(_ sender: Any?) { commands.nextTab() }
     @objc func previousTab(_ sender: Any?) { commands.previousTab() }
 
@@ -391,6 +439,9 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
             return state.canGoBack
         case #selector(goForward(_:)):
             return state.canGoForward
+        case #selector(exportReport(_:)):
+            // 沒有樣本就沒有東西可匯出 —— 讓它灰掉，而不是匯出一份空殼。
+            return observation.latest != nil
         case #selector(nextTab(_:)), #selector(previousTab(_:)):
             return state.tabCount > 1
         case #selector(selectTab(_:)):

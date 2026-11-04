@@ -110,7 +110,7 @@ enum ObservationDiagnostics {
 
     private static func start() {
         print("")
-        print("== M2 C0／C1／C2／C3：握手、取樣、歸因、網路記帳、面板 ==")
+        print("== M2 C0–C4：握手、取樣、歸因、網路記帳、面板、匯出 ==")
         for (index, site) in sites.enumerated() {
             print("        \(index): \(site)")
         }
@@ -764,6 +764,82 @@ enum ObservationDiagnostics {
         advance()
     }
 
+    // MARK: - C4：匯出報告
+
+    /// 匯出一份真報告並驗它：內容、格式、隱私、以及「量不到 ≠ 0」。
+    ///
+    /// 這一節驗的是**報告這條路**，不是數字本身（數字由前面幾節驗）。
+    /// 報告最容易出的三種錯都不會報錯：寫出一份空殼、把 nil 寫成 0、
+    /// 把本機路徑帶出去。
+    private static func exportReport() {
+        guard let found = controller else { return advance() }
+        print("")
+        print("[obs] 匯出報告（Markdown + JSON）")
+
+        guard let document = ReportExport.document(from: found.debugObservationFeed) else {
+            check("匯出：有文件可寫", false, detail: "feed 還沒有樣本")
+            return advance()
+        }
+
+        let openTabs = found.debugTabs.count
+        let documentOpen = document.tabs.filter { $0.isOpen }.count
+        check("匯出：每個開著的分頁都在報告裡",
+              documentOpen == openTabs,
+              detail: "\(documentOpen)/\(openTabs)")
+
+        // 隱私：掃渲染結果，不是掃欄位（見 `ReportDocument.privacyIssues`）。
+        let issues = document.privacyIssues(homeDirectory: NSHomeDirectory())
+        check("匯出：報告不含 query／fragment／本機路徑",
+              issues.isEmpty,
+              detail: issues.isEmpty ? "乾淨" : issues.prefix(2).joined(separator: "；"))
+
+        let markdown = document.markdown()
+        let missing = found.debugTabs.map(\.title).filter { !markdown.contains($0) }
+        check("匯出：Markdown 含每個分頁的標題", missing.isEmpty,
+              detail: missing.isEmpty ? "全部 \(openTabs) 個" : "缺：\(missing.prefix(2).joined(separator: ", "))")
+
+        // 中位數：對照 Chrome 要靠它。樣本不足就沒有，也就不能對照。
+        let withMedian = document.tabs.filter { $0.cpuMedian60s != nil }
+        check("匯出：CPU 中位數有算出來（對照 Chrome 要用）",
+              withMedian.count >= max(1, openTabs - 1),
+              detail: "\(withMedian.count)/\(openTabs) 個有中位數")
+
+        // 真的寫檔：內容、格式、以及檔案本身再掃一次。
+        let base = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("scope-c4-report")
+        let markdownURL = base.appendingPathExtension("md")
+        let jsonURL = base.appendingPathExtension("json")
+        _ = found.exportReport(to: markdownURL)
+        _ = found.exportReport(to: jsonURL)
+
+        let markdownBytes = (try? Data(contentsOf: markdownURL))?.count ?? 0
+        let jsonBytes = (try? Data(contentsOf: jsonURL))?.count ?? 0
+        check("匯出：兩個檔案都寫出來而且不是空殼",
+              markdownBytes > 1_000 && jsonBytes > 1_000,
+              detail: "\(markdownBytes) / \(jsonBytes) bytes")
+
+        var parsed: [String: Any]?
+        if let data = try? Data(contentsOf: jsonURL) {
+            parsed = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        }
+        let schema = parsed?["schema"] as? String
+        let jsonTabs = (parsed?["tabs"] as? [[String: Any]])?.count ?? -1
+        check("匯出：JSON 可以被解析，schema 與分頁數正確",
+              schema == "scope.observability/1" && jsonTabs == document.tabs.count,
+              detail: "schema=\(schema ?? "nil")，tabs=\(jsonTabs)/\(document.tabs.count)")
+
+        // 檔案層再掃一次：`privacyIssues` 掃的是記憶體中的字串，這裡掃的是
+        // 真的躺在磁碟上的 bytes —— 兩者之間還有編碼與換行的可能差异。
+        let raw = (try? String(contentsOf: markdownURL, encoding: .utf8)) ?? ""
+        check("匯出：磁碟上的檔案不含 /Users/",
+              !raw.contains("/Users/"),
+              detail: raw.contains("/Users/") ? "有本機路徑" : "乾淨")
+
+        print("        \(markdownURL.path)")
+        print("        \(jsonURL.path)")
+        advance()
+    }
+
     // MARK: - 報告    // MARK: - 報告    // MARK: - 報告
 
     private static func buildReport() -> ResourceReport {
@@ -929,7 +1005,7 @@ enum ObservationDiagnostics {
         try? FileManager.default.removeItem(atPath: sentinelPath)
         print("")
         if failures.isEmpty {
-            print("結果：PASS（M2 C0＋C1＋C2＋C3）")
+            print("結果：PASS（M2 C0＋C1＋C2＋C3＋C4）")
             exit(0)
         }
         print("結果：FAIL —— \(failures.joined(separator: "、"))")
@@ -954,9 +1030,10 @@ enum ObservationDiagnostics {
         case 7: panelRanking()
         case 8: panelDrilldown()
         case 9: panelUpdateCost()
-        case 10: killRenderer()
-        case 11: verifyAfterKill()
-        case 12: closeTabAndVerify()
+        case 10: exportReport()
+        case 11: killRenderer()
+        case 12: verifyAfterKill()
+        case 13: closeTabAndVerify()
         default: finish()
         }
     }
