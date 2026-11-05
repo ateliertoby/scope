@@ -139,6 +139,28 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
             self?.dismissOmnibox()
         }
 
+        rootView.findBar.onQueryChange = { [weak self] text in
+            self?.findQueryChanged(text)
+        }
+        rootView.findBar.onNext = { [weak self] in
+            self?.findStep(forward: true)
+        }
+        rootView.findBar.onPrevious = { [weak self] in
+            self?.findStep(forward: false)
+        }
+        rootView.findBar.onClose = { [weak self] in
+            self?.closeFindBar()
+        }
+
+        // 逐 tab 的搜尋結果。**只在還是 active tab 時更新 UI**：背景分頁的
+        // 結果會經由 store 存進該 tab 的 `find`，但畫面上那個 bar 顯示的是
+        // 目前分頁，拿背景數字去更新它就是「切了 tab 但數字是別人的」。
+        store.onFindChange = { [weak self] id in
+            guard let self, id == self.store.activeID else { return }
+            self.refreshFindBar()
+            self.activateFirstMatchIfNeeded()
+        }
+
         commands = BrowserCommands(
             newTab: { [weak self] in self?.openNewTab() },
             closeTab: { [weak self] in
@@ -284,6 +306,9 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
 
         // 焦點只跟著「分頁切換」，不跟著每一次狀態更新（見 focusedTabID 的註解）。
         if store.activeID != focusedTabID {
+            // find bar 是逐 tab 的：切過去要顯示那一頁自己的狀態，
+            // 不是把上一頁的 `3/17` 留在畫面上。
+            syncFindBarForActiveTab()
             focusActiveContent()
         }
     }
@@ -299,6 +324,10 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     private func focusActiveContent() {
         // 網址欄開著的時候不可以搶焦點：使用者正在打字。
         guard !rootView.omnibox.isPresenting else { return }
+        // find bar 同理 —— 而且它比網址欄更容易撞到：切 tab（⌘1）之後
+        // `storeDidChange` 會走到這裡，若搶了焦點，使用者接下來打的字
+        // 會全部掉進頁面。
+        guard !rootView.findBar.isEditing else { return }
         guard let tab = store.activeTab else {
             focusedTabID = nil
             return
@@ -345,6 +374,77 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         focusActiveContent()
     }
 
+    /// 診斷用（`SCOPE_FIND_TEST`）：不必真的按 ⌘F。
+    func debugShowFindBar() { showFindBar(nil) }
+    func debugTypeInFindBar(_ text: String) {
+        rootView.findBar.field.stringValue = text
+        findQueryChanged(text)
+    }
+    func debugFindNext() { findStep(forward: true) }
+    func debugFindPrevious() { findStep(forward: false) }
+    func debugCloseFindBar() { closeFindBar() }
+    var debugFindBarVisible: Bool { rootView.findBar.isPresenting }
+    var debugFindSummary: String { rootView.findBar.debugSummary }
+    var debugFindFocused: Bool { rootView.findBar.isEditing }
+    var debugActiveFind: FindState { store.activeTab?.find ?? FindState() }
+    var debugFindQuery: String { rootView.findBar.currentQuery }
+    func debugTabFindCount(at index: Int) -> Int? {
+        guard store.tabs.indices.contains(index) else { return nil }
+        return store.tabs[index].find.matchCount
+    }
+    /// 診斷用：first responder 與每個分頁內容 view 的身分。
+    ///
+    /// 只看 class 名不夠 —— 兩個 tab 的內容 view 都是 `RenderWidgetHostViewCocoa`，
+    /// 「焦點在頁面上」與「焦點在**另一個**分頁上」在字串上看起來一樣。
+    var debugFocusIdentities: String {
+        let responder = window?.firstResponder.map { String(describing: ObjectIdentifier($0)) } ?? "nil"
+        let contents = (0..<store.count).map { index -> String in
+            let view = (store.tabs[index].surface as? CEFSurface)?.debugContentResponderView
+            let id = view.map { String(describing: ObjectIdentifier($0)) } ?? "nil"
+            return "\(index):\(id)"
+        }
+        return "responder=\(responder) contents=\(contents.joined(separator: " "))"
+    }
+
+    /// 診斷用：first responder 是誰（只看 class 名，不印整個物件）。
+    var debugFocusDescription: String {
+        guard let responder = window?.firstResponder else { return "nil" }
+        let name = String(describing: type(of: responder))
+        let content = debugActiveCEFSurface?.debugContentResponderView
+        return name + (responder === content ? "（就是內容 view）" : "（不是內容 view）")
+    }
+
+    /// 焦點是不是在頁面內容上（ESC 之後應該是）。
+    ///
+    /// 用「responder 是內容 view 或者它的子孫」而不是身分相等：
+    /// CEF 的 `GetWindowHandle()` 給的是 view 樹的根，真正的
+    /// `RenderWidgetHostViewCocoa` 可能是它裡面的一層。要求身分相等會把
+    /// 「焦點正確」判成錯，而這個錯誤會令人去改一個沒有壞的地方。
+    var debugFocusIsInContent: Bool {
+        guard let content = debugActiveCEFSurface?.debugContentResponderView,
+              let responder = window?.firstResponder else { return false }
+        if responder === content { return true }
+        guard let view = responder as? NSView else { return false }
+        return view.isDescendant(of: content)
+    }
+
+    /// 診斷用：first responder 的 view 祖先鏈（由它自己往上到 window 的 contentView）。
+    var debugFocusAncestry: String {
+        guard let responder = window?.firstResponder as? NSView else {
+            return window?.firstResponder.map { String(describing: type(of: $0)) } ?? "nil"
+        }
+        var chain: [String] = []
+        var current: NSView? = responder
+        while let view = current, chain.count < 12 {
+            var label = String(describing: type(of: view))
+            if view === debugActiveCEFSurface?.debugContentResponderView { label += "★" }
+            chain.append(label)
+            if view === window?.contentView { break }
+            current = view.superview
+        }
+        return chain.joined(separator: " ← ")
+    }
+
     /// 診斷用（`SCOPE_OMNIBOX_TEST`）：不必真的按 ⌘L。
     func debugShowOmnibox() { presentOmnibox() }
     func debugTypeInOmnibox(_ text: String) { rootView.omnibox.field.stringValue = text }
@@ -360,6 +460,109 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     /// 診斷用：目前分頁的內容層。焦點測試要比對 first responder 是否在它裡面。
     var debugActiveSurface: (any ContentSurface)? { store.activeTab?.surface }
     var debugActiveIndex: Int? { store.tabs.firstIndex(where: { $0.id == store.activeID }) }
+
+    // MARK: - 頁內搜尋（⌘F）
+
+    /// 顯示 find bar 並搶焦點（⌘F）。
+    ///
+    /// 與用量面板（⌘⇧E）**相反**：面板不搶焦點（使用者只是要看），
+    /// find bar 一定要搶（使用者接下來要打字）。搶錯這一邊，
+    /// 症狀是「按了 ⌘F，打了字，字跑到頁面裡」。
+    @objc func showFindBar(_ sender: Any?) {
+        guard let tab = store.activeTab else { return }
+        tab.find.isOpen = true
+        rootView.findBar.present(query: tab.find.query)
+        if !tab.find.query.isEmpty {
+            // 重新開一個搜尋：上一次的高亮可能已經隨導航消失，
+            // 而 bar 上顯示的 n/m 必須對應**現在**這一頁。
+            tab.find.beginSearch(tab.find.query)
+            tab.surface.find(tab.find.query, forward: true, findNext: false)
+        }
+        refreshFindBar()
+    }
+
+    /// 使用者在輸入框打字。
+    private func findQueryChanged(_ text: String) {
+        guard let tab = store.activeTab else { return }
+        tab.find.isOpen = true
+        tab.find.beginSearch(text)
+        if text.isEmpty {
+            // 清空輸入框 = 取消高亮，但**不關 bar**（使用者可能只是想換字）。
+            tab.surface.stopFinding()
+            refreshFindBar()
+            return
+        }
+        // 新查詢用 `findNext: false`（重啟搜尋，由頁面開頭掃）。
+        // Chromium 對「剛開始的搜尋」回報 `activeMatchOrdinal = 0`，
+        // 見下面 `activateFirstMatchIfNeeded` 的說明。
+        tab.surface.find(text, forward: true, findNext: false)
+        refreshFindBar()
+    }
+
+    /// 下一個／上一個。`findNext: true` 才是在同一個搜尋裡跳 ——
+    /// 傳 false 會重設搜尋，按「下一個」永遠停在第一個。
+    private func findStep(forward: Bool) {
+        guard let tab = store.activeTab, tab.find.canStep else { return }
+        tab.surface.find(tab.find.query, forward: forward, findNext: true)
+    }
+
+    /// ESC／× ：關掉 bar 並**清掉高亮**。
+    func closeFindBar() {
+        if let tab = store.activeTab {
+            tab.surface.stopFinding()
+            tab.find.close()
+        }
+        rootView.findBar.dismiss()
+        window?.makeFirstResponder(rootView)
+        focusActiveContent()
+    }
+
+    @objc func findNext(_ sender: Any?) { findStep(forward: true) }
+    @objc func findPrevious(_ sender: Any?) { findStep(forward: false) }
+
+    /// 剛開始的搜尋要「啟動第一個」才會回報 `1/N`。
+    ///
+    /// 實測（SCOPE_CEF_TRACE）：`Find(text, findNext: false)` 的回報是
+    /// `count=17 ordinal=0` —— 找到 17 個，但沒有任何一個是 active。
+    /// 直接顯示就會得到 `–/17`，而使用者第一次按 Enter 才變成 `1/17`
+    /// （看起來像「第一次按沒反應」）。所以結果一到、而 ordinal 仍然是 0 時，
+    /// 補一次 forward 的 `findNext`：這一步把第一個 match 變成 active，
+    /// 之後的 `n/m` 與 Enter 的行為就都對了。
+    ///
+    /// 只做一次（`pendingActivation` 在 `beginSearch` 時設定）：
+    /// 搜尋進行中反覆補刀會令 highlight 不斷由頭跳。
+    private func activateFirstMatchIfNeeded() {
+        guard let tab = store.activeTab, tab.find.needsActivation else { return }
+        tab.find.pendingActivation = false
+        tab.surface.find(tab.find.query, forward: true, findNext: true)
+    }
+
+    /// 把 active tab 的狀態畫到 bar 上。
+    private func refreshFindBar() {
+        guard let tab = store.activeTab else { return }
+        rootView.findBar.update(query: tab.find.query, summary: tab.find.summary)
+    }
+
+    /// 切 tab 時：顯示那一頁自己的搜尋狀態；那一頁沒開過就收起 bar。
+    ///
+    /// **不重跑搜尋**：重跑會由第一個 match 開始，把使用者記住的 `3/17`
+    /// 變成 `1/17`。保留計數是刻意的，代價是「若 CEF 的高亮沒有跟著
+    /// browser 留住，回來會見到數字對但沒有黃色」—— 這一條由 C2 的診斷驗
+    /// （`SCOPE_FIND_TEST` 步驟 6）。
+    private func syncFindBarForActiveTab() {
+        guard let tab = store.activeTab else {
+            rootView.findBar.dismiss()
+            return
+        }
+        if tab.find.isOpen {
+            if !rootView.findBar.isPresenting {
+                rootView.findBar.present(query: tab.find.query)
+            }
+            refreshFindBar()
+        } else {
+            rootView.findBar.dismiss()
+        }
+    }
 
     // MARK: - 選單動作
 
@@ -458,6 +661,9 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
             return observation.latest != nil
         case #selector(nextTab(_:)), #selector(previousTab(_:)):
             return state.tabCount > 1
+        case #selector(findNext(_:)), #selector(findPrevious(_:)):
+            // 沒有搜尋字就沒有「下一個」——灰掉，而不是按了不動。
+            return store.activeTab?.find.canStep ?? false
         case #selector(selectTab(_:)):
             // ⌘9 的 tag 是 8，語義是「最後一個」；其他是絕對位置。
             if menuItem.tag == 8 {

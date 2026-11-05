@@ -5,6 +5,7 @@
 #include "include/cef_client.h"
 #include "include/cef_context_menu_handler.h"
 #include "include/cef_display_handler.h"
+#include "include/cef_find_handler.h"
 #include "include/cef_focus_handler.h"
 #include "include/cef_life_span_handler.h"
 #include "include/cef_load_handler.h"
@@ -164,6 +165,11 @@ void HandshakeLog(NSString *line) {
                              context:(NSDictionary<NSString *, id> *)context;
 /// 頁面要求開新視窗／新分頁（`OnBeforePopup`）。
 - (BOOL)cefOpenURLInNewTab:(NSString *)url foreground:(BOOL)foreground;
+/// 頁內搜尋結果（`OnFindResult`）。由 client 呼叫。
+- (void)cefDidFindWithIdentifier:(NSInteger)identifier
+                           count:(NSInteger)count
+                     activeMatch:(NSInteger)activeMatchOrdinal
+                           final:(BOOL)finalUpdate;
 @end
 
 // MARK: - 網路記帳 handler（IO 執行緒）
@@ -291,7 +297,8 @@ class ScopeClient : public CefClient,
                     public CefDisplayHandler,
                     public CefFocusHandler,
                     public CefRequestHandler,
-                    public CefContextMenuHandler {
+                    public CefContextMenuHandler,
+                    public CefFindHandler {
  public:
   explicit ScopeClient(ScopeBrowserView *view) : view_(view) {}
 
@@ -301,6 +308,7 @@ class ScopeClient : public CefClient,
   CefRefPtr<CefFocusHandler> GetFocusHandler() override { return this; }
   CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
   CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override { return this; }
+  CefRefPtr<CefFindHandler> GetFindHandler() override { return this; }
 
   // --- CefClient ---
 
@@ -663,6 +671,29 @@ class ScopeClient : public CefClient,
     return handled;
   }
 
+  // --- CefFindHandler ---
+
+  /// 頁內搜尋的結果。
+  ///
+  /// 同一次搜尋會回報多次（`finalUpdate == false` 之後還有），而且在打字時
+  /// 多個搜尋會交錯 —— 這裡**不做任何過濾或合併**，原樣交給殼層。
+  /// 「哪一個回報才算數」是 `FindState.apply` 的責任（它手上有 identifier
+  /// 的單調檢查，這裡沒有那個上下文，硬做就會把兩件事混在一起）。
+  void OnFindResult(CefRefPtr<CefBrowser> browser,
+                    int identifier,
+                    int count,
+                    const CefRect &selectionRect,
+                    int activeMatchOrdinal,
+                    bool finalUpdate) override {
+    CEF_REQUIRE_UI_THREAD();
+    SCOPETRACE("OnFindResult id=%d count=%d ordinal=%d final=%d", identifier,
+               count, activeMatchOrdinal, finalUpdate ? 1 : 0);
+    [view_ cefDidFindWithIdentifier:identifier
+                              count:count
+                        activeMatch:activeMatchOrdinal
+                              final:finalUpdate];
+  }
+
   // 由 view 讀取。CEF 的文件要求關閉之後清空所有引用，見 OnBeforeClose。
   CefRefPtr<CefBrowser> browser_;
 
@@ -999,6 +1030,49 @@ class ScopeClient : public CefClient,
                NSStringFromClass([target class]).UTF8String);
     [window makeFirstResponder:target];
   }
+}
+
+// MARK: - 頁內搜尋
+
+- (void)findText:(NSString *)text
+         forward:(BOOL)forward
+       matchCase:(BOOL)matchCase
+        findNext:(BOOL)findNext {
+  CefRefPtr<CefBrowser> browser = [self browser];
+  if (browser == nullptr) {
+    // 與 `loadURLString:` 不同，這裡**不排隊**：搜尋是使用者此刻的動作，
+    // 排到「頁面建立完成」才做的話，會在幾秒後突然跳到一個他已經忘了的查詢，
+    // 而且畫面會動 —— 看起來像自己跳頁。
+    SCOPETRACE("findText: browser 未就緒，忽略");
+    return;
+  }
+  const std::string query = text.length > 0 ? std::string(text.UTF8String) : std::string();
+  SCOPETRACE("findText \"%s\" forward=%d findNext=%d", query.c_str(), forward ? 1 : 0,
+             findNext ? 1 : 0);
+  // 空字串對 CEF 的語義是「停止搜尋」，但高亮不會清掉 —— 所以殼層在
+  // 清空輸入框時走的是 `stopFindingWithSelectionCleared:`，不是這裡傳空字串。
+  browser->GetHost()->Find(query, forward ? true : false, matchCase ? true : false,
+                           findNext ? true : false);
+}
+
+- (void)stopFindingWithSelectionCleared:(BOOL)clearSelection {
+  CefRefPtr<CefBrowser> browser = [self browser];
+  if (browser == nullptr) {
+    return;
+  }
+  SCOPETRACE("stopFinding clearSelection=%d", clearSelection ? 1 : 0);
+  browser->GetHost()->StopFinding(clearSelection ? true : false);
+}
+
+- (void)cefDidFindWithIdentifier:(NSInteger)identifier
+                           count:(NSInteger)count
+                     activeMatch:(NSInteger)activeMatchOrdinal
+                           final:(BOOL)finalUpdate {
+  [self.delegate scopeBrowser:self
+      didFindWithIdentifier:identifier
+                      count:count
+                activeMatch:activeMatchOrdinal
+                      final:finalUpdate];
 }
 
 // MARK: - 關閉

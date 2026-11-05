@@ -87,6 +87,9 @@ func boot() {
     // 診斷用：SCOPE_POPUP_TEST=N —— C1：新視窗連結、右鍵選單的動作通道。
     PopupDiagnostics.scheduleIfRequested()
 
+    // 診斷用：SCOPE_FIND_TEST=N —— C2：頁內搜尋（焦點、n/m、逐 tab、ESC）。
+    FindDiagnostics.scheduleIfRequested()
+
     // 診斷用：SCOPE_DUMP_CEF_AFTER=N 之後，用 GetText / PrintToPDF 驗證真的 render 了。
     CEFDiagnostics.scheduleIfRequested()
 

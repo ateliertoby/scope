@@ -31,4 +31,20 @@ final class FakeSurface: NSView, ContentSurface {
     func reload() {}
     func goBack() {}
     func goForward() {}
+
+    // MARK: - 頁內搜尋（C2）
+
+    /// `(查詢字, forward, findNext)`。記下來，才可以斷言「按了下一個」
+    /// 真的帶著 `findNext: true` 去打引擎 —— 這一格錯了，症狀是
+    /// 「按了下一個，永遠停在第一個」，而且完全沒有錯誤訊息。
+    private(set) var findCalls: [(text: String, forward: Bool, findNext: Bool)] = []
+    private(set) var stopFindingCount = 0
+
+    func find(_ text: String, forward: Bool, findNext: Bool) {
+        findCalls.append((text, forward, findNext))
+    }
+
+    func stopFinding() {
+        stopFindingCount += 1
+    }
 }

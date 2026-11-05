@@ -305,7 +305,7 @@ struct LongTaskSample {
 - [ ] Services 選單（`NSPerformService`，支援「用 Scope 開啟選中的 URL」）
 - [ ] Share sheet（`NSSharingServicePicker`）
 - [ ] 拖放：URL 拖入、tab 拖出成新 window、圖片／檔案拖入 web view
-- [ ] 原生 find bar（⌘F）—— Chromium 有自己一套，UI 用我們的，行為委派給它
+- [x] 原生 find bar（⌘F）—— Chromium 有自己一套，UI 用我們的，行為委派給它（M1.5 C2：`n/m` 逐 tab、ESC 清高亮；見 M1.5 §8 C2）
 - [ ] 下載：`NSURLSession` 接管或 `CefDownloadHandler` + 原生進度 UI（決策見 §8.4）
 - [ ] 系統預設瀏覽器註冊（`CFBundleURLTypes` + `LSHandlerRank`）
 - [ ] 狀態恢復（`NSWindowRestoration` 或自管 session）

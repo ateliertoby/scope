@@ -134,6 +134,17 @@ extern NSString *const ScopeContextMenuKeyImageURL;
 - (BOOL)scopeBrowser:(ScopeBrowserView *)view
       openURLInNewTab:(NSString *)url
            foreground:(BOOL)foreground;
+
+/// 頁內搜尋的結果（`CefFindHandler::OnFindResult`）。
+///
+/// `identifier` 是 CEF 給這次搜尋的遞增編號；同一次搜尋會回報多次
+/// （`finalUpdate == NO` 之後還有），所以殼層要能忍受重複。
+/// `activeMatchOrdinal` 是**1 起算**的位置，`count == 0` 時是 0。
+- (void)scopeBrowser:(ScopeBrowserView *)view
+    didFindWithIdentifier:(NSInteger)identifier
+                    count:(NSInteger)count
+              activeMatch:(NSInteger)activeMatchOrdinal
+                    final:(BOOL)finalUpdate;
 @end
 
 /// 一個 CEF 瀏覽器的宿主視圖（windowed 模式，不是 OSR）。
@@ -181,6 +192,19 @@ extern NSString *const ScopeContextMenuKeyImageURL;
 
 /// 非同步關閉。收到 `scopeBrowserDidClose:` 之後才算真的結束。
 - (void)closeBrowser;
+
+/// 頁內搜尋。`findNext == NO` 代表開一個**新**搜尋（換字、或重新打開 find bar），
+/// `YES` 代表在同一個搜尋裡前後跳。
+///
+/// 傳空字串等於停止搜尋（CEF 的語義），但殼層仍然應該走 `stopFinding`，
+/// 因為那個會連高亮一起清掉。
+- (void)findText:(NSString *)text
+         forward:(BOOL)forward
+       matchCase:(BOOL)matchCase
+        findNext:(BOOL)findNext;
+
+/// 停止搜尋。`clearSelection: YES` 會把頁面上的高亮一起清掉（ESC 要的就是這個）。
+- (void)stopFindingWithSelectionCleared:(BOOL)clearSelection;
 
 /// 把鍵盤焦點交給頁面內容。分頁被切換到前景時呼叫。
 ///

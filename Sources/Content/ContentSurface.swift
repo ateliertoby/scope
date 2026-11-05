@@ -26,6 +26,19 @@ public protocol ContentSurfaceDelegate: AnyObject {
     /// `foreground == false` 代表背景開（例如 ⌘ 點連結）；請求本身沒有指定時
     /// 一律前景，與 Safari 一致。
     func surface(_ surface: any ContentSurface, requestOpenNewTab url: URL, foreground: Bool)
+
+    /// 頁內搜尋有結果了（`CefFindHandler::OnFindResult`）。
+    ///
+    /// 回報的是「引擎找到幾個」，**不是**「find bar 該顯示甚麼」——
+    /// 後者是 `FindState.summary` 的事，而且要有 `nil`（未到）與 `0`（沒有）
+    /// 的分別。引擎那一層沒有資格決定 UI 上寫 `0/0` 還是 `…`。
+    func surface(_ surface: any ContentSurface, didFind result: FindResult)
+}
+
+public extension ContentSurfaceDelegate {
+    /// 預設是空的：不是每個 surface（M0 的 stub、日後的 hibernated tab）
+    /// 都支援頁內搜尋，強迫它們寫一個空方法只是噪音。
+    func surface(_ surface: any ContentSurface, didFind result: FindResult) {}
 }
 
 /// 引擎接縫。
@@ -69,9 +82,23 @@ public protocol ContentSurface: AnyObject {
     ///
     /// M0 的 `StubSurface` 沒有東西可聚焦，所以預設實作是空的。
     func focusContent()
+
+    /// 頁內搜尋（⌘F）。`findNext == false` 代表**開一個新搜尋**（換了字或者
+    /// 重新打開 find bar）；`true` 代表在同一個搜尋裡前後跳。
+    ///
+    /// 這個區分是 CEF API 的一部分（`CefBrowserHost::Find` 的 `findNext`），
+    /// 而且不是最佳化：`findNext: false` 會重設搜尋狀態並由頁面開頭掃起，
+    /// 若前後跳也用 `false`，按「下一個」永遠停在第一個。
+    func find(_ text: String, forward: Bool, findNext: Bool)
+
+    /// 停止搜尋並**清掉高亮**（ESC）。留下黃色 highlight 比不關 find bar 更糟：
+    /// 使用者會以為選取還在，按 ⌘C 卻拿到別的東西。
+    func stopFinding()
 }
 
 public extension ContentSurface {
     func close() {}
     func focusContent() {}
+    func find(_ text: String, forward: Bool, findNext: Bool) {}
+    func stopFinding() {}
 }

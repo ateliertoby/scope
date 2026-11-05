@@ -20,6 +20,14 @@ public final class TabStore {
     @ObservationIgnored
     public var onChange: (() -> Void)?
 
+    /// 某個分頁的搜尋結果更新了。
+    ///
+    /// **不走 `onChange`**：搜尋結果在打字時一秒來幾次，而 `onChange` 會令
+    /// 整條 tab strip 重畫。重畫不是錯，但它是「每打一個字閃一下」的來源，
+    /// 而 tab strip 上根本沒有搜尋相關的東西可以更新。
+    @ObservationIgnored
+    public var onFindChange: ((UUID) -> Void)?
+
     @ObservationIgnored
     private var closed = ClosedTabStack()
 
@@ -216,6 +224,16 @@ extension TabStore: ContentSurfaceDelegate {
     public func surface(_ surface: any ContentSurface, requestOpenNewTab url: URL, foreground: Bool) {
         let tab = newTab(url: url, select: foreground)
         tab.surface.load(url)
+    }
+
+    /// 頁內搜尋結果。**逐 tab**：由 store 做 surface → tab 的對應，
+    /// 因為只有 store 同時持有兩邊。
+    public func surface(_ surface: any ContentSurface, didFind result: FindResult) {
+        guard let tab = tab(for: surface) else { return }
+        // `apply` 會丟掉上一個查詢遲到的結果。被丟掉就不通知，
+        // 免得 UI 重畫一個沒有變的畫面。
+        guard tab.find.apply(result) else { return }
+        onFindChange?(tab.id)
     }
 
     private func tab(for surface: any ContentSurface) -> TabModel? {

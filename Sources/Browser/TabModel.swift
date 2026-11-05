@@ -10,6 +10,14 @@ public final class TabModel: Identifiable {
     public var title: String
     public var url: URL
     public var isLoading: Bool
+
+    /// 這個分頁自己的頁內搜尋狀態（⌘F）。
+    ///
+    /// 放在 tab 上而不是 find bar 上：find bar 只有一個，但它顯示的是
+    /// **目前分頁**的狀態。狀態若住在 bar 上，切 tab 就會看到上一個 tab 的
+    /// `3/17`，而且切回去也回不來。
+    public var find = FindState()
+
     public let surface: any ContentSurface
 
     public init(

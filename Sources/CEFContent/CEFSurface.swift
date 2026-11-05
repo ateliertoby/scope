@@ -133,6 +133,22 @@ public final class CEFSurface: NSObject, ContentSurface {
         browserView.goForward()
     }
 
+    // MARK: - C2：頁內搜尋
+
+    /// `findNext == false` 開一個新搜尋（CEF 會由頁面開頭掃起），
+    /// `true` 才是在同一個搜尋裡前後跳。
+    public func find(_ text: String, forward: Bool, findNext: Bool) {
+        guard !isClosed else { return }
+        // matchCase 暫時固定 false：find bar 沒有 Aa 切換，而「有切換但沒接線」
+        // 比「沒有切換」更差 —— 使用者會以為自己開了區分大小寫。
+        browserView.findText(text, forward: forward, matchCase: false, findNext: findNext)
+    }
+
+    public func stopFinding() {
+        guard !isClosed else { return }
+        browserView.stopFinding(withSelectionCleared: true)
+    }
+
     public func close() {
         guard !isClosed else { return }
         isClosed = true
@@ -247,6 +263,22 @@ extension CEFSurface: ScopeBrowserViewDelegate {
         // 「Aw, Snap!」或重載，把它當成一次普通的載入失敗會令 UI 顯示錯誤訊息
         // 又立刻被新頁面蓋掉 —— 看起來像閃了一下，查不到東西。
         NSLog("[scope] renderer 非正常結束 status=%d error=%d：%@", status, errorCode, message)
+    }
+
+    public nonisolated func scopeBrowser(_ view: ScopeBrowserView,
+                                         didFindWithIdentifier identifier: Int,
+                                         count: Int,
+                                         activeMatch activeMatchOrdinal: Int,
+                                         final finalUpdate: Bool) {
+        // 只搬數字，不搬 CefRect：殼層不需要知道高亮在畫面哪一格，
+        // 而 window 座標傳出去一定有人會拿它跟 AppKit frame 比（上下翻轉）。
+        let result = FindResult(identifier: identifier,
+                                matchCount: count,
+                                activeOrdinal: activeMatchOrdinal,
+                                isFinal: finalUpdate)
+        MainActor.assumeIsolated {
+            delegate?.surface(self, didFind: result)
+        }
     }
 
     // MARK: - C1：動作通道

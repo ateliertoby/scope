@@ -447,7 +447,32 @@ PY
   expect_contains "target=_blank 開新分頁" "$popup_log" 'PASS  點 `target="_blank"` 連結開了一個新分頁'
   expect_contains "原分頁沒有被導航走" "$popup_log" "PASS  原本那一頁仍然在原網址"
   expect_contains "C1 診斷結論" "$popup_log" "結果：PASS"
+
+  # --- 2k. 頁內搜尋（⌘F）（M1.5 C2）--------------------------------------
+  #
+  # 這一節驗的是「接線」而不是「演算法」：`Find()` 本身是一行呼叫，會錯的是
+  #   - 焦點沒有落在輸入框（症狀：打了字，字跑到頁面）
+  #   - 按「下一個」時沒有帶 `findNext: true`（症狀：永遠停在第一個）
+  #   - `n/m` 沒有逐 tab（症狀：切 tab 之後見到別人的數字）
+  # 三者都只有在真 CEF + 真視窗裡才看得到。
+  local find_log="$OUT/find.log"
+  kill_scope
+  rm -f "$find_log"
+  SCOPE_FIND_TEST=4 SCOPE_FIND_QUIT=1 "$APP" > "$find_log" 2>&1
+  expect_contains "⌘F 搶焦點" "$find_log" "PASS  焦點在輸入框"
+  expect_contains "打字進入 find 而非頁面" "$find_log" "PASS  打的字真的進了 find bar 的輸入框"
+  expect_contains "即時 n/m" "$find_log" "PASS  即時搜尋顯示 1/17"
+  expect_contains "Enter 下一個" "$find_log" "PASS  Enter 跳到 2/17"
+  expect_contains "⇧Enter 上一個" "$find_log" "PASS  ⇧Enter 回到 1/17"
+  expect_contains "上一個繞回最後" "$find_log" "PASS  在第一個再按上一個 → 繞到最後一個"
+  expect_contains "找不到顯示 0/0" "$find_log" "PASS  找不到時顯示 0/0"
+  expect_contains "逐 tab 狀態" "$find_log" "PASS  第二個分頁顯示自己的 1/3"
+  expect_contains "切回分頁保留狀態" "$find_log" "PASS  切回有搜尋的分頁 → bar 仍然在"
+  expect_contains "ESC 關閉" "$find_log" "PASS  ESC 關掉 find bar"
+  expect_contains "焦點回到頁面" "$find_log" "PASS  焦點回到頁面"
+  expect_contains "C2 診斷結論" "$find_log" "結果：PASS"
 }
+
 
 run_quit() {
   echo ""

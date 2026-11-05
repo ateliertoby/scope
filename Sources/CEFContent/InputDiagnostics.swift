@@ -99,7 +99,14 @@ public enum InputDiagnostics {
             print("[input] 找不到可見視窗或已建立的 browser")
             exit(2)
         }
+        // 視窗不是 key 的話，下面的點擊與鍵盤全部會被系統當成
+        // 「把視窗帶到前面」—— 一整批斷言紅，而產品其實是對的。
+        WindowActivation.ensureKey(window) {
+            runMeasurements(window: window, surface: surface)
+        }
+    }
 
+    private static func runMeasurements(window: NSWindow, surface: CEFSurface) {
         print("")
         print("== 焦點 ==")
         let responder = window.firstResponder

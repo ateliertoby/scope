@@ -134,43 +134,34 @@ enum LayoutDump {
                         exit(2)
                     }
 
-                    let responder = window.firstResponder
-                    let responderName = responder.map { String(describing: type(of: $0)) } ?? "nil"
-                    print("key-test: ⌘\(key.uppercased()) 之前 分頁數=\(controller.tabCount)"
-                          + " firstResponder=\(responderName)")
-                    let handled = sendCommandKey(key, in: window)
-                    print("key-test: ⌘\(key.uppercased()) handled=\(handled)"
-                          + " 之後 分頁數=\(controller.tabCount)")
-                    // 再讀一次（0.4 秒後）與即時值並排。
-                    //
-                    // 為什麼需要：`分頁數=0` 有兩種完全不同的原因 ——
-                    // 「根本沒有建立」與「建立了又立刻被關掉」。只讀即時值
-                    // 分不出來，而兩種原因要查的地方完全不同。
-                    // 另外印出視窗數：如果有第二個視窗，即時值可能讀錯視窗。
-                    Timer.scheduledTimer(withTimeInterval: 0.4, repeats: false) { _ in
-                        MainActor.assumeIsolated {
-                            let allTabs = NSApp.windows
-                                .compactMap { $0.windowController as? BrowserWindowController }
-                                .map(\.tabCount)
-                            print("key-test: ⌘\(key.uppercased()) 稍後 分頁數=\(controller.tabCount)"
-                                  + " 視窗=\(NSApp.windows.count)"
-                                  + " 各視窗分頁=\(allTabs)")
-                        }
-                    }
-                    // 再讀一次（0.4 秒後）與即時值並排。
-                    //
-                    // 為什麼需要：`分頁數=0` 有兩種完全不同的原因 ——
-                    // 「根本沒有建立」與「建立了又立刻被關掉」。只讀即時值
-                    // 分不出來，而兩種原因要查的地方完全不同。
-                    // 另外印出視窗數：如果有第二個視窗，即時值可能讀錯視窗。
-                    Timer.scheduledTimer(withTimeInterval: 0.4, repeats: false) { _ in
-                        MainActor.assumeIsolated {
-                            let allTabs = NSApp.windows
-                                .compactMap { $0.windowController as? BrowserWindowController }
-                                .map(\.tabCount)
-                            print("key-test: ⌘\(key.uppercased()) 稍後 分頁數=\(controller.tabCount)"
-                                  + " 視窗=\(NSApp.windows.count)"
-                                  + " 各視窗分頁=\(allTabs)")
+                    // 送鍵之前一定要確保 key window：nil-target 的選單動作由
+                    // **key window** 的 responder chain 找 target。視窗不是 key
+                    // 時 `performKeyEquivalent` 照樣回 true，但動作沒有人接 ——
+                    // 看起來就是「⌘T 被攔了，但分頁數不變」，而產品其實沒壞。
+                    WindowActivation.ensureKey(window) {
+                        let responder = window.firstResponder
+                        let responderName = responder.map { String(describing: type(of: $0)) } ?? "nil"
+                        print("key-test: ⌘\(key.uppercased()) 之前 分頁數=\(controller.tabCount)"
+                              + " firstResponder=\(responderName) isKey=\(window.isKeyWindow)")
+                        let handled = sendCommandKey(key, in: window)
+                        print("key-test: ⌘\(key.uppercased()) handled=\(handled)"
+                              + " 之後 分頁數=\(controller.tabCount)")
+
+                        // 再讀一次（0.4 秒後）與即時值並排。
+                        //
+                        // 為什麼需要：`分頁數=0` 有兩種完全不同的原因 ——
+                        // 「根本沒有建立」與「建立了又立刻被關掉」。只讀即時值
+                        // 分不出來，而兩種原因要查的地方完全不同。
+                        // 另外印出視窗數：如果有第二個視窗，即時值可能讀錯視窗。
+                        Timer.scheduledTimer(withTimeInterval: 0.4, repeats: false) { _ in
+                            MainActor.assumeIsolated {
+                                let allTabs = NSApp.windows
+                                    .compactMap { $0.windowController as? BrowserWindowController }
+                                    .map(\.tabCount)
+                                print("key-test: ⌘\(key.uppercased()) 稍後 分頁數=\(controller.tabCount)"
+                                      + " 視窗=\(NSApp.windows.count)"
+                                      + " 各視窗分頁=\(allTabs)")
+                            }
                         }
                     }
                 }

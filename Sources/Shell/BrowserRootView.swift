@@ -23,6 +23,8 @@ final class BrowserRootView: NSView {
     let tabStrip = TabStripView()
     let contentContainer = ContentContainerView()
     let omnibox = OmniboxView()
+    /// 頁內搜尋列（⌘F）。與網址欄同為浮層，但在右上角。
+    let findBar = FindBarView()
 
     /// 用量面板的狀態。放在這裡而不是 controller：面板是「視窗的一部分」，
     /// 它的開關會改變佈局，所以與 `tabStrip`／`contentContainer` 同一層最自然。
@@ -45,6 +47,7 @@ final class BrowserRootView: NSView {
         // 網址欄是內容區的浮層，所以夾在兩者之間：內容 → 網址欄 → 面板 → strip。
         addSubview(contentContainer)
         addSubview(omnibox)
+        addSubview(findBar)
         addSubview(observationPanel)
         addSubview(tabStrip)
     }
@@ -107,6 +110,15 @@ final class BrowserRootView: NSView {
             y: contentHeight - OmniboxView.height - OmniboxView.topInset,
             width: max(contentWidth - OmniboxView.horizontalInset * 2, 0),
             height: OmniboxView.height
+        )
+
+        // find bar 靠右上。與網址欄同一條水平線，但兩者寬度加起來仍然
+        // 不會重疊（視窗最小 640，網址欄是「填滿剩餘寬度」的那一個）。
+        findBar.frame = NSRect(
+            x: max(contentWidth - FindBarView.width - FindBarView.trailingInset, 0),
+            y: contentHeight - FindBarView.height - FindBarView.topInset,
+            width: min(FindBarView.width, contentWidth),
+            height: FindBarView.height
         )
     }
 }

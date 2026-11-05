@@ -83,6 +83,12 @@ enum MainMenu {
         menu.addItem(named("複製", NSSelectorFromString("copy:"), "c"))
         menu.addItem(named("貼上", NSSelectorFromString("paste:"), "v"))
         menu.addItem(named("全選", NSSelectorFromString("selectAll:"), "a"))
+        menu.addItem(.separator())
+        // 尋找放在「編輯」而不是「檢視」：使用者找的是文字，不是畫面元素，
+        // 而且他的手指已經記得 ⌘F 在這一組。
+        menu.addItem(named("尋找…", #selector(BrowserWindowController.showFindBar(_:)), "f"))
+        menu.addItem(named("找下一個", #selector(BrowserWindowController.findNext(_:)), "g"))
+        menu.addItem(named("找上一個", #selector(BrowserWindowController.findPrevious(_:)), "g", [.command, .shift]))
 
         item.submenu = menu
         return item
