@@ -11,6 +11,21 @@ public protocol ContentSurfaceDelegate: AnyObject {
     func surfaceDidUpdateTitle(_ surface: any ContentSurface)
     func surfaceDidUpdateURL(_ surface: any ContentSurface)
     func surfaceDidFail(_ surface: any ContentSurface, error: any Error)
+
+    /// surface 要求**開一個新分頁**。
+    ///
+    /// 三個來源，對殼層來說是同一個動作：
+    /// - 頁面裡的 `target="_blank"` 連結
+    /// - 頁面 JS 呼叫 `window.open()`
+    /// - 右鍵「在新分頁開啟連結／圖片」
+    ///
+    /// 為什麼由 delegate 決定而不是 surface 自己做：surface 不知道自己在第幾個
+    /// tab，也不應該知道。它只回報「有人要在新分頁開這個網址，要前景還是背景」，
+    /// 「新分頁插在哪、要不要切過去」是 store 的事。
+    ///
+    /// `foreground == false` 代表背景開（例如 ⌘ 點連結）；請求本身沒有指定時
+    /// 一律前景，與 Safari 一致。
+    func surface(_ surface: any ContentSurface, requestOpenNewTab url: URL, foreground: Bool)
 }
 
 /// 引擎接縫。

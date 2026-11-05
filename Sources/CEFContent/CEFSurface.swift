@@ -248,6 +248,86 @@ extension CEFSurface: ScopeBrowserViewDelegate {
         // 又立刻被新頁面蓋掉 —— 看起來像閃了一下，查不到東西。
         NSLog("[scope] renderer 非正常結束 status=%d error=%d：%@", status, errorCode, message)
     }
+
+    // MARK: - C1：動作通道
+
+    /// 右鍵選單要加哪些項目。**決定**在 `ContextMenuBuilder`（純函式、有單元測試），
+    /// 這裡只做「線路格式 ↔ 型別」的翻譯。
+    ///
+    /// 這一段刻意**不進主 actor**：它只讀傳進來的字典、不碰任何 UI 狀態。
+    /// `MainActor.assumeIsolated` 的回傳值必須是 `Sendable`，而
+    /// `[[String: Any]]` 不是 —— 硬塞進去會編譯失敗（`type 'Any' does not
+    /// conform to 'Sendable'`）。純計算放在 actor 外面反而是對的。
+    public nonisolated func scopeBrowser(_ view: ScopeBrowserView,
+                                         contextMenuItemsForContext context: [String: Any]) -> [[String: Any]] {
+        let snapshot = Self.snapshot(from: context)
+        return ContextMenuBuilder.items(for: snapshot).map { item in
+            ["command": item.command.rawValue,
+             "title": item.title,
+             "enabled": item.enabled]
+        }
+    }
+
+    /// 使用者選了一個自訂項目。
+    public nonisolated func scopeBrowser(_ view: ScopeBrowserView,
+                                         performContextMenuCommand command: Int,
+                                         context: [String: Any]) -> Bool {
+        // 網址用與「顯示選單」同一份判斷（`ContextMenuBuilder.url(for:in:)`）。
+        // 這裡若重新由 context 自己挑一個網址，就會有一天兩邊不一致，
+        // 而症狀是「選單寫連結 A，按下去開 B」，重現不了。
+        guard let command = ContextMenuCommand(rawValue: command),
+              let url = ContextMenuBuilder.url(for: command, in: Self.snapshot(from: context)) else {
+            return false
+        }
+        return MainActor.assumeIsolated {
+            switch command {
+            case .openLinkInNewTab, .openImageInNewTab:
+                delegate?.surface(self, requestOpenNewTab: url, foreground: true)
+            case .copyLinkAddress, .copyImageAddress:
+                copyToPasteboard(url.absoluteString)
+            }
+            return true
+        }
+    }
+
+    /// 頁面要求開新分頁（`target="_blank"`、`window.open()`）。
+    public nonisolated func scopeBrowser(_ view: ScopeBrowserView,
+                                         openURLInNewTab url: String,
+                                         foreground: Bool) -> Bool {
+        guard let target = URL(string: url) else {
+            // 不能假裝處理了：回 false 讓 CEF 用它自己的方式開，
+            // 至少內容看得見（而不是「按了完全沒有反應」）。
+            NSLog("[scope] 新分頁請求的網址無法解析：%@", url)
+            return false
+        }
+        return MainActor.assumeIsolated {
+            delegate?.surface(self, requestOpenNewTab: target, foreground: foreground)
+            return true
+        }
+    }
+
+    /// 線路格式（ObjC 的 `NSDictionary`）→ 純值。
+    ///
+    /// 用 `ScopeContextMenuKey*` 常數而不是字串字面值：那兩個鍵在 ObjC++ 那邊
+    /// 寫入、在這邊讀取，各寫一次字串就一定會有一天打錯，而打錯的症狀是
+    /// 「情境永遠是空的」—— 看起來像 CEF 沒有把網址給我們。
+    ///
+    /// `nonisolated`：`@MainActor` 類別的 static 成員預設也是 MainActor，
+    /// 而上面兩個方法要在 actor 外面叫它。
+    private nonisolated static func snapshot(from wire: [String: Any]) -> ContextMenuContext {
+        func url(_ key: String) -> URL? {
+            guard let raw = wire[key] as? String, !raw.isEmpty else { return nil }
+            return URL(string: raw)
+        }
+        return ContextMenuContext(linkURL: url(ScopeContextMenuKeyLinkURL),
+                                  imageURL: url(ScopeContextMenuKeyImageURL))
+    }
+
+    private func copyToPasteboard(_ string: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(string, forType: .string)
+    }
 }
 
 /// 載入失敗。保留 CEF 的原始訊息，不翻譯 —— 翻譯過的錯誤訊息更難查。
@@ -303,5 +383,27 @@ extension CEFSurface {
     /// 診斷用：同上，但要拿物件本身來比對 first responder。
     public var debugContentResponderView: NSView? {
         browserView.cefContentView
+    }
+
+    /// 診斷用：直接走一次「右鍵情境 → 選單項目」的線路格式。
+    ///
+    /// 這驗的是 Swift 與 ObjC++ 之間那一層：協定的 selector 對不上時，
+    /// 不是編譯錯誤而是執行期 unrecognized selector（直接 crash），
+    /// 所以要有東西真的叫一次。
+    public func debugContextMenuItems(link: URL?, image: URL?) -> [[String: Any]] {
+        scopeBrowser(browserView, contextMenuItemsForContext: Self.wire(link: link, image: image))
+    }
+
+    /// 診斷用：直接執行一個選單命令（等同使用者按下那一項）。
+    public func debugPerformContextMenuCommand(_ command: Int, link: URL?, image: URL?) -> Bool {
+        scopeBrowser(browserView, performContextMenuCommand: command,
+                     context: Self.wire(link: link, image: image))
+    }
+
+    private static func wire(link: URL?, image: URL?) -> [String: Any] {
+        var wire: [String: Any] = [:]
+        if let link { wire[ScopeContextMenuKeyLinkURL] = link.absoluteString }
+        if let image { wire[ScopeContextMenuKeyImageURL] = image.absoluteString }
+        return wire
     }
 }

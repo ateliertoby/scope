@@ -3,6 +3,7 @@
 
 #include "include/cef_browser.h"
 #include "include/cef_client.h"
+#include "include/cef_context_menu_handler.h"
 #include "include/cef_display_handler.h"
 #include "include/cef_focus_handler.h"
 #include "include/cef_life_span_handler.h"
@@ -27,6 +28,17 @@
 
 /// renderer 非正常結束的累計次數。定義在 `ScopeEngine.mm`，兩個檔共用。
 extern std::atomic<int> g_rendererTerminations;
+
+// MARK: - 選單情境的鍵
+
+NSString *const ScopeContextMenuKeyLinkURL = @"linkURL";
+NSString *const ScopeContextMenuKeyImageURL = @"imageURL";
+
+// Swift 那邊的 `ContextMenuCommand` 寫死 26501–26504（它看不到 CEF 的標頭）。
+// 這裡把「那個假設」釘在編譯期：CEF 換版若改了 user 區間的起點，
+// 這一行會令編譯失敗，而不是等到使用者右鍵時觸發一個無關的命令。
+static_assert(MENU_ID_USER_FIRST == 26500,
+              "CEF 的 user 命令區間起點變了 —— 同步改 ContextMenuCommand 的 rawValue");
 
 // MARK: - 小工具
 
@@ -144,6 +156,14 @@ void HandshakeLog(NSString *line) {
 - (void)cefProbeResult:(NSString *)message;
 /// CEF 要求焦點（`OnSetFocus`）。由 client 呼叫。
 - (void)cefRequestsFocus;
+/// 右鍵選單（`OnBeforeContextMenu`）。由 client 呼叫。
+- (NSArray<NSDictionary<NSString *, id> *> *)cefContextMenuItemsForContext:
+    (NSDictionary<NSString *, id> *)context;
+/// 使用者選了一個自訂項目（`OnContextMenuCommand`）。
+- (BOOL)cefPerformContextMenuCommand:(NSInteger)command
+                             context:(NSDictionary<NSString *, id> *)context;
+/// 頁面要求開新視窗／新分頁（`OnBeforePopup`）。
+- (BOOL)cefOpenURLInNewTab:(NSString *)url foreground:(BOOL)foreground;
 @end
 
 // MARK: - 網路記帳 handler（IO 執行緒）
@@ -237,7 +257,29 @@ class ScopeResourceRecorder : public CefResourceRequestHandler {
   IMPLEMENT_REFCOUNTING(ScopeResourceRecorder);
 };
 
-// MARK: - Client（CefClient + 四個 handler）
+/// 把 `CefContextMenuParams` 攤平成殼層看得懂的情境。
+///
+/// 只放「選單要用到的」兩樣。`GetLinkUrl()` 在非連結處是空字串、
+/// `GetSourceUrl()` 只在 media type 是圖片時才代表圖片網址 ——
+/// 這一點很容易搞錯：`GetSourceUrl()` 在其他情況是「媒體元素的來源」，
+/// 不看 media type 就當成圖片會得到一個錯的網址，而錯的網址貼出來
+/// 看起來完全正常。
+static NSDictionary<NSString *, id> *ContextFromParams(
+    CefRefPtr<CefContextMenuParams> params) {
+  if (params == nullptr) {
+    return nil;
+  }
+  NSMutableDictionary<NSString *, id> *context = [NSMutableDictionary dictionaryWithCapacity:2];
+  if (!params->GetLinkUrl().empty()) {
+    context[ScopeContextMenuKeyLinkURL] = NSStringFromCef(params->GetLinkUrl());
+  }
+  if (params->GetMediaType() == CM_MEDIATYPE_IMAGE && !params->GetSourceUrl().empty()) {
+    context[ScopeContextMenuKeyImageURL] = NSStringFromCef(params->GetSourceUrl());
+  }
+  return context;
+}
+
+// MARK: - Client（CefClient + 六個 handler）
 
 /// 一個 browser 一個 client。
 ///
@@ -248,7 +290,8 @@ class ScopeClient : public CefClient,
                     public CefLoadHandler,
                     public CefDisplayHandler,
                     public CefFocusHandler,
-                    public CefRequestHandler {
+                    public CefRequestHandler,
+                    public CefContextMenuHandler {
  public:
   explicit ScopeClient(ScopeBrowserView *view) : view_(view) {}
 
@@ -257,6 +300,7 @@ class ScopeClient : public CefClient,
   CefRefPtr<CefDisplayHandler> GetDisplayHandler() override { return this; }
   CefRefPtr<CefFocusHandler> GetFocusHandler() override { return this; }
   CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
+  CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override { return this; }
 
   // --- CefClient ---
 
@@ -351,6 +395,66 @@ class ScopeClient : public CefClient,
   }
 
   // --- CefLifeSpanHandler ---
+
+  /// 頁面要求開新視窗（`target="_blank"`、`window.open()`）。
+  ///
+  /// 回 true ＝ 由我們處理，CEF 不會建立 popup browser。
+  ///
+  /// 這是唯一能令這些連結進到 tab strip 的方法：CEF 的預設行為是建一個
+  /// **獨立的原生 popup 視窗**（`CefWindowInfo` 沒指定 parent 時），
+  /// 那個視窗不屬於 tab strip、沒有我們的網址欄，關掉主視窗時它會留下來。
+  /// 實測前（C1 之前）這裡沒有任何 override，所以點 `target="_blank"` 的連結
+  /// 是「按了沒有反應」—— 其實 CEF 開了一個沒有 chrome 的視窗，被我們的主視窗
+  /// 蓋住或跑到螢幕外。
+  bool OnBeforePopup(CefRefPtr<CefBrowser> browser,
+                     CefRefPtr<CefFrame> frame,
+                     int popup_id,
+                     const CefString &target_url,
+                     const CefString &target_frame_name,
+                     WindowOpenDisposition target_disposition,
+                     bool user_gesture,
+                     const CefPopupFeatures &popup_features,
+                     CefWindowInfo &window_info,
+                     CefRefPtr<CefClient> &client,
+                     CefBrowserSettings &settings,
+                     CefRefPtr<CefDictionaryValue> &extra_info,
+                     bool *no_javascript_access) override {
+    CEF_REQUIRE_UI_THREAD();
+    const std::string url = target_url.ToString();
+
+    // `window.open(url, '_self')`：使用者要的是「在同一個分頁換頁」。
+    // 開新分頁會多出一個他沒有要求的 tab，而原本那一頁還停在原地。
+    if (target_disposition == CEF_WOD_CURRENT_TAB) {
+      if (!url.empty()) {
+        [view_ loadURLString:NSStringFromCef(target_url)];
+      }
+      return true;
+    }
+
+    // 沒有網址的 popup：`window.open()` 之後才 `document.write` 的寫法。
+    // 我們沒有辦法把它接到 tab strip 上（內容不在一個可以導航的網址裡），
+    // 所以取消，並留下痕跡 —— 靜靜丟掉會令使用者覺得「按了沒反應」。
+    if (url.empty()) {
+      SCOPETRACE("OnBeforePopup 無網址（disposition=%d popup=%d），已取消",
+                 static_cast<int>(target_disposition), popup_id);
+      return true;
+    }
+
+    // 背景開（⌘ 點連結、或 `window.open(url)` 帶 background 特徵）。
+    // 其餘一律前景 —— 與 Safari 一致。
+    const BOOL foreground = target_disposition != CEF_WOD_NEW_BACKGROUND_TAB;
+    SCOPETRACE("OnBeforePopup %s disposition=%d foreground=%d",
+               url.c_str(), static_cast<int>(target_disposition), foreground ? 1 : 0);
+
+    const BOOL handled = [view_ cefOpenURLInNewTab:NSStringFromCef(target_url)
+                                        foreground:foreground];
+    if (!handled) {
+      // 殼層說沒有人接（例如 view 已經從視窗移除）。回 false 讓 CEF 用它的
+      // 預設方式（原生 popup 視窗）—— 內容至少看得到，總好過靜靜丟掉。
+      SCOPETRACE("OnBeforePopup 沒有 delegate 接手，交回 CEF 預設處理");
+    }
+    return handled;
+  }
 
   void OnAfterCreated(CefRefPtr<CefBrowser> browser) override {
     CEF_REQUIRE_UI_THREAD();
@@ -483,6 +587,80 @@ class ScopeClient : public CefClient,
   void OnTakeFocus(CefRefPtr<CefBrowser> browser, bool next) override {
     CEF_REQUIRE_UI_THREAD();
     SCOPETRACE("OnTakeFocus next=%d", next ? 1 : 0);
+  }
+
+  // --- CefContextMenuHandler ---
+
+  /// 右鍵選單。**在 CEF 已經填好的預設選單前面插隊**，不清空它。
+  ///
+  /// 為甚麼不清空：預設選單含剪下／複製／貼上／上一頁／重新載入，那些命令的
+  /// 正確性由 Chromium 負責（輸入框、選取範圍、拼字建議、可編輯元素的細節）。
+  /// 自己重寫一份等於把一堆驗過的邊界情況換成沒人驗過的實作，而症狀會是
+  /// 「大部分時候對，偶爾貼上變成貼錯地方」—— 最難查的一種。
+  ///
+  /// 所以我們只補 CEF 沒有的四項（連結／圖片相關），並加一條分隔線把它們
+  /// 與預設項目分開。空白處不插任何東西（回傳空陣列）。
+  void OnBeforeContextMenu(CefRefPtr<CefBrowser> browser,
+                           CefRefPtr<CefFrame> frame,
+                           CefRefPtr<CefContextMenuParams> params,
+                           CefRefPtr<CefMenuModel> model) override {
+    CEF_REQUIRE_UI_THREAD();
+    if (params == nullptr || model == nullptr) {
+      return;
+    }
+    NSDictionary<NSString *, id> *context = ContextFromParams(params);
+    NSArray<NSDictionary<NSString *, id> *> *items = [view_ cefContextMenuItemsForContext:context];
+    if (items.count == 0) {
+      return;
+    }
+
+    size_t index = 0;
+    for (NSDictionary<NSString *, id> *item in items) {
+      NSNumber *command = item[@"command"];
+      NSString *title = item[@"title"];
+      if (![command isKindOfClass:[NSNumber class]] || ![title isKindOfClass:[NSString class]]) {
+        continue;
+      }
+      if (!model->InsertItemAt(index, command.intValue, title.UTF8String)) {
+        continue;
+      }
+      NSNumber *enabled = item[@"enabled"];
+      if ([enabled isKindOfClass:[NSNumber class]] && !enabled.boolValue) {
+        model->SetEnabledAt(index, false);
+      }
+      ++index;
+    }
+    if (index > 0) {
+      // 沒有分隔線的話，我們那四項會看起來像預設選單的一部分。
+      model->InsertSeparatorAt(index);
+    }
+    SCOPETRACE("OnBeforeContextMenu 插入 %zu 個自訂項目（link=%d image=%d）",
+               index, context[ScopeContextMenuKeyLinkURL] != nil,
+               context[ScopeContextMenuKeyImageURL] != nil);
+  }
+
+  /// 使用者選了一個命令。
+  ///
+  /// 低於 `MENU_ID_USER_FIRST` 的是 CEF 的預設命令（剪下／複製／貼上／上一頁…），
+  /// 一律回 false 讓 CEF 自己執行 —— 那條路徑是 Chromium 實作的，
+  /// 比我們自己呼叫 `browser->GoBack()` 可靠。
+  bool OnContextMenuCommand(CefRefPtr<CefBrowser> browser,
+                            CefRefPtr<CefFrame> frame,
+                            CefRefPtr<CefContextMenuParams> params,
+                            int command_id,
+                            EventFlags event_flags) override {
+    CEF_REQUIRE_UI_THREAD();
+    if (command_id < MENU_ID_USER_FIRST) {
+      return false;
+    }
+    // 用同一個 `params` 重建情境。CEF 文件保證它與 OnBeforeContextMenu 那次
+    // 的值相同，所以「選單顯示的網址」與「執行時用的網址」必定一致 ——
+    // 若兩邊各自重新讀一次頁面狀態，「選單開著的時候頁面換了」就會用錯網址。
+    NSDictionary<NSString *, id> *context =
+        params != nullptr ? ContextFromParams(params) : nil;
+    const BOOL handled = [view_ cefPerformContextMenuCommand:command_id context:context];
+    SCOPETRACE("OnContextMenuCommand id=%d handled=%d", command_id, handled ? 1 : 0);
+    return handled;
   }
 
   // 由 view 讀取。CEF 的文件要求關閉之後清空所有引用，見 OnBeforeClose。
@@ -905,6 +1083,36 @@ class ScopeClient : public CefClient,
       didTerminateRendererWithStatus:status
                            errorCode:errorCode
                              message:(message.length > 0 ? message : @"(無訊息)")];
+}
+
+- (NSArray<NSDictionary<NSString *, id> *> *)cefContextMenuItemsForContext:
+    (NSDictionary<NSString *, id> *)context {
+  // 沒有 delegate 就一個都不插：CEF 的預設選單照常顯示。
+  // 回 nil 而不是空陣列會令上面的 `items.count` 也不成立，但兩者在
+  // ObjC 訊息傳給 nil 時是同一件事；這裡明確回空陣列以免混淆。
+  if (self.delegate == nil) {
+    return @[];
+  }
+  NSArray<NSDictionary<NSString *, id> *> *items =
+      [self.delegate scopeBrowser:self contextMenuItemsForContext:(context ?: @{})];
+  return items ?: @[];
+}
+
+- (BOOL)cefPerformContextMenuCommand:(NSInteger)command
+                             context:(NSDictionary<NSString *, id> *)context {
+  if (self.delegate == nil) {
+    return NO;
+  }
+  return [self.delegate scopeBrowser:self
+         performContextMenuCommand:command
+                            context:(context ?: @{})];
+}
+
+- (BOOL)cefOpenURLInNewTab:(NSString *)url foreground:(BOOL)foreground {
+  if (self.delegate == nil) {
+    return NO;
+  }
+  return [self.delegate scopeBrowser:self openURLInNewTab:url foreground:foreground];
 }
 
 // MARK: - 診斷

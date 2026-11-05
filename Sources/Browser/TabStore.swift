@@ -204,6 +204,20 @@ extension TabStore: ContentSurfaceDelegate {
         notify()
     }
 
+    /// 頁面要求開新分頁（`target="_blank"`、`window.open()`）或右鍵「在新分頁開啟」。
+    ///
+    /// 這裡刻意與 `openNewTab(url:)` 走同一條路：`newTab(url:select:)` 建一個
+    /// 全新的 surface 再載入。**不是**把原 surface 搬過去 —— CEF 的 browser
+    /// 綁死在建立時的父視窗，搬不了。
+    ///
+    /// 沒有「網址是空字串就忽略」的守衛，因為那個情況到不了這裡：
+    /// `URL(string: "")` 是 nil（Foundation 不接受空字串），所以引擎那一層
+    /// 已經先把它擋掉。加一條永遠不會執行的守衛，只會令人以為它保護了甚麼。
+    public func surface(_ surface: any ContentSurface, requestOpenNewTab url: URL, foreground: Bool) {
+        let tab = newTab(url: url, select: foreground)
+        tab.surface.load(url)
+    }
+
     private func tab(for surface: any ContentSurface) -> TabModel? {
         // 用 identity（===）而不是 id：surface 沒有 id，而同一時間
         // 一個 surface 只會屬於一個 tab。

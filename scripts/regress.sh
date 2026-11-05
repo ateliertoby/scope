@@ -427,6 +427,26 @@ PY
   else
     pass "關掉觀測層之後沒有產出報告檔"
   fi
+  # --- 2j. 動作通道：新視窗連結、右鍵選單（M1.5 C1）--------------------
+  #
+  # C1 之前，點 `target="_blank"` 的連結是「按了沒有反應」：CEF 其實開了一個
+  # 沒有網址欄的原生 popup 視窗，被主視窗蓋住。這一節是唯一能回到那個狀態的
+  # 斷言。
+  #
+  # 兩件事只有在真 app 才驗得到：
+  #   1. CEF 真的會叫 `OnBeforePopup`（決定寫對了但回呼沒接上，一樣沒反應）
+  #   2. 滑鼠事件真的打到連結上（要經 LaunchServices 激活；視窗不是 key 時，
+  #      點擊只會被當成「把視窗帶到前面」，網頁收到 0 次點擊）
+  local popup_log="$OUT/popup.log"
+  kill_scope
+  rm -f "$popup_log"
+  ( sleep 2; open -a "$APP_BUNDLE" 2>/dev/null ) &
+  SCOPE_POPUP_TEST=4 SCOPE_POPUP_QUIT=1 "$APP" > "$popup_log" 2>&1
+  expect_contains "空白處沒有連結項目" "$popup_log" "PASS  空白處：沒有自訂項目"
+  expect_contains "選單命令開對網址" "$popup_log" "PASS  新分頁的網址就是右鍵那一條連結"
+  expect_contains "target=_blank 開新分頁" "$popup_log" 'PASS  點 `target="_blank"` 連結開了一個新分頁'
+  expect_contains "原分頁沒有被導航走" "$popup_log" "PASS  原本那一頁仍然在原網址"
+  expect_contains "C1 診斷結論" "$popup_log" "結果：PASS"
 }
 
 run_quit() {

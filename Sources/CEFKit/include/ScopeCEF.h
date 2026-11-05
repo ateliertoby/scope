@@ -61,6 +61,14 @@ NS_ASSUME_NONNULL_BEGIN
 
 @class ScopeBrowserView;
 
+/// 右鍵選單情境的鍵。
+///
+/// 用常數而不是字串字面值：同一個鍵會在 ObjC++ 寫入、在 Swift 讀取，
+/// 兩邊各寫一次字串就一定會有一天打錯，而打錯的症狀是「情境永遠是空的，
+/// 選單永遠不出現連結項目」—— 看起來像 CEF 沒有把網址給我們。
+extern NSString *const ScopeContextMenuKeyLinkURL;
+extern NSString *const ScopeContextMenuKeyImageURL;
+
 /// 從 CEF 回報給殼層的事件。
 ///
 /// 全部在主執行緒回報。CEF 的 browser process UI thread 在 macOS 上就是
@@ -90,6 +98,42 @@ NS_ASSUME_NONNULL_BEGIN
     didTerminateRendererWithStatus:(NSInteger)status
                          errorCode:(NSInteger)errorCode
                            message:(NSString *)message;
+
+/// 右鍵選單：要**插在 CEF 預設項目之前**的自訂項目。
+///
+/// - 回傳空陣列 → 一個都不插，CEF 的預設選單（剪下／複製／貼上／上一頁…）
+///   原樣顯示。我們只補 CEF 沒有提供的東西，不重寫那一組：編輯命令的正確性
+///   由 Chromium 負責，重寫等於自己養一批沒有人驗過的貼上 bug。
+/// - 每個元素是 `@{@"command": NSNumber, @"title": NSString, @"enabled": NSNumber}`。
+///   `command` 必須落在 26500…28500（CEF 的 user 區間），見 `ContextMenuCommand`。
+///
+/// 為甚麼用 `NSDictionary` 而不是 C++ 型別：這是 Swift 與 ObjC++ 之間唯一
+/// 能直通的容器。而且它逼我們在邊界上把「引擎給的事實」攤平成一份
+/// 可以記錄、可以斷言的資料 —— 這正是 C1 想要的那條分界線。
+///
+/// 在 UI 執行緒（＝主執行緒）呼叫。回傳之後 CEF 立刻建立選單，
+/// 所以這裡不可以做慢操作。
+- (NSArray<NSDictionary<NSString *, id> *> *)scopeBrowser:(ScopeBrowserView *)view
+                             contextMenuItemsForContext:(NSDictionary<NSString *, id> *)context;
+
+/// 使用者選了一個**自訂**項目。回 YES 代表已處理；CEF 的預設項目不會經過這裡。
+///
+/// `context` 與上面那次呼叫拿到的是同一個快照（CEF 文件保證 `params` 的值相同），
+/// 所以執行時用的網址與選單顯示時看到的必定是同一個 —— 這一點很重要：
+/// 若兩邊各自重新讀一次，遇到「選單開著的時候頁面換了」就會用錯網址。
+- (BOOL)scopeBrowser:(ScopeBrowserView *)view
+    performContextMenuCommand:(NSInteger)command
+                       context:(NSDictionary<NSString *, id> *)context;
+
+/// 頁面要求開新視窗／新分頁（`target="_blank"`、`window.open()`）。
+///
+/// 回 YES 代表由殼層處理（CEF 不再自己開一個 popup 視窗）。
+/// `url` 有可能是空字串：`window.open()` 不帶網址、之後才 `document.write`
+/// 的寫法。那種情況殼層無事可做，但仍要回 YES 取消 CEF 的 popup 視窗 ——
+/// 我們沒有能力讓一個原生 popup 視窗融入 tab strip。
+- (BOOL)scopeBrowser:(ScopeBrowserView *)view
+      openURLInNewTab:(NSString *)url
+           foreground:(BOOL)foreground;
 @end
 
 /// 一個 CEF 瀏覽器的宿主視圖（windowed 模式，不是 OSR）。
