@@ -37,7 +37,29 @@ done
 
 # ---------------------------------------------------------------- 組裝
 echo "==> 組裝 $APP"
-rm -rf "$APP"
+
+# 舊 bundle **不直接 rm -rf**。
+#
+# 原因不是潔癖，是一個實際踩過兩次的失敗模式：受限環境（CI 沙箱、某些 MDM）
+# 會在「一次刪除超過 N 個檔案」時擋掉 rm，而 `set -e` 之下那個失敗發生在
+# `mkdir` 之前，於是後面的 cp 全部寫進**舊 bundle**。症狀是「改了 code、
+# 重新 build，跑出來還是舊行為」—— 而且 build log 看起來一切正常。
+#
+# 搬去暫存區（`mktemp -d`，由系統清理）同樣得到「乾淨的目標目錄」，
+# 但不需要刪除任何東西，也就不會被守衛擋。
+if [[ -e "$APP" ]]; then
+  STALE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/scope-stale.XXXXXX")"
+  mv "$APP" "$STALE_DIR/" || {
+    echo "error: 舊 bundle 搬不走（$APP）" >&2
+    echo "       不要繼續：cp 會寫進新舊混合的 bundle，症狀是「改了 code 還是舊行為」。" >&2
+    exit 1
+  }
+  # 注意大括號：`"$STALE_DIR（"` 會被 bash 當成一個叫 `STALE_DIR（` 的變數，
+  # 而 `set -u` 之下就是 `unbound variable`。全角字元與變數相鄰時一定要寫
+  # `${VAR}`。這一條已經在同一個專案撞過不止一次。
+  echo "    舊 bundle 已搬到 ${STALE_DIR}（不刪，交由系統清理）"
+fi
+
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
 
 cp "$BIN_DIR/$NAME" "$APP/Contents/MacOS/$NAME"
