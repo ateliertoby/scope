@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Calibration — 50% duty</title>
+<style>
+  :root { color-scheme: light; }
+  html, body {
+    margin: 0; height: 100%;
+    font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+    background: #f6f6f7; color: #1d1d1f;
+  }
+  main {
+    max-width: 640px; margin: 0 auto; padding: 56px 32px 40px;
+  }
+  h1 { font-size: 19px; font-weight: 600; margin: 0 0 4px; }
+  .sub { color: #6e6e73; font-size: 13px; margin: 0 0 32px; }
+  .big {
+    font-variant-numeric: tabular-nums;
+    font-size: 88px; font-weight: 300; letter-spacing: -3px;
+    line-height: 1; margin: 0;
+  }
+  .big span { font-size: 32px; font-weight: 400; letter-spacing: 0; color: #86868b; }
+  .row {
+    display: flex; gap: 32px; margin: 28px 0 0;
+    padding: 16px 0; border-top: 1px solid #e3e3e5; border-bottom: 1px solid #e3e3e5;
+  }
+  .row div { flex: 1; }
+  .k { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: #86868b; }
+  .v { font-variant-numeric: tabular-nums; font-size: 20px; margin-top: 2px; }
+  .state {
+    display: inline-block; margin-top: 24px; padding: 5px 11px; border-radius: 6px;
+    font-size: 12px; font-weight: 500;
+  }
+  .ok { background: #e3f4e6; color: #1c6b2c; }
+  .warn { background: #fdeaea; color: #9b1c1c; }
+  .idle { background: #ececee; color: #4a4a4f; }
+  button {
+    font: inherit; font-size: 13px; padding: 6px 14px; margin-top: 24px;
+    border: 1px solid #d2d2d7; border-radius: 7px; background: #fff; cursor: pointer;
+  }
+  button:hover { background: #fafafa; }
+  .note { margin-top: 28px; color: #6e6e73; font-size: 12.5px; line-height: 1.65; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Calibration</h1>
+  <p class="sub">One renderer burning a fixed duty cycle. This exists to check that
+     two different CPU readings (this browser, Chrome Task Manager) agree on a
+     <em>known</em> answer before measuring anything real.</p>
+
+  <p class="big" id="duty">—<span>%</span></p>
+  <p class="sub" style="margin:8px 0 0">measured duty cycle, last 20 cycles</p>
+
+  <div class="row">
+    <div><div class="k">Expected</div><div class="v" id="expected">50%</div></div>
+    <div><div class="k">Busy / period</div><div class="v" id="shape">50 / 100 ms</div></div>
+    <div><div class="k">Cycles</div><div class="v" id="cycles">0</div></div>
+    <div><div class="k">Elapsed</div><div class="v" id="elapsed">0s</div></div>
+  </div>
+
+  <span class="state idle" id="state">starting…</span>
+
+  <p><button id="toggle">Pause</button></p>
+
+  <p class="note">
+    <strong>Read this tab, not a background one.</strong> Background tabs get their
+    timers throttled; the duty cycle drops and the number stops meaning anything.
+    If duty deviates more than 5 points from expected, the reading is not usable.<br>
+    Changing the shape: <code>?busy=50&amp;period=100</code>.
+  </p>
+</main>
+
+<script>
+(function () {
+  const params = new URLSearchParams(location.search);
+  const period = clamp(Number(params.get('period')) || 100, 20, 2000);
+  const busy = clamp(Number(params.get('busy')) || 50, 1, period - 1);
+
+  const expectedDuty = busy / period;
+  document.getElementById('expected').textContent = (expectedDuty * 100).toFixed(0) + '%';
+  document.getElementById('shape').textContent = busy + ' / ' + period + ' ms';
+
+  const WINDOW = 20;
+  const busyMs = [];
+  const cycleMs = [];
+
+  let running = true;
+  let cycles = 0;
+  let startedAt = performance.now();
+  let nextStart = startedAt;
+
+  function clamp(value, low, high) {
+    return Math.min(high, Math.max(low, value));
+  }
+
+  // 忙等：真的佔住 renderer 主執行緒的 CPU，不是 sleep。
+  // 用 performance.now() 做終止條件 —— 它是單調時鐘，不會被校時影響。
+  function spin(milliseconds) {
+    const end = performance.now() + milliseconds;
+    let sink = 1.0000001;
+    while (performance.now() < end) {
+      sink = sink * 1.0000001 + 1e-9;
+      if (sink > 1e6) { sink = 1.0000001; }
+    }
+    return sink;
+  }
+
+  function duty() {
+    if (cycleMs.length < 5) { return null; }
+    let b = 0;
+    let c = 0;
+    for (let i = 0; i < cycleMs.length; i++) { b += busyMs[i]; c += cycleMs[i]; }
+    return c > 0 ? b / c : null;
+  }
+
+  function render() {
+    const measured = duty();
+    const dutyEl = document.getElementById('duty');
+    if (measured === null) {
+      dutyEl.innerHTML = '—<span>%</span>';
+    } else {
+      dutyEl.innerHTML = (measured * 100).toFixed(1) + '<span>%</span>';
+    }
+    document.getElementById('cycles').textContent = String(cycles);
+    document.getElementById('elapsed').textContent =
+      Math.round((performance.now() - startedAt) / 1000) + 's';
+
+    const stateEl = document.getElementById('state');
+    if (!running) {
+      stateEl.className = 'state idle';
+      stateEl.textContent = 'paused';
+    } else if (measured === null) {
+      stateEl.className = 'state idle';
+      stateEl.textContent = 'starting…';
+    } else if (Math.abs(measured - expectedDuty) <= 0.05) {
+      stateEl.className = 'state ok';
+      stateEl.textContent = 'in spec — duty matches expected within 5 points';
+    } else {
+      stateEl.className = 'state warn';
+      stateEl.textContent = 'out of spec — read this tab in the foreground';
+    }
+  }
+
+  // 每個「已完成的週期」才記錄一次：忙等長度在上一步量好，
+  // 週期長度（上一步開始 → 這一步開始）這一步才知道。
+  // 不這樣做的話，最新一格永遠只有忙等長度 → duty 讀成 100%，
+  // 最後一格會把整個中位數拉高約 2.5 個百分點。
+  let previousStart = null;
+  let pendingBusy = null;
+
+  function step() {
+    if (!running) { return; }
+    const start = performance.now();
+
+    if (previousStart !== null && pendingBusy !== null) {
+      busyMs.push(pendingBusy);
+      cycleMs.push(start - previousStart);
+      if (busyMs.length > WINDOW) { busyMs.shift(); }
+      if (cycleMs.length > WINDOW) { cycleMs.shift(); }
+      cycles += 1;
+    }
+    previousStart = start;
+
+    spin(busy);
+    pendingBusy = performance.now() - start;
+
+    nextStart += period;
+    // 若落後超過一個週期（背景節流、或行程被凍結），重新對齊。
+    // 不重設的話下一輪的延遲會是 0，連續忙等 → 讀成 100%，
+    // 把「被節流」誤報成「滿載」—— 那是最壞的一種錯。
+    if (performance.now() - nextStart > period) { nextStart = performance.now(); }
+
+    render();
+    setTimeout(step, Math.max(0, nextStart - performance.now()));
+  }
+
+  document.getElementById('toggle').addEventListener('click', function (event) {
+    running = !running;
+    event.target.textContent = running ? 'Pause' : 'Resume';
+    if (running) {
+      busyMs.length = 0;
+      cycleMs.length = 0;
+      previousStart = null;
+      pendingBusy = null;
+      startedAt = performance.now();
+      nextStart = startedAt;
+      setTimeout(step, 0);
+    }
+    render();
+  });
+
+  // 讓 user 有 1 秒看畫面再開始燒 CPU。
+  setTimeout(step, 1000);
+})();
+</script>
+</body>
+</html>

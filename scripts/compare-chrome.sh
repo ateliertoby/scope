@@ -69,10 +69,24 @@ import csv, statistics, sys
 
 path = sys.argv[1]
 rows = []
+notes = []
 with open(path) as handle:
     for raw in csv.DictReader(handle):
         site = (raw.get("site") or "").strip()
         if not site:
+            continue
+        # `#` 開頭 = 備註行（例如 GPU 行程）。只印出來，不參與計算。
+        # 為什麼需要：GPU 的記憶體在我們這邊不歸屬任何 tab，在 Chrome 那邊
+        # 可能算進 tab。要有地方放這個數字來排除「假設 A」，但它不是一個分頁，
+        # 不能拉低中位數。
+        if site.startswith("#"):
+            notes.append({
+                "site": site,
+                "scope_mb": (raw.get("scope_mb") or "").strip(),
+                "chrome_mb": (raw.get("chrome_mb") or "").strip(),
+                "scope_cpu": (raw.get("scope_cpu") or "").strip(),
+                "chrome_cpu": (raw.get("chrome_cpu") or "").strip(),
+            })
             continue
         try:
             scope_mb = float(raw["scope_mb"])
@@ -150,6 +164,16 @@ elif passed and cpu_passed is False:
     print("總判定：記憶體 PASS、CPU FAIL")
 else:
     print("總判定：FAIL —— 按計劃 §8，先寫「為什麼差」，不要調參數讓它變小。")
+
+if notes:
+    print()
+    print("備註行（不參與判定）：")
+    for note in notes:
+        print("  %s → Scope %s MB / Chrome %s MB，CPU %s / %s"
+              % (note["site"], note["scope_mb"] or "—", note["chrome_mb"] or "—",
+                 note["scope_cpu"] or "—", note["chrome_cpu"] or "—"))
+    print("  ※ GPU 在我們這邊不歸屬任何 tab。若兩邊差很遠，先排除「Chrome 把 GPU")
+    print("    算進 tab」這個假設（計劃 C0.4 假設 A），不要急著改歸因。")
 
 sys.exit(0 if passed else 1)
 PY

@@ -49,6 +49,9 @@ cp "$ROOT/Resources/Info.plist" "$APP/Contents/Info.plist"
 cp "$ROOT/Resources/newtab.html" "$APP/Contents/Resources/newtab.html"
 # C2 的輸入測試頁（焦點／點擊／鍵盤／滾輪）。只在診斷時載入，不是使用者會見到的頁面。
 cp "$ROOT/Resources/selftest.html" "$APP/Contents/Resources/selftest.html"
+# C0 的校準頁（固定 50% 佔空比）。Scope 與 Chrome 讀同一個檔案 ——
+# 「兩把尺量同一個已知答案」是這個對照唯一的前提，所以不能各自一份。
+cp "$ROOT/Resources/calibration.html" "$APP/Contents/Resources/calibration.html"
 
 # SwiftPM 產生的資源 bundle（目前沒有，但保留以免日後加資源時漏掉）
 for bundle in "$BIN_DIR"/*.bundle; do

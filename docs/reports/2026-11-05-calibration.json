@@ -1,0 +1,139 @@
+{
+  "engine" : {
+    "cef" : "156.0.14+g4fa4ab5+chromium-156.0.8078.48",
+    "level" : "sampling",
+    "levelLabel" : "L1 取樣"
+  },
+  "generatedAt" : "2026-11-05T10:23:12Z",
+  "health" : {
+    "cancelledRequests" : 0,
+    "droppedEvents" : 0,
+    "sequenceGaps" : 0,
+    "truncatedURLs" : 0
+  },
+  "network" : {
+    "attributedBytes" : 9342,
+    "bytesByType" : {
+      "document" : 9342
+    },
+    "consistent" : true,
+    "totalBytes" : 9342,
+    "totalRequests" : 2,
+    "unattributedBytes" : 0,
+    "unattributedRequests" : 0,
+    "unknownByteRequests" : 0
+  },
+  "renderer" : {
+    "allBytes" : 115795136,
+    "attributedBytes" : 88643968,
+    "consistent" : true
+  },
+  "sampling" : {
+    "hz" : 1,
+    "samples" : 88,
+    "seconds" : 86.944297075271606
+  },
+  "schema" : "scope.observability/1",
+  "slowest" : [
+    {
+      "bytes" : 2110,
+      "durationMS" : 172.08250000000001,
+      "httpStatus" : 200,
+      "tabTitle" : "新分頁",
+      "ttfbMS" : 16.964209,
+      "type" : "document",
+      "url" : "file://newtab.html"
+    },
+    {
+      "bytes" : 7232,
+      "durationMS" : 25.130458999999998,
+      "httpStatus" : 200,
+      "tabTitle" : "Calibration — 50% duty",
+      "ttfbMS" : 11.935333999999999,
+      "type" : "document",
+      "url" : "file://calibration.html"
+    }
+  ],
+  "tabs" : [
+    {
+      "cpuMedian60s" : 0,
+      "cpuPercent" : 0.10197907450523137,
+      "cpuSamples" : 60,
+      "footprintBytes" : 34835648,
+      "id" : "63703F04-B08A-4E71-A7D2-48D98928080A",
+      "index" : 1,
+      "isOpen" : true,
+      "isShared" : false,
+      "network" : {
+        "bytes" : 2110,
+        "bytesByType" : {
+          "document" : 2110
+        },
+        "consistent" : true,
+        "hiddenOriginCount" : 0,
+        "origins" : [
+          {
+            "bytes" : 2110,
+            "origin" : "file:",
+            "requests" : 1,
+            "thirdParty" : false
+          }
+        ],
+        "otherOriginBytes" : 0,
+        "overflowBytes" : 0,
+        "requests" : 1,
+        "thirdPartyBytes" : 0,
+        "thirdPartyShare" : 0,
+        "unknownByteRequests" : 0
+      },
+      "processCount" : 1,
+      "state" : "ok",
+      "title" : "新分頁"
+    },
+    {
+      "cpuMedian60s" : 51.05588174876091,
+      "cpuPercent" : 50.824141493964625,
+      "cpuSamples" : 60,
+      "footprintBytes" : 53808320,
+      "id" : "6AA28D95-D6FA-4153-B888-2077731ADE6C",
+      "index" : 2,
+      "isOpen" : true,
+      "isShared" : false,
+      "network" : {
+        "bytes" : 7232,
+        "bytesByType" : {
+          "document" : 7232
+        },
+        "consistent" : true,
+        "hiddenOriginCount" : 0,
+        "origins" : [
+          {
+            "bytes" : 7232,
+            "origin" : "file:",
+            "requests" : 1,
+            "thirdParty" : false
+          }
+        ],
+        "otherOriginBytes" : 0,
+        "overflowBytes" : 0,
+        "requests" : 1,
+        "thirdPartyBytes" : 0,
+        "thirdPartyShare" : 0,
+        "unknownByteRequests" : 0
+      },
+      "processCount" : 1,
+      "state" : "ok",
+      "title" : "Calibration — 50% duty"
+    }
+  ],
+  "unattributed" : {
+    "browserBytes" : 96014464,
+    "gpuBytes" : 215567424,
+    "networkBytes" : 22612352,
+    "rendererBytes" : 27151168,
+    "rendererPIDs" : [
+      94642
+    ],
+    "storageBytes" : 19679424
+  }
+}
