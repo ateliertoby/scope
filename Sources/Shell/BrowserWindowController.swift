@@ -28,6 +28,9 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     private let surfaceFactory: SurfaceFactory
     private let rootView = BrowserRootView()
 
+    /// 會話持久化。**在恢復完成之後**才開始追蹤變更（見 `restoreSession`）。
+    private let session: SessionCoordinator
+
     /// 命令面板。provider 每次開啟時重建命令，所以分頁清單永遠是最新的。
     ///
     /// `urlCommand` 是動態的：查詢隨時在變，所以它是一個閉包而不是清單的一部分。
@@ -71,6 +74,10 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     init() {
         let factory = SurfaceFactory()
         let store = TabStore(makeSurface: { factory.make() })
+        let session = SessionCoordinator(path: Self.sessionPath(),
+                                         enabled: Self.sessionEnabled) { [store] in
+            store.sessionSnapshot(cleanExit: false)
+        }
 
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1180, height: 760),
@@ -89,6 +96,7 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
 
         self.surfaceFactory = factory
         self.store = store
+        self.session = session
 
         super.init(window: window)
 
@@ -96,7 +104,13 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         // 選單動作走 responder chain，所以確保它一定在鏈上。
         window.makeFirstResponder(rootView)
         wire()
-        openNewTab()
+        restoreSession()
+        // 恢復之後才開始追蹤：之前每一次 `restore` 的變更通知都會排一次寫入，
+        // 而那個時候的清單還是恢復到一半的。
+        session.startTracking()
+        // 令「啟動之後甚麼都沒做就 crash」也留下一個會話。
+        // 一次寫入幾毫秒，換來「第一次開的分頁不會因為未滿五秒就消失」。
+        session.noteChange()
         startObservation()
 
         // 視窗重新成為 key（由別的 app 切回來、命令面板關閉之後）要把焦點
@@ -309,7 +323,8 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         }
     }
 
-    private func storeDidChange() {        tabStrip.reload(tabs: store.tabs, activeID: store.activeID)
+    private func storeDidChange() {        hydrateActiveTabIfNeeded()
+        tabStrip.reload(tabs: store.tabs, activeID: store.activeID)
         container.prune(keeping: Set(store.tabs.map(\.id)))
 
         if let active = store.activeTab {
@@ -335,6 +350,10 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
             syncFindBarForActiveTab()
             focusActiveContent()
         }
+
+        // 最後才記「有東西變了」：這一步只會排一個五秒後的寫入，
+        // 但放在前面就會連「hydrate 失敗」這種沒有內容變化的路徑也寫一次。
+        session.noteChange()
     }
 
     @objc private func windowDidBecomeKey() {
@@ -884,6 +903,37 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         store.tabs.compactMap { $0.surface as? CEFSurface }
     }
 
+    // MARK: - 會話診斷（C4）
+
+    var debugSessionPath: String { session.path }
+    var debugSessionSchemaVersion: Int? { session.schemaVersionOnDisk }
+    var debugSessionSaveCount: Int { session.saveCount }
+    var debugSessionLastError: String? { session.lastError }
+    func debugSessionSnapshot() -> SessionSnapshot { store.sessionSnapshot(cleanExit: false) }
+    func debugFlushSession(cleanExit: Bool) { session.flush(cleanExit: cleanExit) }
+    /// 現在有幾個分頁是休眠的（沒有 renderer）。
+    var debugHibernatedCount: Int {
+        store.tabs.filter { $0.surface is HibernatedSurface }.count
+    }
+    /// 現在有幾個分頁掛著真引擎。
+    var debugRealSurfaceCount: Int {
+        store.tabs.filter { $0.surface is CEFSurface }.count
+    }
+    /// 一次開多個分頁（seed 用）。逐個 `openNewTab` 與使用者按 ⌘T 同一條路。
+    func debugOpenTabs(urls: [URL]) {
+        for url in urls { openNewTab(url: url) }
+    }
+
+    /// 關掉全部分頁（seed 用）。
+    ///
+    /// 種子要由**已知狀態**開始：啟動時本來就有一個空白分頁（或上一次的會話），
+    /// 直接再開 N 個就會得到 N+1 個。第一版就是這樣：`SEED-READY count=6`。
+    func debugCloseAllTabs() {
+        for index in stride(from: store.count - 1, through: 0, by: -1) {
+            debugCloseTab(index: index)
+        }
+    }
+
     /// 診斷用（`SCOPE_DUMP_PALETTE_AFTER`）：開面板以檢查焦點是否落在輸入框。
     func debugShowPalette() {
         palette.show(relativeTo: window)
@@ -938,6 +988,87 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     func openNewTab(url: URL) {
         let tab = store.newTab(url: url)
         tab.surface.load(url)
+    }
+
+    /// 會話資料庫的位置。
+    ///
+    /// `SCOPE_SESSION_PATH` 只給診斷用：`kill -9` 那一段要一個用完即棄的檔案，
+    /// 否則測試會覆寫使用者日常的分頁清單。
+    private static func sessionPath() -> String {
+        ProcessInfo.processInfo.environment["SCOPE_SESSION_PATH"]
+            ?? SessionStore.defaultURL().path
+    }
+
+    /// 診斷檯用 `SCOPE_SESSION_OFF=1` 完全關掉會話（連檔案都不開）。
+    ///
+    /// 沒有這個開關的話，每一節診斷都會恢復上一節留下的分頁，而所有
+    /// 「一開始只有一個分頁」的假設會連鎖失效 —— 加 C4 之後的回歸測試
+    /// 就是這樣一次紅了 10 條，而產品其實是對的。
+    /// `SCOPE_SESSION_OFF=0` 當成「開著」，方便在 2m 那一節覆寫。
+    private static var sessionEnabled: Bool {
+        guard let value = ProcessInfo.processInfo.environment["SCOPE_SESSION_OFF"] else {
+            return true
+        }
+        return value == "0"
+    }
+
+    // MARK: - 會話恢復（C4）
+
+    /// 啟動時把上一次的分頁清單建回來。
+    ///
+    /// 三個分支，每一個都要有明確的行為：
+    /// - 讀不到（第一次啟動／檔案壞了）→ 開一個新分頁
+    /// - 讀到但沒有分頁（上次是空視窗）→ 開一個新分頁
+    /// - 讀到分頁 → 全部建回來，**只有 active 那一個真的載入**（SPEC §8.2）
+    private func restoreSession() {
+        guard let snapshot = session.load() else {
+            NSLog("[scope] 沒有可讀的會話（第一次啟動或檔案損壞），開一個新分頁")
+            openNewTab()
+            return
+        }
+        let plan = SessionRestore.plan(for: snapshot)
+        guard !plan.isEmpty else {
+            NSLog("[scope] 會話是空的，開一個新分頁")
+            openNewTab()
+            return
+        }
+
+        NSLog("[scope] 恢復會話：%d 個分頁（clean_exit=%@）",
+              plan.count, snapshot.cleanExit ? "1" : "0")
+
+        store.restore(plan) { entry in
+            // 只有 active 那一個用真引擎。其餘是 `HibernatedSurface`：
+            // 沒有 renderer、沒有網絡請求 —— 這是「不是五個 renderer」的
+            // 唯一保證，光靠「遲一點才載入」做不到。
+            entry.isHibernated
+                ? HibernatedSurface(url: entry.url, title: entry.title)
+                : self.surfaceFactory.make()
+        }
+
+        if let active = store.activeTab, !(active.surface is HibernatedSurface) {
+            active.surface.load(active.url)
+        }
+    }
+
+    /// 被切到的休眠分頁在這裡換成真引擎。
+    ///
+    /// 放在 `storeDidChange` 的最前面：那一個時間點「active 已經換了、
+    /// 但 container 還沒重畫」，所以換完 surface 之後同一個函式會用新的
+    /// view 完成佈局。換到後面才做，就會先顯示一次休眠畫面再閃成頁面。
+    private func hydrateActiveTabIfNeeded() {
+        guard let tab = store.activeTab, tab.surface is HibernatedSurface else { return }
+        let surface = surfaceFactory.make()
+        guard store.replaceSurface(of: tab.id, with: surface) else { return }
+        NSLog("[scope] 載入休眠分頁：%@", tab.url.absoluteString)
+        surface.load(tab.url)
+    }
+
+    /// ⌘Q 之前寫最後一次，並標記為正常退出。
+    ///
+    /// 這是同步寫入（見 `SessionCoordinator.flush`）：非同步的工作會在
+    /// 進程結束時被殺掉，而那一刻正是最需要寫入的時候。
+    func prepareForTermination() {
+        session.flush(cleanExit: true)
     }
 
     /// 診斷用：所有分頁的狀態快照（soak 的報告要用）。

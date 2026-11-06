@@ -78,6 +78,67 @@ public final class TabStore {
         return tab
     }
 
+    /// 由會話快照建立分頁。surface 由呼叫者提供 —— 只有殼層知道
+    /// 「這一個要真的載入、那一個先休眠」。
+    ///
+    /// **一次建完才通知**：逐個 `restoreTab` 會在過程中出現「第一個分頁是
+    /// active、但真正要 active 的是第三個」的中間狀態，而殼層看到那個狀態
+    /// 就會去 hydrate 第一個分頁 —— 結果一啟動就多了一個 renderer，
+    /// 而畫面上完全看不出來（active 最後是對的），只有進程數不對。
+    @discardableResult
+    public func restore(_ plan: [SessionRestore.PlanEntry],
+                        makeSurface: (SessionRestore.PlanEntry) -> any ContentSurface) -> [TabModel] {
+        var created: [TabModel] = []
+        var active: UUID?
+        for entry in plan {
+            let surface = makeSurface(entry)
+            surface.delegate = self
+            let tab = TabModel(url: entry.url, title: entry.title, surface: surface)
+            tabs.append(tab)
+            created.append(tab)
+            if entry.isActive { active = tab.id }
+        }
+        guard !created.isEmpty else { return [] }
+        activeID = active ?? created.first?.id
+        notify()
+        return created
+    }
+
+    /// 把一個分頁的 surface 換掉（休眠 → 真引擎）。
+    ///
+    /// **刻意不發通知**：這是 hydrate 的中間步驟，呼叫者要接著用新的
+    /// surface 重畫自己。在這裡 notify 會令 `storeDidChange` 重入，而重入點
+    /// 正好是「container 仍然掛著舊 view」的中間狀態 —— 症狀是畫面閃一下，
+    /// 而閃一下在自動化裡看不出來，只會被使用者當成「這個瀏覽器很卡」。
+    ///
+    /// 回 `false` 代表分頁已經不在了（使用者在 hydrate 期間關掉了它）。
+    @discardableResult
+    public func replaceSurface(of id: UUID, with surface: any ContentSurface) -> Bool {
+        guard let tab = tabs.first(where: { $0.id == id }) else { return false }
+        guard tab.surface !== surface else { return true }
+        // 舊的 surface 若已建立引擎，要讓它收尾，否則 renderer 會留在背景。
+        let previous = tab.surface
+        surface.delegate = self
+        tab.surface = surface
+        previous.close()
+        return true
+    }
+
+    /// 現在這一刻的會話快照（給持久化用）。
+    ///
+    /// 只取「重建得回來」的四樣東西：次序（陣列本身就是次序）、網址、標題、
+    /// 哪一個是 active。`isLoading`、find bar 狀態、下載進度**不存** ——
+    /// 存了就會在下次啟動時假裝還在跑。
+    public func sessionSnapshot(cleanExit: Bool) -> SessionSnapshot {
+        SessionSnapshot(
+            tabs: tabs.map { tab in
+                SessionTab(url: tab.url, title: tab.title, isActive: tab.id == activeID)
+            },
+            cleanExit: cleanExit,
+            savedAt: Date()
+        )
+    }
+
     // MARK: - 關閉
 
     /// 關閉後若關的是 active tab，右邊接手；右邊沒有就左邊接手（Safari 行為）。

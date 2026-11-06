@@ -58,4 +58,14 @@ final class FakeSurface: NSView, ContentSurface {
     func cancelDownload(id: UInt32) {
         cancelledDownloadIDs.append(id)
     }
+
+    // MARK: - 會話恢復（C4）
+
+    /// 被關閉的次數。換 surface（休眠 → 真引擎）時舊的那個一定要收尾，
+    /// 否則它的 renderer 會留在背景 —— 而那在畫面上完全看不出來。
+    private(set) var closeCount = 0
+
+    func close() {
+        closeCount += 1
+    }
 }

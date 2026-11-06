@@ -18,7 +18,13 @@ public final class TabModel: Identifiable {
     /// `3/17`，而且切回去也回不來。
     public var find = FindState()
 
-    public let surface: any ContentSurface
+    /// 內容層。**可換**：會話恢復時先給一個 `HibernatedSurface`（不佔 renderer），
+    /// 分頁第一次被切到才換成真的引擎。
+    ///
+    /// setter 只開到 module 內部，而正常情況只有 `TabStore.replaceSurface` 會用：
+    /// 換 surface 要同時接上 delegate 與通知畫布，那兩件事缺一件就會出現
+    /// 「頁面活著但殼層不知道」的分頁。
+    public internal(set) var surface: any ContentSurface
 
     public init(
         id: UUID = UUID(),

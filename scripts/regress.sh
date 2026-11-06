@@ -25,6 +25,12 @@ APP_BUNDLE="$ROOT/build/Scope.app"
 OUT="/tmp/scope-regress"
 mkdir -p "$OUT"
 
+# C4 之後，app 啟動會讀／寫使用者的預設會話。診斷檯必須完全關掉它：
+# 否則每一節都會「恢復」上一節留下的分頁，而所有假設「一開始只有一個分頁」
+# 的斷言會連鎖失敗（加 C4 之後一次紅了 10 條，而產品是對的）。
+# 2m 那一節自己用 SCOPE_SESSION_OFF=0 覆寫。
+export SCOPE_SESSION_OFF=1
+
 PASS=0
 FAIL=0
 FAILED_NAMES=()
@@ -491,6 +497,115 @@ PY
   expect_contains "下載：主執行緒不卡" "$download_log" "下載期間主執行緒最大停頓 < 500ms"
   expect_contains "下載：獨立核對通過" "$download_log" "PASS  下載目錄沒有 .crdownload 殘骸"
   expect_contains "下載：總判定" "$download_log" "總判定：PASS"
+
+  # --- 2m. 會話恢復（M1.5 C4）--------------------------------------------
+  #
+  # 這一節真的會 kill -9。分兩段：
+  #   1. 同一進程往返（寫入 → 另一條連線讀回）—— 證明資料真的落到磁碟
+  #   2. seed 5 個分頁 → kill -9 → 重開 —— 證明 crash 之後仍然記得
+  #
+  # 使用者的真實會話先備份再還原（第一段會用到預設路徑）；kill -9 那一段
+  # 用 SCOPE_SESSION_PATH 指向暫存檔，避免測試影響日常使用的分頁。
+  local session_dir="$OUT/session"
+  rm -rf "$session_dir"
+  mkdir -p "$session_dir"
+  local real_db="$HOME/Library/Application Support/Scope/Default/session.db"
+  local backup_dir="$OUT/session-backup"
+  rm -rf "$backup_dir"
+  mkdir -p "$backup_dir"
+  local had_session=0
+  if [ -f "$real_db" ]; then
+    had_session=1
+    cp "$real_db" "$backup_dir/session.db" 2>/dev/null
+    [ -f "$real_db-wal" ] && cp "$real_db-wal" "$backup_dir/session.db-wal" 2>/dev/null
+    [ -f "$real_db-shm" ] && cp "$real_db-shm" "$backup_dir/session.db-shm" 2>/dev/null
+  fi
+
+  local roundtrip_log="$OUT/session-roundtrip.log"
+  kill_scope
+  SCOPE_SESSION_OFF=0 SCOPE_SESSION_TEST=3 SCOPE_SESSION_QUIT=1 "$APP" > "$roundtrip_log" 2>&1
+  expect_contains "會話：資料庫在預設路徑" "$roundtrip_log" "PASS  資料庫在 ~/Library/Application Support/Scope/Default/session.db"
+  expect_contains "會話：另一個連線讀得回" "$roundtrip_log" "PASS  讀回的網址次序與現在完全一樣"
+  expect_contains "會話：只有一個 active" "$roundtrip_log" "PASS  只有一個 active"
+  expect_contains "會話：計劃只載入一個" "$roundtrip_log" "PASS  計劃中只有 1 個要真的載入"
+  # 這一條是整套 C4 唯一覆蓋「五秒自動寫入」的斷言。第一版的 Timer 根本
+  # 沒有響，而所有其他斷言都靠明確 flush —— 全套照樣綠。
+  expect_contains "會話：節流自己寫入（沒有呼叫 flush）" "$roundtrip_log" "PASS  不用指令：節流自己寫了一次"
+  expect_contains "會話：自動寫入的內容是 5 個分頁" "$roundtrip_log" "PASS  磁碟上已經是 5 個分頁（靠自動寫入）"
+  expect_contains "會話：往返結論" "$roundtrip_log" "結果：PASS"
+
+  # 還原使用者的會話（上面那一段用過預設路徑）。
+  rm -f "$real_db" "$real_db-wal" "$real_db-shm"
+  if [ "$had_session" = "1" ]; then
+    cp "$backup_dir/session.db" "$real_db" 2>/dev/null
+    [ -f "$backup_dir/session.db-wal" ] && cp "$backup_dir/session.db-wal" "$real_db-wal" 2>/dev/null
+    [ -f "$backup_dir/session.db-shm" ] && cp "$backup_dir/session.db-shm" "$real_db-shm" 2>/dev/null
+  fi
+
+  local crash_db="$session_dir/session.db"
+  local seed_log="$OUT/session-seed.log"
+  local restore_log="$OUT/session-restore.log"
+  rm -f "$seed_log" "$restore_log" "$crash_db" "$crash_db-wal" "$crash_db-shm"
+  kill_scope
+  SCOPE_SESSION_OFF=0 SCOPE_SESSION_PATH="$crash_db" SCOPE_SESSION_SEED=5 "$APP" > "$seed_log" 2>&1 &
+  local seed_pid=$!
+  local tries=0
+  while [ "$tries" -lt 80 ] && ! grep -q "SEED-DONE" "$seed_log" 2>/dev/null; do
+    sleep 0.5
+    tries=$((tries + 1))
+  done
+  if grep -q "SEED-DONE" "$seed_log" 2>/dev/null; then
+    pass "會話：種子已寫入（${tries} 次輪詢）"
+  else
+    fail "會話：種子寫入超時"
+  fi
+  # 真的 crash：SIGKILL 不會走 applicationWillTerminate。
+  kill -9 "$seed_pid" 2>/dev/null
+  wait "$seed_pid" 2>/dev/null
+  sleep 1
+  # SIGKILL 之後 SingletonLock 一定會留下來，下一次 CefInitialize 會靜靜失敗。
+  rm -f "$HOME/Library/Caches/app.scope.browser/SingletonLock" \
+        "$HOME/Library/Caches/app.scope.browser/SingletonSocket" \
+        "$HOME/Library/Caches/app.scope.browser/SingletonCookie"
+
+  SCOPE_SESSION_OFF=0 SCOPE_SESSION_PATH="$crash_db" SCOPE_SESSION_RESTORE=2 SCOPE_SESSION_EXPECT=5 \
+    SCOPE_SESSION_EXPECT_ACTIVE=2 SCOPE_SESSION_QUIT=1 "$APP" > "$restore_log" 2>&1
+  expect_contains "會話：crash 後 5 個分頁全部回來" "$restore_log" "PASS  分頁數 5（現在 5）"
+  expect_contains "會話：active 位置正確" "$restore_log" "PASS  active 是第 2 個"
+  expect_contains "會話：只有一個真引擎" "$restore_log" "PASS  只有 1 個分頁有真引擎（現在 1）"
+  expect_contains "會話：其餘休眠" "$restore_log" "PASS  其餘 4 個休眠（現在 4）"
+  expect_contains "會話：休眠分頁沒有偷開進程" "$restore_log" "PASS  renderer 少於分頁數"
+  expect_contains "會話：切過去才載入" "$restore_log" "PASS  切到休眠分頁之後它才有引擎"
+  expect_contains "會話：hydrate 之後仍然是 1 個新引擎" "$restore_log" "PASS  真引擎變成 2 個（現在 2）"
+  expect_contains "會話：恢復結論" "$restore_log" "結果：PASS"
+
+  local seed_urls restore_urls
+  seed_urls="$(grep -m1 '^SEED-URLS ' "$seed_log" 2>/dev/null | sed 's/^SEED-URLS //')"
+  restore_urls="$(grep -m1 '^RESTORE-URLS ' "$restore_log" 2>/dev/null | sed 's/^RESTORE-URLS //')"
+  if [ -n "$seed_urls" ] && [ "$seed_urls" = "$restore_urls" ]; then
+    pass "會話：次序與網址完全一樣（5 個）"
+  else
+    fail "會話：次序與網址不同"
+    echo "    seed:    ${seed_urls}"
+    echo "    restore: ${restore_urls}"
+  fi
+
+  # 上面那個 restore 是經 `NSApp.terminate` 結束的 —— 即 ⌘Q 那條路。
+  # 由外殼直接讀資料庫（不經我們的程式碼）：clean_exit 應該已經變成 1。
+  local clean_exit
+  clean_exit="$(sqlite3 "$crash_db" "select value from session_meta where key='clean_exit';" 2>/dev/null)"
+  if [ "$clean_exit" = "1" ]; then
+    pass "會話：正常退出寫下 clean_exit = 1"
+  else
+    fail "會話：正常退出沒有寫 clean_exit（現在 ${clean_exit}）"
+  fi
+
+  # 正常退出之後再開一次：一樣要恢復 5 個（「恢復上次窗口」那條）。
+  local clean_log="$OUT/session-clean-restore.log"
+  SCOPE_SESSION_OFF=0 SCOPE_SESSION_PATH="$crash_db" SCOPE_SESSION_RESTORE=2 SCOPE_SESSION_EXPECT=5 \
+    SCOPE_SESSION_QUIT=1 "$APP" > "$clean_log" 2>&1
+  expect_contains "會話：正常退出之後仍然恢復 5 個" "$clean_log" "PASS  分頁數 5（現在 5）"
+  expect_contains "會話：正常退出恢復結論" "$clean_log" "結果：PASS"
 }
 
 

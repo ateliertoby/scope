@@ -18,6 +18,11 @@
 #
 set -uo pipefail
 
+# C4 之後，app 啟動會讀／寫使用者的預設會話。量測與診斷要由**固定狀態**
+# 開始（否則上一次跑剩的分頁會改變 renderer 數與啟動時間），而且測試分頁
+# 不應該寫進日常使用的會話。這裡完全關掉它（連資料庫都不開）。
+export SCOPE_SESSION_OFF=1
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP="$ROOT/build/Scope.app/Contents/MacOS/Scope"
 MINUTES="${1:-30}"

@@ -93,6 +93,9 @@ func boot() {
     // 診斷用：SCOPE_FIND_TEST=N —— C2：頁內搜尋（焦點、n/m、逐 tab、ESC）。
     FindDiagnostics.scheduleIfRequested()
 
+    // 診斷用：SCOPE_SESSION_TEST / SEED / RESTORE —— C4：會話恢復。
+    SessionDiagnostics.scheduleIfRequested()
+
     // 診斷用：SCOPE_DUMP_CEF_AFTER=N 之後，用 GetText / PrintToPDF 驗證真的 render 了。
     CEFDiagnostics.scheduleIfRequested()
 

@@ -24,6 +24,14 @@ final class ContentContainerView: NSView {
         let target = tab.surface.view
 
         if installed[tab.id] !== target {
+            // 同一個分頁換了 surface（會話恢復：休眠 → 真引擎）時，舊的 view
+            // **一定要移除**。只把新的加上去會令舊的留在 superview 裡 ——
+            // 它不再參與 layout，但會蓋在新的 view 之上或之下，症狀是
+            // 「頁面載入了，但畫面仍然顯示上一個東西」。這一條在 C4 之前
+            // 不可能發生（surface 從來不換），所以之前沒有人發現。
+            if let previous = installed[tab.id], previous !== target {
+                previous.removeFromSuperview()
+            }
             installed[tab.id] = target
             addSubview(target)
             target.autoresizingMask = [.width, .height]

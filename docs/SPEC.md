@@ -308,7 +308,7 @@ struct LongTaskSample {
 - [x] 原生 find bar（⌘F）—— Chromium 有自己一套，UI 用我們的，行為委派給它（M1.5 C2：`n/m` 逐 tab、ESC 清高亮；見 M1.5 §8 C2）
 - [x] 下載：`CefDownloadHandler` + 原生進度 UI（決策見 §8.4；M1.5 C3：同名 ` (1)`、取消後無殘骸、下載期間主執行緒最大停頓 57–65ms）
 - [ ] 系統預設瀏覽器註冊（`CFBundleURLTypes` + `LSHandlerRank`）
-- [ ] 狀態恢復（`NSWindowRestoration` 或自管 session）
+- [x] 狀態恢復（自管 session，M1.5 C4：SQLite `session.db`、只載入 active tab、其餘 hibernated；見 §8.2）
 
 ### T2（M3 之後）
 
@@ -336,13 +336,19 @@ struct LongTaskSample {
 ### 8.1 Profile 與儲存
 
 - 單一 default profile（`~/Library/Application Support/Scope/Default/`）。
-- 儲存：SQLite（tabs session、history、downloads、diagnostics 聚合）。
+- 儲存：SQLite（tabs session、history、downloads、diagnostics 聚合）。第一組表是 session（schema v1，見 §8.2）；同一支 `SessionStore` 之後會加 history 與 downloads，所以 schema 有版本號與遷移位置。
 - Cookie／cache 由 CEF 自己的 `cache_path` 管理，**唔要**自己再存一份。
 
 ### 8.2 會話恢復
 
-- 每 5 秒或每次 tab 變更時 debounce 寫入。
-- 恢復策略：crash 後恢復全部；正常退出恢復上次窗口。**唔要**每次啟動都開全部 tab 並同時載入（會令 G3 的觀測資料一開機就失真）。恢復時只載入 active tab，其餘 hibernated。
+- 寫入：**合併式節流** 5 秒（第一次變更排一個五秒後的寫入，之後的變更只更新內容），另加 ⌘Q 的同步寫入。
+  - 原本寫「每次變更 debounce」，M1.5 C4 改。理由：純 debounce 在連續操作（切分頁、打字半小時）之下永遠不會寫，crash 之後失去的是**整段**會話；合併式節流最壞每五秒寫一次，任何時候 crash 最多失去五秒。
+- 恢復策略：crash 與正常退出都恢復全部分頁。`clean_exit` 有記錄，但**未**用來改變行為 —— 它是日後「上次沒有正常結束，要恢復嗎？」提示的依據；存了而不用的欄位要在這裡說清楚，否則下一個人會以為它已經有效。
+- **只載入 active tab，其餘 hibernated**（`HibernatedSurface`，不建立 renderer）。實測：5 個分頁恢復之後只有 2 個 renderer（1 個真的 + 1 個 CEF 的 spare），切到一個休眠分頁之後變 3 個。
+- 資料庫：`~/Library/Application Support/Scope/Default/session.db`。schema v1：`schema_version`（版本）、`session_tabs`（position / url / title / is_active）、`session_meta`（clean_exit / saved_at）。
+- 寫入是**單一交易**（`BEGIN IMMEDIATE` → DELETE → INSERT → COMMIT）；失敗回滾，寧願保留舊會話，也不會留下一份刪了一半的清單。
+- **不存 window frame**：SPEC 原本列了 `window_frame` 欄位，C4 取消。`setFrameAutosaveName` 已經是這件事的正確答案（它處理多螢幕、換解像度、離開螢幕之後的回收），再加一個來源只會令兩者打架。
+- 診斷檯與量測腳本一律 `SCOPE_SESSION_OFF=1`：不讀也不寫使用者的會話。否則每一節診斷都會「恢復」上一節留下的分頁。
 
 ### 8.3 權限
 

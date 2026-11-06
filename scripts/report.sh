@@ -13,6 +13,11 @@
 #   不能比。這一支把那些全部寫死，報告之間才有可比性。
 set -euo pipefail
 
+# C4 之後，app 啟動會讀／寫使用者的預設會話。量測與診斷要由**固定狀態**
+# 開始（否則上一次跑剩的分頁會改變 renderer 數與啟動時間），而且測試分頁
+# 不應該寫進日常使用的會話。這裡完全關掉它（連資料庫都不開）。
+export SCOPE_SESSION_OFF=1
+
 cd "$(dirname "$0")/.."
 
 APP="build/Scope.app"

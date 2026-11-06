@@ -25,6 +25,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         StartupTrace.mark(.windowVisible)
     }
 
+    /// 正常退出（⌘Q）之前把會話寫下來，並標記 `clean_exit = 1`。
+    ///
+    /// 用 `applicationWillTerminate` 而不是 `NSWindow.windowWillClose`：
+    /// 關視窗不是退出（⌘W 關的是分頁），而這裡要的是「整個 app 要結束」。
+    /// crash 不會走到這裡 —— 那正是「crash 之後仍然能恢復」的唯一證明方式：
+    /// 資料必須在 crash **之前**就已經在磁碟上。
+    func applicationWillTerminate(_ notification: Notification) {
+        windowController?.prepareForTermination()
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         if ProcessInfo.processInfo.environment["SCOPE_CEF_TRACE"] != nil {
             let windows = NSApp.windows.map {
