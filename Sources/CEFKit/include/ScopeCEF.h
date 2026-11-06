@@ -145,6 +145,29 @@ extern NSString *const ScopeContextMenuKeyImageURL;
                     count:(NSInteger)count
               activeMatch:(NSInteger)activeMatchOrdinal
                     final:(BOOL)finalUpdate;
+
+/// 下載要開始了：回傳完整目的地路徑（含檔名）。回 `nil` 代表取消這次下載。
+///
+/// 為甚麼由 Swift 決定路徑：`~/Downloads` 的位置、同名後綴、沙盒以外的
+/// 目錄存在與否，全部是 Foundation 的事。這一層只負責問與答。
+- (nullable NSString *)scopeBrowser:(ScopeBrowserView *)view
+    destinationForDownloadWithID:(uint32_t)downloadID
+                    suggestedName:(NSString *)suggestedName
+                              url:(NSString *)url;
+
+/// 下載進度。`totalBytes` / `speed` 為負代表未知（**不是 0**）。
+///
+/// 可能在 `destinationForDownload...` **之前**就到（CEF 文件明言），
+/// 所以實作要容忍未知的 id。
+- (void)scopeBrowser:(ScopeBrowserView *)view
+    didUpdateDownloadWithID:(uint32_t)downloadID
+                 currentPath:(NSString *)currentPath
+               receivedBytes:(int64_t)receivedBytes
+                  totalBytes:(int64_t)totalBytes
+                       speed:(int64_t)speed
+                    isActive:(BOOL)isActive
+                  isComplete:(BOOL)isComplete
+                  isCanceled:(BOOL)isCanceled;
 @end
 
 /// 一個 CEF 瀏覽器的宿主視圖（windowed 模式，不是 OSR）。
@@ -205,6 +228,12 @@ extern NSString *const ScopeContextMenuKeyImageURL;
 
 /// 停止搜尋。`clearSelection: YES` 會把頁面上的高亮一起清掉（ESC 要的就是這個）。
 - (void)stopFindingWithSelectionCleared:(BOOL)clearSelection;
+
+/// 取消一次下載（`CefDownloadItemCallback::Cancel`）。
+///
+/// 找不到那個 id 就靜默——下載可能已經完成，而「已完成的下載取消失敗」
+/// 不是錯誤，只是遲了一步。
+- (void)cancelDownloadWithID:(uint32_t)downloadID;
 
 /// 把鍵盤焦點交給頁面內容。分頁被切換到前景時呼叫。
 ///

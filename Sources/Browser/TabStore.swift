@@ -34,8 +34,21 @@ public final class TabStore {
     @ObservationIgnored
     private let makeSurface: @MainActor () -> any ContentSurface
 
-    public init(makeSurface: @escaping @MainActor () -> any ContentSurface) {
+    /// 下載清單。住在 store（而不是窗口）是因為下載比「哪個 tab 在按」長命：
+    /// 關掉發起下載的那個分頁不應該令下載消失。
+    public let downloads: DownloadCenter
+
+    /// download id → 發起它的 surface。取消時要回頭叫引擎停。
+    ///
+    /// 完成／取消之後就移除，免得長期佔著已經關掉的 tab 的 surface
+    /// （那會令 CEF 的 browser 物件無法釋放）。
+    @ObservationIgnored
+    private var downloadSurfaces: [UInt32: any ContentSurface] = [:]
+
+    public init(makeSurface: @escaping @MainActor () -> any ContentSurface,
+                downloadsDirectory: URL = DownloadCenter.defaultDirectory) {
         self.makeSurface = makeSurface
+        self.downloads = DownloadCenter(directory: downloadsDirectory)
     }
 
     // MARK: - 讀取
@@ -240,6 +253,110 @@ extension TabStore: ContentSurfaceDelegate {
         // 用 identity（===）而不是 id：surface 沒有 id，而同一時間
         // 一個 surface 只會屬於一個 tab。
         tabs.first { $0.surface === surface }
+    }
+
+    // MARK: - 下載
+
+    /// 引擎問「這次下載存去哪裡」。
+    ///
+    /// 回 `nil` 代表取消。這裡刻意**不**在找不到 tab 時仍然放行 ——
+    /// 一個不屬於任何 tab 的下載沒有地方顯示，寫了檔使用者也不知道
+    /// 它從哪裡來。
+    public func surface(_ surface: any ContentSurface, destinationFor download: DownloadStart) -> URL? {
+        guard let tab = tab(for: surface) else {
+            NSLog("[scope] 下載來自未知的分頁，已取消（%@）", download.suggestedName)
+            return nil
+        }
+        downloads.ensureDirectory()
+        let item = downloads.begin(id: download.id, tabID: tab.id,
+                                   suggestedName: download.suggestedName)
+        downloadSurfaces[download.id] = surface
+        return URL(fileURLWithPath: item.destination)
+    }
+
+    /// 引擎回報進度。
+    public func surface(_ surface: any ContentSurface, didUpdate download: DownloadUpdate) {
+        let current = downloads.item(id: download.id)?.phase
+        let next = Self.phase(for: download.phaseHint, current: current)
+        downloads.update(id: download.id,
+                         receivedBytes: download.receivedBytes,
+                         totalBytes: download.totalBytes,
+                         speed: next == .inProgress || next == .cancelling ? download.speed : -1,
+                         phase: next)
+        if next.isTerminal {
+            if next != .completed {
+                // 取消／失敗：把半個檔案清掉。只刪在我們的下載目錄裡面、
+                // 而且是**這個**下載報過的路徑 —— 見 `removeResidue`。
+                removeResidue(id: download.id, reportedPath: download.currentPath)
+            }
+            downloadSurfaces.removeValue(forKey: download.id)
+        }
+    }
+
+    /// 使用者按「取消」。
+    public func cancelDownload(id: UInt32) {
+        guard downloads.item(id: id) != nil else { return }
+        downloads.markCancelling(id: id)
+        guard let surface = downloadSurfaces[id] else {
+            // 沒有 surface 可叫（例如 tab 已經關掉）：直接當已取消。
+            // 停在「正在取消…」而永遠不動，比誠實地寫「已取消」更差。
+            downloads.update(id: id, receivedBytes: downloads.item(id: id)?.receivedBytes ?? 0,
+                             totalBytes: downloads.item(id: id)?.totalBytes ?? -1,
+                             speed: -1, phase: .cancelled)
+            removeResidue(id: id, reportedPath: "")
+            return
+        }
+        surface.cancelDownload(id: id)
+    }
+
+    /// 刪掉一次下載留下的檔案。
+    ///
+    /// 三個路徑都要試，因為「引擎說它寫在哪」與「我們叫它寫在哪」可以不同：
+    /// 進行中 Chromium 寫 `<目的地>.crdownload`，取消之後它**通常**自己刪，
+    /// 但「通常」不是保證 —— 而殘骸正是這一節存在的原因。
+    ///
+    /// **安全邊界**：只刪 `downloads.directory` 裡面的東西。CEF 回報的
+    /// `GetFullPath()` 是引擎給的字串，我們不應該無條件相信它指去哪裡；
+    /// 一個 bug 就變成「刪使用者其他檔案」。
+    private func removeResidue(id: UInt32, reportedPath: String) {
+        guard let item = downloads.item(id: id) else { return }
+        let root = downloads.directory.standardizedFileURL.path
+        var candidates = [item.destination, item.destination + ".crdownload"]
+        if !reportedPath.isEmpty {
+            candidates.append(reportedPath)
+            candidates.append(reportedPath + ".crdownload")
+        }
+        for path in Set(candidates) {
+            let standardized = URL(fileURLWithPath: path).standardizedFileURL.path
+            guard standardized.hasPrefix(root + "/") else {
+                NSLog("[scope] 不下載目錄內的路徑，拒絕刪除：%@", path)
+                continue
+            }
+            guard FileManager.default.fileExists(atPath: standardized) else { continue }
+            do {
+                try FileManager.default.removeItem(atPath: standardized)
+                NSLog("[scope] 已清除下載殘骸：%@", (standardized as NSString).lastPathComponent)
+            } catch {
+                NSLog("[scope] 清除下載殘骸失敗 %@：%@", standardized, "\(error)")
+            }
+        }
+    }
+
+    /// 把引擎的三個 bool 映射成我們的 phase。
+    ///
+    /// `inProgress` 要保留 `.cancelling`：我們已經送出 Cancel，但引擎可能
+    /// 再送一兩次「還在寫」。若照抄成 `inProgress`，UI 的「正在取消…」
+    /// 會閃回「下載中」，看起來像取消沒有生效。
+    ///
+    /// `nonisolated`：這是純函數，而單元測試要在 actor 外面驗它的優先次序。
+    nonisolated static func phase(for hint: DownloadPhaseHint,
+                                  current: DownloadPhase?) -> DownloadPhase {
+        switch hint {
+        case .completed: return .completed
+        case .cancelled: return .cancelled
+        case .failed: return .failed
+        case .inProgress: return current == .cancelling ? .cancelling : .inProgress
+        }
     }
 
     private func sync(_ tab: TabModel, from surface: any ContentSurface) {

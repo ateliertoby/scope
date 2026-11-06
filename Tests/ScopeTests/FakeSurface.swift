@@ -47,4 +47,15 @@ final class FakeSurface: NSView, ContentSurface {
     func stopFinding() {
         stopFindingCount += 1
     }
+
+    // MARK: - 下載（C3）
+
+    /// 被要求取消的 download id。用陣列而不是 Set：要能斷言「叫了兩次」
+    /// 這種重複取消的情形（重複呼叫 CEF 的 `Cancel()` 雖然安全，
+    /// 但代表 UI 有兩條路徑同時在取消同一件事）。
+    private(set) var cancelledDownloadIDs: [UInt32] = []
+
+    func cancelDownload(id: UInt32) {
+        cancelledDownloadIDs.append(id)
+    }
 }

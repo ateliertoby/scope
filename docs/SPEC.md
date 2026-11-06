@@ -306,7 +306,7 @@ struct LongTaskSample {
 - [ ] Share sheet（`NSSharingServicePicker`）
 - [ ] 拖放：URL 拖入、tab 拖出成新 window、圖片／檔案拖入 web view
 - [x] 原生 find bar（⌘F）—— Chromium 有自己一套，UI 用我們的，行為委派給它（M1.5 C2：`n/m` 逐 tab、ESC 清高亮；見 M1.5 §8 C2）
-- [ ] 下載：`NSURLSession` 接管或 `CefDownloadHandler` + 原生進度 UI（決策見 §8.4）
+- [x] 下載：`CefDownloadHandler` + 原生進度 UI（決策見 §8.4；M1.5 C3：同名 ` (1)`、取消後無殘骸、下載期間主執行緒最大停頓 57–65ms）
 - [ ] 系統預設瀏覽器註冊（`CFBundleURLTypes` + `LSHandlerRank`）
 - [ ] 狀態恢復（`NSWindowRestoration` 或自管 session）
 
@@ -351,8 +351,9 @@ struct LongTaskSample {
 
 ### 8.4 下載
 
-- 用 CEF 的 download handler 取得進度，但**檔案寫入交回 Swift 側**，方便做暫存檔、續傳、Quick Look。
-- 目標目錄預設 `~/Downloads`，同名衝突用 `(1)` 後綴，同 Safari 一致。
+- 用 CEF 的 download handler 取得進度；**目的地由殼層決定**（`OnBeforeDownload` 回一個完整路徑），檔案寫入仍然經 Chromium 的 download pipeline。
+- **原決定是「檔案寫入交回 Swift 側」，M1.5 C3 改了。** 理由：用 `NSURLSession` 重抓一次會失去 CEF 的 cookie／session／POST body，令「登入後才下載」的連結變成 401；自己用 `CefURLRequest` 寫則等於重做 redirect、range、`Content-Disposition`、暫存檔命名 —— 每一項都有自己的 bug，而我們要的是「下載能用」。改為「路徑由我們決定、寫入交給引擎」，代價是殘骸要自己清（取消／失敗時刪 `<目的地>` 與 `<目的地>.crdownload`）。
+- 目標目錄預設 `~/Downloads`（`SCOPE_DOWNLOADS_DIR` 可覆寫，診斷用 —— 否則 macOS 的資料夾權限提示會令自動化卡住），同名衝突用 `(1)` 後綴，同 Safari 一致。
 
 ### 8.5 錯誤頁
 

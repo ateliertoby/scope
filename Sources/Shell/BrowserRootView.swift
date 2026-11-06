@@ -32,6 +32,11 @@ final class BrowserRootView: NSView {
     let observationStore = ObservationPanelStore()
     let observationPanel: ObservationPanelView
 
+    /// 下載面板（右下浮層）。與用量面板不同：它**不佔佈局空間**，
+    /// 因為下載是短暫事件，不應該令頁面在開始／結束時左右跳兩次。
+    let downloadsStore = DownloadsPanelStore()
+    let downloadsPanel: DownloadsPanelView
+
     /// 標準 titlebar 高度。全尺寸內容視窗下，內容區從這裡開始向下。
     private var titlebarHeight: CGFloat {
         guard let window else { return 28 }
@@ -40,6 +45,7 @@ final class BrowserRootView: NSView {
 
     override init(frame frameRect: NSRect) {
         self.observationPanel = ObservationPanelView(store: observationStore)
+        self.downloadsPanel = DownloadsPanelView(store: downloadsStore)
         super.init(frame: frameRect)
         wantsLayer = true
         // 順序不能反：內容區是 layer-backed，若 strip（非 layer-backed）先加入，
@@ -48,6 +54,7 @@ final class BrowserRootView: NSView {
         addSubview(contentContainer)
         addSubview(omnibox)
         addSubview(findBar)
+        addSubview(downloadsPanel)
         addSubview(observationPanel)
         addSubview(tabStrip)
     }
@@ -73,6 +80,14 @@ final class BrowserRootView: NSView {
     }
 
     var isObservationPanelVisible: Bool { !observationPanel.isHidden }
+
+    /// 顯示／收起下載面板。與用量面板相反：**不重排內容區**。
+    func setDownloadsPanelVisible(_ visible: Bool) {
+        guard downloadsPanel.isHidden == visible else { return }
+        downloadsPanel.isHidden = !visible
+    }
+
+    var isDownloadsPanelVisible: Bool { !downloadsPanel.isHidden }
 
     override func layout() {
         super.layout()
@@ -119,6 +134,15 @@ final class BrowserRootView: NSView {
             y: contentHeight - FindBarView.height - FindBarView.topInset,
             width: min(FindBarView.width, contentWidth),
             height: FindBarView.height
+        )
+
+        // 下載面板貼右下角。夾在 `max(…, 0)` 之內：視窗比面板窄的時候
+        // frame 仍然要有效（負寬度會令 layer 完全消失，而不是「擠一擠」）。
+        downloadsPanel.frame = NSRect(
+            x: max(contentWidth - DownloadsPanelView.width - DownloadsPanelView.inset, 0),
+            y: DownloadsPanelView.inset,
+            width: min(DownloadsPanelView.width, contentWidth),
+            height: min(DownloadsPanelView.height, max(contentHeight - 24, 0))
         )
     }
 }

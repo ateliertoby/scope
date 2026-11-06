@@ -471,6 +471,26 @@ PY
   expect_contains "ESC 關閉" "$find_log" "PASS  ESC 關掉 find bar"
   expect_contains "焦點回到頁面" "$find_log" "PASS  焦點回到頁面"
   expect_contains "C2 診斷結論" "$find_log" "結果：PASS"
+
+  # --- 2l. 下載（M1.5 C3）------------------------------------------------
+  #
+  # 這一節與其他節不同：它需要一個真的 HTTP 伺服器（`download-test.sh`
+  # 會自己起一個，含一個慢速端點給「取消」用）。驗的是磁碟上的事實：
+  # 檔案大小、同名後綴、取消後無殘骸。
+  #
+  # 注意：`download-test.sh` 會自己 kill／啟動 app，也會自己清理
+  # Singleton，所以這裡不用 `kill_scope` 之外的準備。
+  local download_log="$OUT/download.log"
+  rm -f "$download_log"
+  kill_scope
+  "$ROOT/scripts/download-test.sh" > "$download_log" 2>&1
+  expect_contains "下載：檔案大小等於 Content-Length" "$download_log" "PASS  第一個檔案大小 == Content-Length"
+  expect_contains "下載：同名加 (1)" "$download_log" 'PASS  同名第二次拿到「big (1).bin」'
+  expect_contains "下載：取消生效" "$download_log" "PASS  取消之後狀態是「已取消」"
+  expect_contains "下載：取消後無殘骸" "$download_log" "PASS  取消之後沒有 .crdownload 殘骸"
+  expect_contains "下載：主執行緒不卡" "$download_log" "下載期間主執行緒最大停頓 < 500ms"
+  expect_contains "下載：獨立核對通過" "$download_log" "PASS  下載目錄沒有 .crdownload 殘骸"
+  expect_contains "下載：總判定" "$download_log" "總判定：PASS"
 }
 
 

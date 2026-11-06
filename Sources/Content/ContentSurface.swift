@@ -33,12 +33,101 @@ public protocol ContentSurfaceDelegate: AnyObject {
     /// 後者是 `FindState.summary` 的事，而且要有 `nil`（未到）與 `0`（沒有）
     /// 的分別。引擎那一層沒有資格決定 UI 上寫 `0/0` 還是 `…`。
     func surface(_ surface: any ContentSurface, didFind result: FindResult)
+
+    /// 一次下載要開始了，問「存去哪裡」。回 `nil` 代表取消這次下載。
+    ///
+    /// **為甚麼由殼層決定路徑**：引擎不應該知道 `~/Downloads` 在哪，
+    /// 而「同名加 ` (1)`」需要看真實的資料夾狀態 —— 那種 I/O 留在 Swift 側，
+    /// .mm 那一層就永遠只有「傳話」。
+    func surface(_ surface: any ContentSurface, destinationFor download: DownloadStart) -> URL?
+
+    /// 下載進度。可能在下載開始之前就到（CEF 文件明言），所以實作必須容忍
+    /// 「未知的 id」，而不是假設它一定存在。
+    func surface(_ surface: any ContentSurface, didUpdate download: DownloadUpdate)
 }
 
 public extension ContentSurfaceDelegate {
     /// 預設是空的：不是每個 surface（M0 的 stub、日後的 hibernated tab）
     /// 都支援頁內搜尋，強迫它們寫一個空方法只是噪音。
     func surface(_ surface: any ContentSurface, didFind result: FindResult) {}
+
+    /// 預設**拒絕**（回 nil）：沒有實作下載的 surface 不應該意外寫檔。
+    /// 拒絕是安全的預設值，允許不是。
+    func surface(_ surface: any ContentSurface, destinationFor download: DownloadStart) -> URL? {
+        nil
+    }
+
+    func surface(_ surface: any ContentSurface, didUpdate download: DownloadUpdate) {}
+}
+
+// MARK: - 下載的線路型別
+
+/// 引擎回報「有人要下載這個」。
+public struct DownloadStart: Sendable, Equatable {
+    /// `CefDownloadItem::GetId()`。同一次 app 執行期內唯一。
+    public let id: UInt32
+    /// 伺服器建議的檔名（**未消毒**，可能含路徑分隔符）。
+    public let suggestedName: String
+    public let url: URL
+
+    public init(id: UInt32, suggestedName: String, url: URL) {
+        self.id = id
+        self.suggestedName = suggestedName
+        self.url = url
+    }
+}
+
+/// 引擎回報的進度。三個「未知」都是負數（見 `Download` 的說明）。
+public struct DownloadUpdate: Sendable, Equatable {
+    public let id: UInt32
+    /// 引擎**現在**正在寫的路徑。進行中是 `<目的地>.crdownload`，完成後才會
+    /// 變成目的地本身 —— 這是清理殘骸時要知道的事實，不是實作細節。
+    public let currentPath: String
+    public let receivedBytes: Int64
+    public let totalBytes: Int64
+    public let speed: Int64
+    public let isActive: Bool
+    public let isComplete: Bool
+    public let isCanceled: Bool
+
+    public init(id: UInt32,
+                currentPath: String,
+                receivedBytes: Int64,
+                totalBytes: Int64,
+                speed: Int64,
+                isActive: Bool,
+                isComplete: Bool,
+                isCanceled: Bool) {
+        self.id = id
+        self.currentPath = currentPath
+        self.receivedBytes = receivedBytes
+        self.totalBytes = totalBytes
+        self.speed = speed
+        self.isActive = isActive
+        self.isComplete = isComplete
+        self.isCanceled = isCanceled
+    }
+
+    /// 由 CEF 的三個 bool 得出 phase。
+    ///
+    /// **先判斷 canceled／complete，最後才看 active。** 實測（`SCOPE_CEF_TRACE`，
+    /// CEF 156）最後一次更新是 `active=0 complete=1 canceled=0`，所以這個次序
+    /// 在此版本其實等價 —— 保留它是防禦性的：這三個 bool 的組合沒有文件保證，
+    /// 而寫錯的後果是「完成的項目永遠停在 93%」這種看不出原因的錯。
+    public var phaseHint: DownloadPhaseHint {
+        if isCanceled { return .cancelled }
+        if isComplete { return .completed }
+        if isActive { return .inProgress }
+        // 不 active、不 complete、不 canceled：CEF 沒有第四種情況，
+        // 真的見到就當失敗 —— 比永遠停在「下載中」誠實。
+        return .failed
+    }
+}
+
+/// `DownloadUpdate.phaseHint` 的結果。**故意不用 `Browser` 的 `DownloadPhase`**：
+/// Content 不知道 Browser 存在（依賴方向是 Browser → Content）。
+public enum DownloadPhaseHint: Sendable, Equatable {
+    case inProgress, completed, cancelled, failed
 }
 
 /// 引擎接縫。
@@ -94,6 +183,13 @@ public protocol ContentSurface: AnyObject {
     /// 停止搜尋並**清掉高亮**（ESC）。留下黃色 highlight 比不關 find bar 更糟：
     /// 使用者會以為選取還在，按 ⌘C 卻拿到別的東西。
     func stopFinding()
+
+    /// 取消一次下載。
+    ///
+    /// 只管「叫引擎停」，**不負責刪檔** —— 刪檔是決定路徑的那一方（store）
+    /// 的責任，因為只有它知道最終路徑與 `.crdownload` 的名字。
+    /// 兩邊都刪就會有兩份清理邏輯，而其中一份一定會漏。
+    func cancelDownload(id: UInt32)
 }
 
 public extension ContentSurface {
@@ -101,4 +197,5 @@ public extension ContentSurface {
     func focusContent() {}
     func find(_ text: String, forward: Bool, findNext: Bool) {}
     func stopFinding() {}
+    func cancelDownload(id: UInt32) {}
 }

@@ -1,10 +1,14 @@
 #import "ScopeCEF.h"
 #import "ScopeObservation.h"
 
+#include <map>
+#include <string>
+
 #include "include/cef_browser.h"
 #include "include/cef_client.h"
 #include "include/cef_context_menu_handler.h"
 #include "include/cef_display_handler.h"
+#include "include/cef_download_handler.h"
 #include "include/cef_find_handler.h"
 #include "include/cef_focus_handler.h"
 #include "include/cef_life_span_handler.h"
@@ -170,6 +174,20 @@ void HandshakeLog(NSString *line) {
                            count:(NSInteger)count
                      activeMatch:(NSInteger)activeMatchOrdinal
                            final:(BOOL)finalUpdate;
+/// 下載要開始了（`OnBeforeDownload`）。回 nil 代表取消。
+- (NSString *)cefDestinationForDownload:(uint32_t)downloadID
+                          suggestedName:(NSString *)suggestedName
+                                    url:(NSString *)url;
+/// 下載進度（`OnDownloadUpdated`），順便記住取消用的回呼。
+- (void)cefDidUpdateDownload:(uint32_t)downloadID
+                 currentPath:(NSString *)currentPath
+               receivedBytes:(int64_t)receivedBytes
+                  totalBytes:(int64_t)totalBytes
+                       speed:(int64_t)speed
+                    isActive:(BOOL)isActive
+                  isComplete:(BOOL)isComplete
+                  isCanceled:(BOOL)isCanceled
+                    callback:(CefRefPtr<CefDownloadItemCallback>)callback;
 @end
 
 // MARK: - 網路記帳 handler（IO 執行緒）
@@ -298,7 +316,8 @@ class ScopeClient : public CefClient,
                     public CefFocusHandler,
                     public CefRequestHandler,
                     public CefContextMenuHandler,
-                    public CefFindHandler {
+                    public CefFindHandler,
+                    public CefDownloadHandler {
  public:
   explicit ScopeClient(ScopeBrowserView *view) : view_(view) {}
 
@@ -309,6 +328,7 @@ class ScopeClient : public CefClient,
   CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
   CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override { return this; }
   CefRefPtr<CefFindHandler> GetFindHandler() override { return this; }
+  CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return this; }
 
   // --- CefClient ---
 
@@ -694,6 +714,71 @@ class ScopeClient : public CefClient,
                               final:finalUpdate];
   }
 
+  // --- CefDownloadHandler ---
+
+  /// 下載開始之前問路徑。
+  ///
+  /// 兩種「不繼續」的寫法，意義不同，我們選第二種：
+  /// - `return false`：交給 CEF 的預設處理。Alloy 模式下預設就是取消，
+  ///   但**沒有任何回呼**告訴我們它取消了 —— 使用者見到「按了下載但甚麼都沒發生」。
+  /// - `return true` 但**不呼叫** `Continue`：CEF 文件明言這等於取消，
+  ///   而我們自己知道為甚麼（留下了 trace）。
+  bool OnBeforeDownload(CefRefPtr<CefBrowser> browser,
+                        CefRefPtr<CefDownloadItem> download_item,
+                        const CefString &suggested_name,
+                        CefRefPtr<CefBeforeDownloadCallback> callback) override {
+    CEF_REQUIRE_UI_THREAD();
+    if (download_item == nullptr || callback == nullptr) {
+      return true;
+    }
+    NSString *suggested = NSStringFromCef(suggested_name);
+    NSString *url = NSStringFromCef(download_item->GetURL());
+    NSString *destination = [view_ cefDestinationForDownload:download_item->GetId()
+                                                suggestedName:suggested
+                                                          url:url];
+    SCOPETRACE("OnBeforeDownload id=%u name=%s → %s", download_item->GetId(),
+               suggested.UTF8String,
+               destination.length > 0 ? destination.UTF8String : "(拒絕)");
+    if (destination.length == 0) {
+      return true;  // 不呼叫 Continue == 取消（見上面的說明）
+    }
+    callback->Continue(CefString(destination.UTF8String), false);
+    return true;
+  }
+
+  /// 下載進度。
+  ///
+  /// 文件明言這個回呼可能在 `OnBeforeDownload` **之前**就到，所以殼層
+  /// 要能接受「未知的 id」。這裡也順便把 `callback` 交給 view 保管 ——
+  /// 取消只能經它，而它只在回呼裡出現。
+  void OnDownloadUpdated(CefRefPtr<CefBrowser> browser,
+                         CefRefPtr<CefDownloadItem> download_item,
+                         CefRefPtr<CefDownloadItemCallback> callback) override {
+    CEF_REQUIRE_UI_THREAD();
+    if (download_item == nullptr) {
+      return;
+    }
+    const bool active = download_item->IsInProgress();
+    const bool complete = download_item->IsComplete();
+    const bool canceled = download_item->IsCanceled();
+    SCOPETRACE("OnDownloadUpdated id=%u received=%lld total=%lld speed=%lld "
+               "active=%d complete=%d canceled=%d",
+               download_item->GetId(),
+               static_cast<long long>(download_item->GetReceivedBytes()),
+               static_cast<long long>(download_item->GetTotalBytes()),
+               static_cast<long long>(download_item->GetCurrentSpeed()),
+               active ? 1 : 0, complete ? 1 : 0, canceled ? 1 : 0);
+    [view_ cefDidUpdateDownload:download_item->GetId()
+                    currentPath:NSStringFromCef(download_item->GetFullPath())
+                  receivedBytes:download_item->GetReceivedBytes()
+                     totalBytes:download_item->GetTotalBytes()
+                          speed:download_item->GetCurrentSpeed()
+                       isActive:active
+                     isComplete:complete
+                     isCanceled:canceled
+                       callback:callback];
+  }
+
   // 由 view 讀取。CEF 的文件要求關閉之後清空所有引用，見 OnBeforeClose。
   CefRefPtr<CefBrowser> browser_;
 
@@ -719,6 +804,13 @@ class ScopeClient : public CefClient,
   NSString *_pendingURL;
   NSString *_pageTitle;
   NSString *_pageURL;
+
+  /// download id → 取消用的回呼。只在 UI 執行緒讀寫。
+  ///
+  /// 為甚麼要自己保管：`Cancel()` 只能經 `CefDownloadItemCallback`，而它
+  /// 只在 `OnDownloadUpdated` 出現。CEF 文件容許把它留到之後再呼叫
+  /// （那正是「非同步取消」的用法），所以留著是文件支援的做法，不是僥倖。
+  std::map<uint32_t, CefRefPtr<CefDownloadItemCallback>> _downloadCallbacks;
 
   /// 有人在 browser 建立之前就要了焦點。`OnAfterCreated` 之後補做。
   BOOL _pendingFocus;
@@ -1075,6 +1167,66 @@ class ScopeClient : public CefClient,
                       final:finalUpdate];
 }
 
+// MARK: - 下載
+
+- (NSString *)cefDestinationForDownload:(uint32_t)downloadID
+                          suggestedName:(NSString *)suggestedName
+                                    url:(NSString *)url {
+  // 空字串的 suggested_name 真的會出現（`Content-Disposition: attachment`
+  // 而沒有 filename）。給一個看得出是「不知道叫甚麼」的名字，而不是讓
+  // 之後的建檔失敗 —— 失敗發生在下載開始之後，使用者只見到「下載失敗」。
+  NSString *name = suggestedName.length > 0 ? suggestedName : @"download";
+  return [self.delegate scopeBrowser:self
+       destinationForDownloadWithID:downloadID
+                       suggestedName:name
+                                 url:(url.length > 0 ? url : @"")];
+}
+
+- (void)cefDidUpdateDownload:(uint32_t)downloadID
+                 currentPath:(NSString *)currentPath
+               receivedBytes:(int64_t)receivedBytes
+                  totalBytes:(int64_t)totalBytes
+                       speed:(int64_t)speed
+                    isActive:(BOOL)isActive
+                  isComplete:(BOOL)isComplete
+                  isCanceled:(BOOL)isCanceled
+                    callback:(CefRefPtr<CefDownloadItemCallback>)callback {
+  // 只在「還在跑」的時候留住回呼：完成之後留著等於把 CEF 的物件鎖在記憶體裡，
+  // 而下載清單會一直長大。
+  if (callback != nullptr) {
+    if (isActive && !isComplete && !isCanceled) {
+      _downloadCallbacks[downloadID] = callback;
+    } else {
+      _downloadCallbacks.erase(downloadID);
+    }
+  }
+  [self.delegate scopeBrowser:self
+      didUpdateDownloadWithID:downloadID
+                  currentPath:(currentPath.length > 0 ? currentPath : @"")
+                receivedBytes:receivedBytes
+                   totalBytes:totalBytes
+                        speed:speed
+                     isActive:isActive
+                   isComplete:isComplete
+                   isCanceled:isCanceled];
+}
+
+- (void)cancelDownloadWithID:(uint32_t)downloadID {
+  auto it = _downloadCallbacks.find(downloadID);
+  if (it == _downloadCallbacks.end()) {
+    // 已完成或從未收到更新。不是錯誤：使用者可能在最後一刻按了取消。
+    SCOPETRACE("cancelDownload id=%u 沒有回呼（已完成？）", downloadID);
+    return;
+  }
+  // 先搬出來再 erase：erase 可能令它成為最後一個引用，之後就不應該再用它。
+  CefRefPtr<CefDownloadItemCallback> callback = it->second;
+  _downloadCallbacks.erase(it);
+  if (callback != nullptr) {
+    SCOPETRACE("cancelDownload id=%u", downloadID);
+    callback->Cancel();
+  }
+}
+
 // MARK: - 關閉
 
 - (void)closeBrowser {
@@ -1123,6 +1275,10 @@ class ScopeClient : public CefClient,
   }
   _client = nullptr;
   _pendingURL = nil;
+  // 這個 view 的 browser 已經走了，留著下載的回呼只會鎖住 CEF 的物件。
+  // **不取消下載**：Chromium 的下載不屬於任何一個 browser，關掉分頁
+  // 不應該令下載停 —— 那正是「下載比 tab 長命」的意思。
+  _downloadCallbacks.clear();
   [self.delegate scopeBrowserDidClose:keepAlive];
 }
 

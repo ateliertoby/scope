@@ -55,6 +55,11 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     /// （尤其是中文選字到一半的時候）。
     private var focusedTabID: UUID?
 
+    /// 已經見過的 download id。只用來判斷「有新下載」而自動開面板 ——
+    /// 若照「有沒有進行中的下載」去開，使用者關掉面板之後每一次進度更新
+    /// 都會把它彈回來，變成關不掉的視窗。
+    private var seenDownloadIDs: Set<UInt32> = []
+
     /// 診斷用：SCOPE_SOAK_MINUTES / SCOPE_MEM_TEST —— C5：長時間 soak 與記憶體。
     /// 觀察層的資料來源。**唯一擁有者**：面板與診斷共用同一個排空，
     /// 否則兩邊會互相搶事件（排空是消費性的，搶輸那邊永遠顯示 0）。
@@ -159,6 +164,25 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
             guard let self, id == self.store.activeID else { return }
             self.refreshFindBar()
             self.activateFirstMatchIfNeeded()
+        }
+
+        // 下載。三個回呼都是「使用者按了」→ 交給 store 做決定；
+        // 這一層只負責開 Finder／開關面板。
+        rootView.downloadsStore.onCancel = { [weak self] id in
+            self?.store.cancelDownload(id: id)
+        }
+        rootView.downloadsStore.onReveal = { [weak self] id in
+            guard let self, let item = self.store.downloads.item(id: id) else { return }
+            self.revealDownload(item)
+        }
+        rootView.downloadsStore.onClearFinished = { [weak self] in
+            self?.store.downloads.clearFinished()
+        }
+        rootView.downloadsStore.onClose = { [weak self] in
+            self?.rootView.setDownloadsPanelVisible(false)
+        }
+        store.downloads.onChange = { [weak self] in
+            self?.downloadsChanged()
         }
 
         commands = BrowserCommands(
@@ -460,6 +484,41 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     /// 診斷用：目前分頁的內容層。焦點測試要比對 first responder 是否在它裡面。
     var debugActiveSurface: (any ContentSurface)? { store.activeTab?.surface }
     var debugActiveIndex: Int? { store.tabs.firstIndex(where: { $0.id == store.activeID }) }
+
+    // MARK: - 下載（⌥⌘L）
+
+    @objc func toggleDownloadsPanel(_ sender: Any?) {
+        rootView.setDownloadsPanelVisible(!rootView.isDownloadsPanelVisible)
+    }
+
+    /// 下載清單有任何變動（開始、進度、完成、取消）。
+    private func downloadsChanged() {
+        let items = store.downloads.items
+        rootView.downloadsStore.apply(items)
+
+        let ids = Set(items.map(\.id))
+        if !ids.subtracting(seenDownloadIDs).isEmpty {
+            rootView.setDownloadsPanelVisible(true)
+        }
+        seenDownloadIDs = ids
+    }
+
+    /// 在 Finder 顯示。已結束但檔案不存在（取消／失敗）就開資料夾 ——
+    /// 一個按下去完全沒有反應的按鈕，比一個「開了資料夾但檔案不在」更難理解。
+    private func revealDownload(_ item: Download) {
+        if FileManager.default.fileExists(atPath: item.destination) {
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.destination)])
+        } else {
+            NSWorkspace.shared.open(store.downloads.directory)
+        }
+    }
+
+    /// 診斷用：不必真的按 ⌥⌘L。
+    var debugDownloads: [Download] { store.downloads.items }
+    var debugDownloadsDirectory: URL { store.downloads.directory }
+    var debugDownloadsPanelVisible: Bool { rootView.isDownloadsPanelVisible }
+    func debugToggleDownloadsPanel() { toggleDownloadsPanel(nil) }
+    func debugCancelDownload(id: UInt32) { store.cancelDownload(id: id) }
 
     // MARK: - 頁內搜尋（⌘F）
 

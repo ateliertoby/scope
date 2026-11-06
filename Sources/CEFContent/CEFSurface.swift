@@ -149,6 +149,13 @@ public final class CEFSurface: NSObject, ContentSurface {
         browserView.stopFinding(withSelectionCleared: true)
     }
 
+    /// 取消下載。真正的清理（刪半個檔案）在 store 那邊 ——
+    /// 這一層只負責叫引擎停。
+    public func cancelDownload(id: UInt32) {
+        guard !isClosed else { return }
+        browserView.cancelDownload(withID: id)
+    }
+
     public func close() {
         guard !isClosed else { return }
         isClosed = true
@@ -335,6 +342,53 @@ extension CEFSurface: ScopeBrowserViewDelegate {
         return MainActor.assumeIsolated {
             delegate?.surface(self, requestOpenNewTab: target, foreground: foreground)
             return true
+        }
+    }
+
+    // MARK: - C3：下載
+
+    /// 引擎問「這次下載存去哪裡」。回 `nil` 代表取消。
+    ///
+    /// 兩個 `.mm` 已經在這一層之前把空字串補成 `download`，所以這裡只需要
+    /// 處理「網址解析不了」與「殼層拒絕」兩種。
+    public nonisolated func scopeBrowser(_ view: ScopeBrowserView,
+                                         destinationForDownloadWithID id: UInt32,
+                                         suggestedName: String,
+                                         url: String) -> String? {
+        guard let target = URL(string: url) else {
+            // 沒有網址就沒有東西可下載。留一行痕跡，不要靜默。
+            NSLog("[scope] 下載的網址無法解析：%@", url)
+            return nil
+        }
+        return MainActor.assumeIsolated {
+            let start = DownloadStart(id: id, suggestedName: suggestedName, url: target)
+            guard let destination = delegate?.surface(self, destinationFor: start) else {
+                return nil
+            }
+            return destination.path
+        }
+    }
+
+    /// 引擎回報進度。數字原樣搬過去，**不在這裡判斷「完成與否」** ——
+    /// 那三個 bool 的優先次序（完成先於 active）屬於 `DownloadUpdate`。
+    public nonisolated func scopeBrowser(_ view: ScopeBrowserView,
+                                         didUpdateDownloadWithID id: UInt32,
+                                         currentPath: String,
+                                         receivedBytes: Int64,
+                                         totalBytes: Int64,
+                                         speed: Int64,
+                                         isActive: Bool,
+                                         isComplete: Bool,
+                                         isCanceled: Bool) {
+        MainActor.assumeIsolated {
+            delegate?.surface(self, didUpdate: DownloadUpdate(id: id,
+                                                             currentPath: currentPath,
+                                                             receivedBytes: receivedBytes,
+                                                             totalBytes: totalBytes,
+                                                             speed: speed,
+                                                             isActive: isActive,
+                                                             isComplete: isComplete,
+                                                             isCanceled: isCanceled))
         }
     }
 

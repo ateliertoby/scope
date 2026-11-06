@@ -65,6 +65,10 @@ enum MainMenu {
         menu.addItem(named("重開已關閉的分頁", #selector(BrowserWindowController.reopenClosedTab(_:)), "t", [.command, .shift]))
         menu.addItem(.separator())
         menu.addItem(named("匯出用量報告…", #selector(BrowserWindowController.exportReport(_:)), "s", [.command, .shift]))
+        menu.addItem(.separator())
+        // ⌥⌘L 跟 Safari 一樣。刻意不用 ⌘⇧J（Chrome 的「下載」是 ⌘⇧J 之外的
+        // 位置其實是 DevTools）—— 學一半的快捷鍵比沒有更難記。
+        menu.addItem(named("下載項目", #selector(BrowserWindowController.toggleDownloadsPanel(_:)), "l", [.command, .option]))
 
         item.submenu = menu
         return item
