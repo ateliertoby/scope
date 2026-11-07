@@ -78,6 +78,18 @@ public final class TabStore {
         return tab
     }
 
+    /// 改掉一個分頁的網址。只給「外部開啟網址時換掉唯一空白分頁」用。
+    ///
+    /// 為甚麼不是讓殼層直接寫 `tab.url`：tab strip 是由 `onChange` 觸發重畫的，
+    /// 直接改值不會發通知，症狀是「頁面已經是新網址，分頁上仍然寫 about:blank」——
+    /// 而且重新整理一次就會好，看起來像隨機的顯示問題。
+    public func setURL(_ url: URL, for id: UUID) {
+        guard let tab = tabs.first(where: { $0.id == id }) else { return }
+        tab.url = url
+        tab.title = TabModel.defaultTitle(for: url)
+        notify()
+    }
+
     /// 由會話快照建立分頁。surface 由呼叫者提供 —— 只有殼層知道
     /// 「這一個要真的載入、那一個先休眠」。
     ///

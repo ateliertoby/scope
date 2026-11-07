@@ -606,6 +606,45 @@ PY
     SCOPE_SESSION_QUIT=1 "$APP" > "$clean_log" 2>&1
   expect_contains "會話：正常退出之後仍然恢復 5 個" "$clean_log" "PASS  分頁數 5（現在 5）"
   expect_contains "會話：正常退出恢復結論" "$clean_log" "結果：PASS"
+
+  # --- 2n. 系統開啟網址（M1.5 C5）----------------------------------------
+  #
+  # 兩層，缺一不可：
+  #   1. 模擬（SCOPE_OPENURL_TEST）：決策與接線（換掉空白分頁／開新分頁／
+  #      忽略 javascript:／去重）。快、決定性，不需要外部程式配合。
+  #   2. 真實（browser-test.sh）：真的 `open -a` → Apple Event → 分頁，
+  #      再由外殼讀 sqlite 核對。這是唯一驗得到「Info.plist 的 scheme 宣告
+  #      對不對、NSAppleEventManager 有沒有登記」的地方 —— 模擬測試永遠
+  #      驗不到那兩件事，而那兩件事正是「預設瀏覽器」的全部。
+  #
+  # browser-test.sh 會暫時移走使用者的會話資料庫（trap EXIT 一定還原），
+  # 也會重新登記 LaunchServices。
+  local openurl_log="$OUT/openurl.log"
+  rm -f "$openurl_log"
+  kill_scope
+  SCOPE_OPENURL_TEST=4 SCOPE_OPENURL_QUIT=1 "$APP" > "$openurl_log" 2>&1
+  expect_contains "開網址：空白分頁被換掉" "$openurl_log" "PASS  唯一的空白分頁被換掉，沒有變成兩個"
+  expect_contains "開網址：沒有留下 about:blank" "$openurl_log" "PASS  沒有留下 about:blank"
+  expect_contains "開網址：第二個開新分頁" "$openurl_log" "PASS  第二個網址開新分頁"
+  expect_contains "開網址：第一個沒有被覆蓋" "$openurl_log" "PASS  第一個分頁沒有被覆蓋"
+  expect_contains "開網址：一次兩個只第一個取焦點" "$openurl_log" "PASS  只有第一個取得焦點"
+  expect_contains "開網址：javascript: 被忽略" "$openurl_log" "PASS  javascript: 被忽略，沒有開分頁"
+  expect_contains "開網址：重複網址只開一個" "$openurl_log" "PASS  重複的網址只開一個分頁"
+  expect_contains "開網址：診斷結論" "$openurl_log" "結果：PASS"
+
+  local browser_log="$OUT/browser-test.log"
+  rm -f "$browser_log"
+  kill_scope
+  if "$ROOT/scripts/browser-test.sh" > "$browser_log" 2>&1; then
+    pass "開網址：真實 Apple Event 全部通過"
+  else
+    fail "開網址：browser-test.sh 失敗（見 ${browser_log}）"
+    tail -12 "$browser_log" | sed 's/^/    /'
+  fi
+  expect_contains "開網址：冷啟動只有一個分頁" "$browser_log" "PASS  只有一個分頁（沒有先開一個空白頁）"
+  expect_contains "開網址：暖啟動開新分頁" "$browser_log" "PASS  多了一個分頁"
+  expect_contains "開網址：系統列為 http 處理程式" "$browser_log" "PASS  系統把 Scope 列為 http 的處理程式"
+  expect_contains "開網址：總判定" "$browser_log" "總判定：PASS"
 }
 
 

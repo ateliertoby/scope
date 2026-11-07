@@ -307,7 +307,7 @@ struct LongTaskSample {
 - [ ] 拖放：URL 拖入、tab 拖出成新 window、圖片／檔案拖入 web view
 - [x] 原生 find bar（⌘F）—— Chromium 有自己一套，UI 用我們的，行為委派給它（M1.5 C2：`n/m` 逐 tab、ESC 清高亮；見 M1.5 §8 C2）
 - [x] 下載：`CefDownloadHandler` + 原生進度 UI（決策見 §8.4；M1.5 C3：同名 ` (1)`、取消後無殘骸、下載期間主執行緒最大停頓 57–65ms）
-- [ ] 系統預設瀏覽器註冊（`CFBundleURLTypes` + `LSHandlerRank`）
+- [x] 系統預設瀏覽器註冊（`CFBundleURLTypes` + `LSHandlerRank`）—— M1.5 C5：系統把 Scope 列為 http／https 的處理程式；**冇自動改使用者的預設瀏覽器**（見 §8.7）
 - [x] 狀態恢復（自管 session，M1.5 C4：SQLite `session.db`、只載入 active tab、其餘 hibernated；見 §8.2）
 
 ### T2（M3 之後）
@@ -426,6 +426,24 @@ struct LongTaskSample {
 
 ---
 
+### 8.7 系統開啟網址（預設瀏覽器）
+
+- `Info.plist` 宣告 `http`／`https`（`LSHandlerRank = Default`）與 `public.html`（`Alternate`）。
+  **只宣告、不搶**：`LSHandlerRank` 影響的是候選排序，不是「自動變成預設」。
+  改使用者的預設瀏覽器是使用者的決定，程式不會代做。
+- 兩條入口，都交給同一個 `OpenURLRouter`：
+  - `GURL`（`open -a Scope <url>`、其他 app 的「用 Scope 開啟」）→ `NSAppleEventManager` 的 handler
+  - `odoc`（Finder 雙擊 `.html`）→ `application(_:open:)`
+- 決策是純函數（`OpenURLPolicy`）：**唯一一個未動過的 `about:blank` 分頁會被換掉**，
+  其餘一律開新分頁；`javascript:`／`data:` 之類不接。
+- 冷啟動時 `GURL` 會在視窗出現之後約 **34ms** 才到（實測），所以「先建空白分頁、
+  再換掉」這一步是不可避免的 —— 但**不會留下第二個分頁**，也不會多一次網絡載入
+  （被換掉的是本機 `newtab.html`）。
+- 未簽名的 app 不會被 LaunchServices 自動重讀 `Info.plist`，所以 `build-app.sh --register`
+  要跑 `lsregister -f`；否則「宣告了但系統見不到」，而 `plutil` 看起來一切正常。
+- 這一節沒有做的：`mailto:` 等外部 scheme 的轉交、`LSHandlerRank` 在簽名 app 下的行為差異
+  （ad-hoc 簽名足以被列為候選，M5 簽名之後要再驗一次）。
+
 ## 9. 符號與 trace 環境（G4）
 
 ### 9.1 兩個 build 並存
@@ -497,6 +515,8 @@ struct LongTaskSample {
 
 1. **自用 or 產品？** 影響：簽名／公證／自動更新（M5）、Widevine 與 H.264 授權、Chromium 商標合規。**不影響**架構選擇。
 2. **要唔要成為系統預設瀏覽器？** 影響 `Info.plist` 與首次啟動引導，不影響架構。
+   **2026-11-07（M1.5 C5）**：已實作「可以被選為預設」與「接受系統開啟網址」；
+   仍然未決定的是「要不要在首次啟動時主動問使用者」。目前預設瀏覽器維持 Safari。
 3. **多 profile 是否 v1 需要？** 目前假設單 profile。
 4. **垂直 tab 是否核心？（** 若係，tab strip 的資料結構由第一日就要支援排序持久化。）
 5. **現有已寫的部分要唔要併入？** 如果已有的程式碼在某個 stack 上，需要一次「留或棄」的評估，唔好兩邊同時維護。

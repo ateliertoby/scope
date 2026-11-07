@@ -105,6 +105,10 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         window.makeFirstResponder(rootView)
         wire()
         restoreSession()
+        // 冷啟動帶網址時，Apple Event 可能在視窗存在之前就到了（排在 router）。
+        // 在這裡才接手，是因為上面的 `restoreSession()` 已經決定好「有沒有一個
+        // 未動過的空白分頁可以換掉」。
+        attachOpenURLs()
         // 恢復之後才開始追蹤：之前每一次 `restore` 的變更通知都會排一次寫入，
         // 而那個時候的清單還是恢復到一半的。
         session.startTracking()
@@ -988,6 +992,44 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     func openNewTab(url: URL) {
         let tab = store.newTab(url: url)
         tab.surface.load(url)
+    }
+
+    // MARK: - 系統開啟網址（C5）
+
+    /// 視窗接手「系統送來的網址」。回傳積壓在 router 裡、視窗出現之前就收到的
+    /// 那一批（冷啟動）。
+    private func attachOpenURLs() {
+        let queued = OpenURLRouter.shared.attach { [weak self] urls in
+            self?.open(urls: urls)
+        }
+        guard !queued.isEmpty else { return }
+        NSLog("[scope] 冷啟動：視窗出現之前已收到 %d 個網址", queued.count)
+        open(urls: queued)
+    }
+
+    /// 把一批外部網址變成動作（換掉空白分頁／開新分頁／忽略）。
+    ///
+    /// 判斷全部交給 `OpenURLPolicy`（純函數、有單元測試）；這裡只負責動手。
+    /// 分開的理由是「要不要重用空白分頁」出錯的話，症狀很貴：使用者正在看的
+    /// 那一頁被覆蓋掉，而且沒有 undo。
+    func open(urls: [URL]) {
+        let tabs = store.tabs.map { OpenURLTabState(url: $0.url, isActive: $0.id == store.activeID) }
+        for decision in OpenURLPolicy.decide(urls: urls, tabs: tabs) {
+            switch decision {
+            case .ignore(let url):
+                NSLog("[scope] 不處理這個網址（scheme 不在白名單）：%@", url.absoluteString)
+            case .reuseOnlyTab(let url):
+                guard let tab = store.tabs.first else { continue }
+                NSLog("[scope] 唯一的空白分頁換成：%@", url.absoluteString)
+                store.setURL(url, for: tab.id)
+                tab.surface.load(url)
+            case .newTab(let url, let foreground):
+                NSLog("[scope] 開新分頁（%@）：%@",
+                      foreground ? "前景" : "背景", url.absoluteString)
+                let tab = store.newTab(url: url, select: foreground)
+                tab.surface.load(url)
+            }
+        }
     }
 
     /// 會話資料庫的位置。

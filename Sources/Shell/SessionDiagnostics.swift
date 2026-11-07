@@ -287,9 +287,16 @@ enum SessionDiagnostics {
         check(controller.debugSessionSchemaVersion == SessionStore.schemaVersion,
               "schema 版本是 \(SessionStore.schemaVersion)（現在 \(controller.debugSessionSchemaVersion.map(String.init) ?? "nil")）")
 
+        // 由**已知狀態**開始：先關掉全部分頁，再開 4 個。
+        //
+        // 第一版假設「啟動時剛好有 1 個分頁」，於是開了 4 個就等於 5。但 2m
+        // 這一段是開著會話的（`SCOPE_SESSION_OFF=0`）：使用者的資料庫裡有幾個
+        // 分頁，啟動就有幾個 —— 實際遇到 5 個，於是總數變成 9，四條斷言一起紅。
+        // 這與 C4 種子那一次（`SEED-READY count=6`）是同一個病：假設了啟動狀態。
+        controller.debugCloseAllTabs()
         let base = Bundle.main.url(forResource: "selftest", withExtension: "html")
             ?? URL(fileURLWithPath: "/tmp/scope-session-test.html")
-        let urls = (0..<4).map { URL(string: base.absoluteString + "?roundtrip=\($0)")! }
+        let urls = (0..<5).map { URL(string: base.absoluteString + "?roundtrip=\($0)")! }
         controller.debugOpenTabs(urls: urls)
 
         poll(until: { controller.debugTabs.count == 5 }) {

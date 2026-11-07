@@ -25,6 +25,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         StartupTrace.mark(.windowVisible)
     }
 
+    /// 系統要我們開啟一些網址或檔案：`open -a Scope <url>`、雙擊 `.html`、
+    /// 其他 app 的「用 Scope 開啟」。**這是唯一一條入口。**
+    ///
+    /// 為甚麼不是 `NSAppleEventManager` 的 `GURL`：第一版兩條都寫了（計劃
+    /// 也是這樣寫），但量到 GURL handler 一次都沒有被呼叫（計數 = 0，而
+    /// 分頁照樣開對）。`open -a` 送的是 LaunchServices 的「open URLs」事件，
+    /// AppKit 直接轉成這個方法；`GURL` 是 URL scheme（`mailto:` 那類）走的
+    /// 路，而我們沒有宣告任何自訂 scheme。
+    ///
+    /// 留著那條死路徑的代價不是幾行碼：它會令人以為「handler 壞了」是一個
+    /// 可能的故障點，於是花時間查一個不存在的原因。
+    ///
+    /// 暖啟動時這個方法會在 app 已運行時被呼叫；冷啟動時它會在
+    /// `applicationDidFinishLaunching` 之後約 34ms 才來（實測）—— 兩種都交給
+    /// router，由 `OpenURLPolicy` 決定是換掉空白分頁還是開新分頁。
+    func application(_ application: NSApplication, open urls: [URL]) {
+        NSLog("[scope] 系統開啟 %d 個檔案／網址：%@",
+              urls.count, urls.map(\.absoluteString).joined(separator: ", "))
+        OpenURLRouter.shared.deliverFromSystem(urls)
+    }
+
     /// 正常退出（⌘Q）之前把會話寫下來，並標記 `clean_exit = 1`。
     ///
     /// 用 `applicationWillTerminate` 而不是 `NSWindow.windowWillClose`：

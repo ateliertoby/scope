@@ -24,6 +24,46 @@
 	<string>14.0</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.productivity</string>
+	<!-- C5：宣告自己是一個瀏覽器。
+	     `CFBundleURLTypes` 是「系統設定 → 桌面與 Dock → 預設網頁瀏覽器」清單
+	     看得到我們的**必要條件**（沒有它，系統連問都不會問）。
+	     `LSHandlerRank` 只影響「候選排序」，不影響能不能被選；
+	     `Default` 是「我可以當預設」，不是「我自動搶過來」。 -->
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>CFBundleURLName</key>
+			<string>app.scope.browser.url</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>http</string>
+				<string>https</string>
+			</array>
+			<key>LSHandlerRank</key>
+			<string>Default</string>
+		</dict>
+	</array>
+	<!-- 雙擊 .html／.xhtml 的宣告。`LSHandlerRank` 用 `Alternate`：
+	     使用者本來就有預設瀏覽器，不應該因為裝了 Scope 就令 .html 的
+	     預設開啟方式被搶走。 -->
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>HTML Document</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.html</string>
+				<string>public.xhtml</string>
+			</array>
+		</dict>
+	</array>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>NSHighResolutionCapable</key>

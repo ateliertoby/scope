@@ -1,8 +1,12 @@
 #!/bin/bash
 # 組出可執行的 Scope.app（M1：含 CEF）。
-# 用法： ./scripts/build-app.sh [debug|release]
+# 用法： ./scripts/build-app.sh [debug|release] [--register]
 # 說明： 不需要 Xcode、不需要 CMake，只用 Command Line Tools。
 #        --disable-sandbox 在一般 terminal 無害，在受限環境（例如 CI 沙箱）則必需。
+#        --register 在簽名之後向 LaunchServices 登記（`lsregister -f`）。
+#        未簽名的 app 改版之後系統不一定會自動重讀 Info.plist，而 C5 的
+#        「預設瀏覽器」與「雙擊 .html」全靠那份宣告 —— 不登記就會出現
+#        「明明寫了 CFBundleURLTypes，系統仍然見不到 Scope」。
 #
 # 一個 .app 裡面有五個 bundle：主 app + 四個 CEF helper。簽名必須由內而外
 # （helper → framework → 主 app），順序錯了 codesign 會留下無效的 seal，
@@ -10,7 +14,19 @@
 
 set -euo pipefail
 
-CONFIG="${1:-debug}"
+CONFIG="debug"
+REGISTER=0
+for arg in "$@"; do
+  case "$arg" in
+    --register) REGISTER=1 ;;
+    debug|release) CONFIG="$arg" ;;
+    *)
+      echo "error: 未知參數 $arg（用法：build-app.sh [debug|release] [--register]）" >&2
+      exit 1
+      ;;
+  esac
+done
+
 NAME="Scope"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP="$ROOT/build/${NAME}.app"
@@ -166,6 +182,22 @@ codesign --force --sign - "$APP" 2>/dev/null
 if ! codesign --verify --deep --strict "$APP" 2>/dev/null; then
   echo "warning: codesign --verify 未通過，列出細節：" >&2
   codesign --verify --deep --strict --verbose=2 "$APP" || true
+fi
+
+# ---------------------------------------------------------------- 登記
+# 為甚麼需要手動做：LaunchServices 會快取每一個 app 的 Info.plist。改版之後
+# 它不一定會重讀（尤其是同一個路徑、同一個 bundle id），於是「宣告了 http/https
+# 但系統見不到」—— 而那個狀態用 `plutil` 看永遠是對的。
+if [[ "$REGISTER" == "1" ]]; then
+  echo "==> 向 LaunchServices 登記"
+  LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+  if [[ -x "$LSREGISTER" ]]; then
+    "$LSREGISTER" -f "$APP"
+    echo "    已登記：${APP}"
+    echo "    查詢：swift scripts/ls-handlers.swift http"
+  else
+    echo "warning: 找不到 lsregister，跳過登記（預設瀏覽器那一項會看不到 Scope）" >&2
+  fi
 fi
 
 # ---------------------------------------------------------------- 報告
