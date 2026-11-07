@@ -939,14 +939,30 @@ class ScopeClient : public CefClient,
 
 /// 拆掉 CEF 掛在我們身上的子視圖，這是「view/view 階層 tear-down」的那一步。
 ///
-/// 不可以直接在 `DoClose` 裡面拆：那時 CEF 正在用那個視圖。排到下一輪 run loop。
+/// 不可以直接在 `DoClose` 裡面拆：那時 CEF 正在用那個視圖。要排到下一輪 run loop。
+///
+/// **用 `CFRunLoopPerformBlock` 而不是 `dispatch_async(main queue)`。**
+/// 實測（`SCOPE_CLOSE_TAB_AFTER`，8 次）：排入主隊列的 block 有時永遠不會執行，
+/// 於是 `OnBeforeClose` 不來、分頁停在半關閉狀態。修前 pre-C5 的版本一樣會發生
+/// （0/2/2/2/1 次），所以不是後來的改動造成的 —— 這是這一條路徑本身的問題。
+///
+/// 原因：我們的訊息泵是 `CefRunMessageLoop()`，不是 `NSApp.run()`。CEF 自己跑
+/// run loop 的時候，主 dispatch queue 的抽水時機沒有保證；而
+/// `CFRunLoopPerformBlock` 直接把 block 掛在 run loop 的下一次迭代，
+/// 不經過 dispatch 的抽水，`CFRunLoopWakeUp` 則保證它不會等在那裡。
+///
+/// 這一段錯的代價很隱蔽：畫面看起來正常（分頁已經從 tab strip 消失），
+/// 但 CEF 那邊的 browser 沒有關完，而 `SCOPE_CLOSE_TAB_AFTER` 只會在
+/// **隨機幾次** 裡紅一條 —— 正是最容易被當成「偶然」而忽略的那種。
 - (void)scheduleViewTeardown {
-  dispatch_async(dispatch_get_main_queue(), ^{
+  CFRunLoopRef runLoop = CFRunLoopGetMain();
+  CFRunLoopPerformBlock(runLoop, kCFRunLoopCommonModes, ^{
     SCOPETRACE("拆掉 CEF 的子視圖（%lu 個）", (unsigned long)self.subviews.count);
     for (NSView *child in [self.subviews copy]) {
       [child removeFromSuperview];
     }
   });
+  CFRunLoopWakeUp(runLoop);
 }
 
 - (void)cefDidCreateBrowser {
