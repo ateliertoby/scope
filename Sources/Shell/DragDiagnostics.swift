@@ -62,8 +62,8 @@ enum DragDiagnostics {
     /// 一個輸入框鋪滿整頁的頁面。放手點在視圖中心，就一定在 input 上 ——
     /// 否則「拖到頁面」與「拖到 input」會分不清，而兩者的行為不同。
     ///
-    /// 驗收靠頁面自己講：`change` 之後把檔名寫進 `document.title`。
-    /// 我們沒有 JS bridge，也不假裝讀得到 `input.files`。
+    /// 驗收靠兩條路：`change` 之後把檔名寫進 `document.title`（頁面自己講的），
+    /// 以及 `debugProbe` 直接讀 `input.files`（真相）。
     private static func tempDropPage() -> URL {
         let url = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("scope-drag-drop.html")
@@ -401,13 +401,29 @@ enum DragDiagnostics {
                     check(false, "檔案：找得到 active 分頁")
                     return finish()
                 }
-                // 頁面的 `change` handler 把檔名寫進 `document.title`。
-                // 標題是唯一一條「頁面自己說出來」的訊號：我們沒有 JS bridge，
-                // 也不假裝讀得到 input 的 value。
+                // 兩條證據，分別代表「頁面有反應」與「DOM 真的有檔案」：
+                //
+                // 1. 頁面的 `change` handler 把檔名寫進 `document.title` ——
+                //    這是頁面自己說出來的（經 CEF 的 `didChangeTitle`）。
+                // 2. `debugProbe` 直接讀 `input.files` —— 這是真相。
+                //    只有 1 會把「頁面自己印了一句話」當成「檔案到了」；
+                //    只有 2 就看不到**事件真的觸發了**。兩者都要。
                 let expected = "DROP-OK \(dropFile.lastPathComponent)"
                 check(tab.title == expected,
                       "檔案：頁面的 file input 收到檔案（標題現在「\(tab.title)」，期望「\(expected)」）")
-                stepLastTab()
+
+                guard let surface = controller.debugActiveCEFSurface else {
+                    check(false, "檔案：目前分頁有 CEF surface")
+                    return stepLastTab()
+                }
+                let expression = "(() => { const f = document.getElementById('f');"
+                    + " return (f && f.files.length) ? f.files[0].name : 'NONE'; })()"
+                surface.debugProbe(expression) { result in
+                    let name = result.trimmingCharacters(in: .whitespacesAndNewlines)
+                    check(name == dropFile.lastPathComponent,
+                          "檔案：DOM 裡 input.files[0].name 就是那個檔案（現在「\(name)」）")
+                    stepLastTab()
+                }
             }
         }
     }
