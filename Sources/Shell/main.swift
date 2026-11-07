@@ -99,6 +99,9 @@ func boot() {
     // 診斷用：SCOPE_OPENURL_TEST / OPENURL_WARM_TEST —— C5：系統開啟網址。
     OpenURLDiagnostics.scheduleIfRequested()
 
+    // 診斷用：SCOPE_DRAG_TEST=N —— C6：拖放（檔案／網址／tab 拖出）。
+    DragDiagnostics.scheduleIfRequested()
+
     // 診斷用：SCOPE_DUMP_CEF_AFTER=N 之後，用 GetText / PrintToPDF 驗證真的 render 了。
     CEFDiagnostics.scheduleIfRequested()
 

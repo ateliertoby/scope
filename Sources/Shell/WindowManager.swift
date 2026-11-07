@@ -1,0 +1,120 @@
+import AppKit
+import Browser
+
+/// 所有瀏覽視窗的擁有者。
+///
+/// 為甚麼需要它：到 C5 為止整個 app 只有一個視窗，`AppDelegate` 拿一個
+/// `BrowserWindowController` 就夠了。C6 的「tab 拖出成新視窗」令「有幾個
+/// 視窗」變成執行期的問題，而 `NSWindow` **不持有**它的 window controller
+/// （`window.windowController` 是 unowned 語義）—— 只把 controller 放在
+/// 區域變數裡，視窗一顯示 controller 就被釋放，症狀是「新視窗閃一下就消失」。
+/// 所以一定要有人長期持有它們。
+///
+/// 兩個角色不可以混淆：
+/// - **primary**：負責會話持久化（讀寫 `session.db`）。只有它一條。
+/// - **secondary**：拖出來的新視窗，**不碰會話資料庫**。
+///
+/// 為甚麼 secondary 不寫會話：C4 的 schema 沒有「視窗」這一維（一張
+/// `session_tabs` 表，`is_active` 只有一個）。兩個視窗都寫的話，最後寫的
+/// 那個會把另一個的分頁清單蓋掉 —— 使用者下次啟動會少一批分頁，而且
+/// 完全看不出原因。多視窗的會話要加 `window_id` 欄，那是 M1.5 之後的事。
+@MainActor
+final class WindowManager {
+
+    static let shared = WindowManager()
+
+    private var controllers: [BrowserWindowController] = []
+    private weak var primary: BrowserWindowController?
+    private var observers: [ObjectIdentifier: NSObjectProtocol] = [:]
+
+    private init() {}
+
+    // MARK: - 註冊
+
+    func registerPrimary(_ controller: BrowserWindowController) {
+        primary = controller
+        controllers.append(controller)
+    }
+
+    var primaryController: BrowserWindowController? { primary }
+
+    /// 所有**可見**視窗的 frame（螢幕座標）。
+    ///
+    /// 要包含所有視窗，不是只有來源那一個：否則「由 A 視窗拖到 B 視窗」
+    /// 會被當成「拖到沒有東西的地方」，於是開出第三個視窗。
+    var windowFrames: [CGRect] {
+        controllers.compactMap { $0.window }.filter(\.isVisible).map(\.frame)
+    }
+
+    var windowCount: Int {
+        controllers.filter { $0.window?.isVisible == true }.count
+    }
+
+    // MARK: - 新視窗
+
+    /// 開一個**不是** primary 的視窗，載入 `url`，放在 `point` 附近。
+    @discardableResult
+    func openInNewWindow(url: URL, near point: NSPoint?) -> BrowserWindowController {
+        let controller = BrowserWindowController(mode: .secondary)
+        controllers.append(controller)
+        observeClose(of: controller)
+        controller.showWindow(nil)
+        if let point {
+            place(controller.window, near: point)
+        }
+        controller.openNewTab(url: url)
+        controller.window?.makeKeyAndOrderFront(nil)
+        return controller
+    }
+
+    /// 把視窗放在放手的位置附近（置中，再夾進螢幕的可視範圍）。
+    private func place(_ window: NSWindow?, near point: NSPoint) {
+        guard let window else { return }
+        let size = window.frame.size
+        var origin = NSPoint(x: point.x - size.width / 2, y: point.y - size.height / 2)
+        let screen = NSScreen.screens.first { $0.frame.contains(point) } ?? NSScreen.main
+        if let visible = screen?.visibleFrame {
+            origin.x = min(max(origin.x, visible.minX), max(visible.maxX - size.width, visible.minX))
+            origin.y = min(max(origin.y, visible.minY), max(visible.maxY - size.height, visible.minY))
+        }
+        window.setFrameOrigin(origin)
+    }
+
+    /// secondary 視窗關掉之後就放掉 controller —— 否則拖幾次就留下幾個
+    /// 看不見但活著的視窗（連同它們的 renderer 與觀測取樣）。
+    private func observeClose(of controller: BrowserWindowController) {
+        guard let window = controller.window else { return }
+        let key = ObjectIdentifier(controller)
+        observers[key] = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: window,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.controllers.removeAll { $0 === controller }
+                if let observer = self.observers.removeValue(forKey: key) {
+                    NotificationCenter.default.removeObserver(observer)
+                }
+            }
+        }
+    }
+
+    // MARK: - 生命週期
+
+    /// ⌘Q 之前寫最後一次會話。**只有 primary** 有東西要寫。
+    func prepareForTermination() {
+        primary?.prepareForTermination()
+    }
+
+    /// Dock 圖示被按（或 reopen）時：主視窗不見了就弄回來。
+    ///
+    /// 主視窗可能在「把最後一個分頁拖出去」時被關掉（那時 primary 的
+    /// controller 仍然活著，只是沒有視窗），所以要開一個新分頁再顯示。
+    var hasVisibleWindow: Bool { windowCount > 0 }
+
+    func showPrimary() {
+        guard let primary else { return }
+        primary.ensureVisible()
+    }
+}

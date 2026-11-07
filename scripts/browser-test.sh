@@ -54,7 +54,18 @@ fi
 # ---------------------------------------------------------------- 隔離與善後
 kill_scope() {
   pkill -9 -f "build/Scope.app/Contents/MacOS/Scope" 2>/dev/null || true
-  sleep 0.8
+  # 等它真的消失，不要用固定 sleep。
+  #
+  # 固定 sleep 0.8 在回歸裡（機器剛跑完十幾段 CEF）有時不夠：舊進程還在，
+  # 下一句 `open -a` 就只是把 URL 交給**那個舊實例**。如果那個實例是回歸
+  # 用 `SCOPE_SESSION_OFF=1` 直接開的，它永遠不會寫會話資料庫 ——
+  # 症狀是「等不到會話資料庫（app 沒有起來？）」，而 app 其實活著
+  # （第 6 節的 Apple Event 照樣收到）。2026-11-07 就是這樣紅了 8 條。
+  local i=0
+  while pgrep -f "build/Scope.app/Contents/MacOS/Scope" > /dev/null 2>&1 && [ "$i" -lt 50 ]; do
+    sleep 0.2
+    i=$((i + 1))
+  done
   # kill -9 一定會留下 SingletonLock，下一次 CefInitialize 會靜靜失敗，
   # 而症狀是「app 開了但沒有視窗」。搬走而不是刪（見上面 STASH 的說明）。
   local name
@@ -186,6 +197,16 @@ echo "== 3. 冷啟動（app 未開）帶網址 =="
 kill_scope
 stash_session
 
+# 前提：真的沒有舊實例在跑。
+#
+# 沒有這一行，「等不到會話資料庫」會指向錯的方向（以為 app 起不來），
+# 而實際上是「open -a 把 URL 交給了另一個沒有寫入權限的舊實例」。
+if pgrep -f "build/Scope.app/Contents/MacOS/Scope" > /dev/null 2>&1; then
+  fail "前提：冷啟動之前沒有殘留的 Scope 進程（現在 $(pgrep -f 'build/Scope.app/Contents/MacOS/Scope' | tr '\n' ' ')）"
+else
+  pass "前提：冷啟動之前沒有殘留的 Scope 進程"
+fi
+
 if open -a "$APP" "$COLD_URL" 2>"$OUT/open-cold.err"; then
   pass "open -a 成功送出要求"
 else
@@ -195,7 +216,20 @@ fi
 if wait_for_tabs 1; then
   pass "app 有寫入會話（表示真的開了）"
 else
-  fail "等不到會話資料庫（app 沒有起來？）"
+  fail "等不到會話資料庫（app 沒有起來？現在進程：$(pgrep -fl 'Scope.app/Contents/MacOS/Scope' | tr '\n' ' ' | cut -c1-200)）"
+  echo "    （資料庫）$(ls -la "$DB" 2>&1 | head -2)" | sed 's/^/    /'
+fi
+
+# 紀錄：這一個實例繼承了哪些 SCOPE_ 環境變數。
+#
+# 為甚麼要印：0 bytes 的 session.db 代表「商店根本沒有被打開」，而唯一
+# 令它不開的就是 `SCOPE_SESSION_OFF`。但 `open -a` 應該不繼承 shell 的
+# 環境（C5 發現 1），所以「有繼承」本身就是一條重要線索。這一行是紀錄，
+# 不是斷言 —— 它只是把下一次失敗從「猜」變成「看」。
+app_pid="$(pgrep -f 'build/Scope.app/Contents/MacOS/Scope' | head -1 || true)"
+if [ -n "${app_pid:-}" ]; then
+  env_seen="$(ps eww -o command= -p "$app_pid" 2>/dev/null | tr ' ' '\n' | grep '^SCOPE_' | tr '\n' ' ' || true)"
+  echo "    （app 繼承的 SCOPE_ 變數）${env_seen:-（沒有）}" | sed 's/^/    /'
 fi
 
 sleep 1

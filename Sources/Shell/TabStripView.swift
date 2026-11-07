@@ -29,6 +29,25 @@ final class TabStripView: NSView {
     var onClose: ((UUID) -> Void)?
     var onNewTab: (() -> Void)?
 
+    /// 由別的 app 拖進來的網址／檔案（C6）。
+    ///
+    /// 一次拖放最多一個網址，但用陣列是因為 Finder 對「多選檔案」會放多個
+    /// item 在同一個 pasteboard 上 —— 現在只取第一個，型別留著以免日後
+    /// 要支援多選時再改一次協定。
+    var onOpenDroppedURLs: (([URL]) -> Void)?
+
+    /// 一個分頁被拖出所有視窗之後放手（C6，選項 A）。
+    ///
+    /// 殼層決定要不要真的開新視窗（它才知道所有視窗的位置），
+    /// 這裡只回報「拖到這裡放手了」。
+    var onDragOutTab: ((UUID, NSPoint) -> Void)?
+
+    /// 診斷用：最近一次外部拖放被拒絕的原因。
+    ///
+    /// 「拖過來沒有反應」在畫面上完全沒有痕跡，沒有這一行就只能猜
+    /// 「是不是沒有登記型別」。
+    private(set) var lastDropRejection: String?
+
     private var tabs: [TabModel] = []
     private var activeID: UUID?
     private var hoverID: UUID?
@@ -43,6 +62,9 @@ final class TabStripView: NSView {
     private var trackingAreaRef: NSTrackingArea?
 
     private var pendingDragID: UUID?
+    /// 正在被拖的那個分頁。與 `pendingDragID` 不同：那個是「按下了、還未拖」，
+    /// 這個是「已經開始拖」。放手時要用它才知道是哪一個分頁被拖出去。
+    private var activeDragID: UUID?
     private var dragStartPoint: NSPoint?
     private var currentInsertionIndex: Int?
 
@@ -67,7 +89,14 @@ final class TabStripView: NSView {
         layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
         setUpIndicator()
         setUpNewTabButton()
-        registerForDraggedTypes([.scopeTab])
+        // `.scopeTab` 是自己人之間的分頁排序；另外三個是外部拖放（C6）。
+        //
+        // **為甚麼分頁列收、內容區不收**：內容區上面蓋著 Chromium 自己的
+        // `WebContentsViewCocoa`，它已經登記了 `public.file-url` 與 `public.url`
+        // （實測見 `DragDiagnostics`）。我們在容器上再登記一次，會把「拖檔案
+        // 到頁面的 file input」整條路偷走 —— 那是一個比「拖網址到分頁列」
+        // 更常用的功能。
+        registerForDraggedTypes([.scopeTab, .URL, .fileURL, .string])
     }
 
     required init?(coder: NSCoder) {
@@ -353,6 +382,7 @@ final class TabStripView: NSView {
 
         pill.alphaValue = Metrics.dragAlpha
         hideIndicator()
+        activeDragID = id
 
         let session = beginDraggingSession(with: [item], event: event, source: self)
         session.animatesToStartingPositionsOnCancelOrFail = true
@@ -424,6 +454,8 @@ extension TabStripView: NSDraggingSource {
         endedAt screenPoint: NSPoint,
         operation: NSDragOperation
     ) {
+        let dragged = activeDragID
+        activeDragID = nil
         if let pending = pendingDragID {
             pills[pending]?.alphaValue = 1
         }
@@ -435,6 +467,33 @@ extension TabStripView: NSDraggingSource {
         dragStartPoint = nil
         hideIndicator()
         applyStyles()
+
+        // `operation` 是空的話，代表「沒有任何目標接受這一下拖放」。
+        // 那一種結束才有可能是「拖出視窗」—— 在分頁列內部放手會是 `.move`，
+        // 拖回內容區也不會是空（Chromium 會接）。
+        //
+        // 「拖出視窗」與「按 ESC 取消」在 AppKit 是同一個 callback、同樣是
+        // 空 operation，所以殼層還要再分辨一次（見 `TabDragOut.decide`）。
+        if operation.isEmpty, let dragged {
+            finishDragOut(dragged, at: screenPoint)
+        }
+    }
+
+    /// 拖曳以「沒有任何目標接受」結束。
+    ///
+    /// 抽出來是為了診斷：`NSDraggingSession` 沒有公開的 initializer，
+    /// 所以自動化只能從這一步接手（AppKit 把拖放送過來的那一段驗不到，
+    /// 由「`registeredDraggedTypes` 有登記」補一半）。
+    func finishDragOut(_ id: UUID, at screenPoint: NSPoint) {
+        onDragOutTab?(id, screenPoint)
+    }
+
+    /// 診斷用：模擬一次「拖出去放手」。
+    ///
+    /// 它走的正是 `endedAt` 之後那一條路（同一個 `finishDragOut`），
+    /// 所以殼層的判定、開新視窗、關原分頁全部是真的。
+    func debugEndDragOut(_ id: UUID, at screenPoint: NSPoint) {
+        finishDragOut(id, at: screenPoint)
     }
 }
 
@@ -443,13 +502,11 @@ extension TabStripView: NSDraggingSource {
 extension TabStripView {
 
     override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        updateInsertionIndex(for: sender)
-        return sender.draggingSource is TabStripView ? .move : []
+        offeredOperation(for: sender)
     }
 
     override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        updateInsertionIndex(for: sender)
-        return sender.draggingSource is TabStripView ? .move : []
+        offeredOperation(for: sender)
     }
 
     override func draggingExited(_ sender: (any NSDraggingInfo)?) {
@@ -457,26 +514,84 @@ extension TabStripView {
     }
 
     override func prepareForDragOperation(_ sender: any NSDraggingInfo) -> Bool {
-        sender.draggingSource is TabStripView
+        dropKind(for: sender) != nil
     }
 
     override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
         defer { hideIndicator() }
 
-        guard let raw = sender.draggingPasteboard.string(forType: .scopeTab),
-              let id = UUID(uuidString: raw),
-              let insertion = currentInsertionIndex,
-              let from = tabs.firstIndex(where: { $0.id == id })
-        else { return false }
+        switch dropKind(for: sender) {
+        case .moveTab(let id, let insertion):
+            guard let from = tabs.firstIndex(where: { $0.id == id }) else { return false }
+            guard let destination = TabDropResolution.destinationIndex(
+                insertionIndex: insertion,
+                from: from,
+                count: tabs.count
+            ) else { return false }
+            onMove?(id, destination)
+            return true
 
-        guard let destination = TabDropResolution.destinationIndex(
-            insertionIndex: insertion,
-            from: from,
-            count: tabs.count
-        ) else { return false }
+        case .openURLs(let urls):
+            onOpenDroppedURLs?(urls)
+            return true
 
-        onMove?(id, destination)
-        return true
+        case nil:
+            return false
+        }
+    }
+
+    // MARK: - 這是哪一種拖放
+
+    private enum DropKind {
+        case moveTab(UUID, Int)
+        case openURLs([URL])
+    }
+
+    /// 把「這一下拖放」分類。`nil` = 不接受（並且已記下原因）。
+    ///
+    /// 分開成一個方法而不是在 `draggingEntered` / `performDragOperation` 各自
+    /// 判斷：兩邊各寫一次，就一定會有一天不一致 —— 症狀是「拖過來有加號，
+    /// 放手卻沒有反應」，而且無法從畫面判斷是哪一邊錯。
+    private func dropKind(for sender: any NSDraggingInfo) -> DropKind? {
+        // 自己人之間：分頁排序。
+        if sender.draggingSource is TabStripView {
+            updateInsertionIndex(for: sender)
+            guard let raw = sender.draggingPasteboard.string(forType: .scopeTab),
+                  let id = UUID(uuidString: raw),
+                  let insertion = currentInsertionIndex else {
+                lastDropRejection = "內部拖放讀不到 tab id"
+                return nil
+            }
+            return .moveTab(id, insertion)
+        }
+
+        // 外部：網址／檔案／看起來像網址的文字。
+        let payload = DroppedPayload(pasteboard: sender.draggingPasteboard)
+        guard let url = payload.navigableURL() else {
+            lastDropRejection = "pasteboard 沒有可開啟的網址"
+                + "（url=\(payload.url?.absoluteString ?? "nil")"
+                + " file=\(payload.fileURL?.lastPathComponent ?? "nil")"
+                + " text=\(payload.text.map { String($0.prefix(40)) } ?? "nil")）"
+            return nil
+        }
+        lastDropRejection = nil
+        // 外部拖放一律「加到最後」：使用者拖到分頁列上任何一點，期望的都是
+        // 「多一個分頁」。指示線放在最後那個位置，視覺上才不會騙人。
+        if currentInsertionIndex != tabs.count {
+            currentInsertionIndex = tabs.count
+            positionIndicator(at: tabs.count)
+        }
+        return .openURLs([url])
+    }
+
+    private func offeredOperation(for sender: any NSDraggingInfo) -> NSDragOperation {
+        switch dropKind(for: sender) {
+        case .moveTab: return .move
+        case .openURLs: return .copy
+        case nil:
+            hideIndicator()
+            return []
+        }
     }
 
     private func updateInsertionIndex(for sender: any NSDraggingInfo) {

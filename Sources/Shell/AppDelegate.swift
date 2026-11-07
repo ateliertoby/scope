@@ -9,7 +9,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var windowController: BrowserWindowController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let controller = BrowserWindowController()
+        let controller = BrowserWindowController(mode: .primary)
+        WindowManager.shared.registerPrimary(controller)
         controller.showWindow(nil)
         windowController = controller
 
@@ -53,7 +54,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// crash 不會走到這裡 —— 那正是「crash 之後仍然能恢復」的唯一證明方式：
     /// 資料必須在 crash **之前**就已經在磁碟上。
     func applicationWillTerminate(_ notification: Notification) {
-        windowController?.prepareForTermination()
+        // 走 manager 而不是自己那一個：C6 之後可能有多個視窗，而只有
+        // primary 有會話要寫（secondary 根本沒有開資料庫）。
+        WindowManager.shared.prepareForTermination()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -70,7 +73,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag {
-            windowController?.showWindow(nil)
+            // 主視窗可能被關掉了（把最後一個分頁拖出去時會關窗），
+            // 所以要經 `ensureVisible()` 補一個分頁再顯示。
+            WindowManager.shared.showPrimary()
         }
         return true
     }

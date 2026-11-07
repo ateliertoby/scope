@@ -304,7 +304,7 @@ struct LongTaskSample {
 - [ ] 右鍵選單（CEF context menu → `NSMenu`）
 - [ ] Services 選單（`NSPerformService`，支援「用 Scope 開啟選中的 URL」）
 - [ ] Share sheet（`NSSharingServicePicker`）
-- [ ] 拖放：URL 拖入、tab 拖出成新 window、圖片／檔案拖入 web view
+- [x] 拖放：URL 拖入、tab 拖出成新 window、圖片／檔案拖入 web view —— M1.5 C6：`URL`／檔案／像網址的文字拖到分頁列 → 開分頁（`javascript:` 與普通文字拒絕，並記下原因）；檔案拖到 `<input type=file>` 與 URL 拖到頁面**由 Chromium 自己的放置目標處理**（用合成 `NSDraggingInfo` 驗到：檔案進到 input、URL 在同一分頁導航）；tab 拖出 → 新視窗同 URL、原 tab 關閉（**選項 A：不保留 back/forward 與頁面狀態**，見 §8.2）。跨視窗搬 tab 做不到（browser 綁定建立時的 `CefWindowInfo`）
 - [x] 原生 find bar（⌘F）—— Chromium 有自己一套，UI 用我們的，行為委派給它（M1.5 C2：`n/m` 逐 tab、ESC 清高亮；見 M1.5 §8 C2）
 - [x] 下載：`CefDownloadHandler` + 原生進度 UI（決策見 §8.4；M1.5 C3：同名 ` (1)`、取消後無殘骸、下載期間主執行緒最大停頓 57–65ms）
 - [x] 系統預設瀏覽器註冊（`CFBundleURLTypes` + `LSHandlerRank`）—— M1.5 C5：系統把 Scope 列為 http／https 的處理程式；**冇自動改使用者的預設瀏覽器**（見 §8.7）
@@ -431,9 +431,12 @@ struct LongTaskSample {
 - `Info.plist` 宣告 `http`／`https`（`LSHandlerRank = Default`）與 `public.html`（`Alternate`）。
   **只宣告、不搶**：`LSHandlerRank` 影響的是候選排序，不是「自動變成預設」。
   改使用者的預設瀏覽器是使用者的決定，程式不會代做。
-- 兩條入口，都交給同一個 `OpenURLRouter`：
-  - `GURL`（`open -a Scope <url>`、其他 app 的「用 Scope 開啟」）→ `NSAppleEventManager` 的 handler
-  - `odoc`（Finder 雙擊 `.html`）→ `application(_:open:)`
+- **一條入口**：`application(_:open:)`。`open -a Scope <url>` 送的是 LaunchServices 的
+  「open URLs」事件（`odoc`／`GURL` 由 AppKit 轉成同一個方法），冷、暖啟動都走這裡，
+  再交給 `OpenURLRouter`。
+  `NSAppleEventManager` 的 `kAEGetURL` **不是**一條路：C5 實作過並量到呼叫次數 **0**，
+  而分頁照樣開對 —— 已刪除。留著死路徑的代價是令人以為「handler 壞了」是一個可能的
+  故障點（見 M1.5 §8 C5 發現 2）。
 - 決策是純函數（`OpenURLPolicy`）：**唯一一個未動過的 `about:blank` 分頁會被換掉**，
   其餘一律開新分頁；`javascript:`／`data:` 之類不接。
 - 冷啟動時 `GURL` 會在視窗出現之後約 **34ms** 才到（實測），所以「先建空白分頁、
@@ -443,6 +446,32 @@ struct LongTaskSample {
   要跑 `lsregister -f`；否則「宣告了但系統見不到」，而 `plutil` 看起來一切正常。
 - 這一節沒有做的：`mailto:` 等外部 scheme 的轉交、`LSHandlerRank` 在簽名 app 下的行為差異
   （ad-hoc 簽名足以被列為候選，M5 簽名之後要再驗一次）。
+
+### 8.8 拖放與多視窗
+
+- **誰是放置目標是分工，不是重複登記**：
+  - 分頁列（我們）：登記 `public.url`／`public.file-url`／`public.utf8-plain-text`，
+    接受外部拖放 → 開分頁（走 `OpenURLPolicy` 的同一條政策：唯一空白分頁可換、去重）。
+  - 內容區（Chromium）：**我們不登記任何型別**。`WebContentsViewCocoa` 本身已經是
+    放置目標（`public.file-url`／`public.url`／`public.utf8-plain-text` 都已登記），
+    檔案拖到 `<input type=file>`、URL 拖到頁面（同分頁導航）都由它處理。
+    在容器上再登記一次會蓋在它之上，把 file input 的 drop 整條偷走 ——
+    所以「容器必須沒有登記型別」是一條斷言，不是一句註解。
+- 拖什麼進來才算數（`DroppedPayload`）：真 URL > `file://` > 純文字（**只有本身解析成
+  網址才算**，`.search` 一律拒絕）。`javascript:`／`data:`／`mailto:` 不接。
+  拒絕時把原因記在 `lastDropRejection` —— 「拖過來沒有反應」在畫面上沒有痕跡。
+- **tab 拖出成新視窗＝選項 A**：CEF 的 browser 綁在建立時的 `CefWindowInfo`，不能換視窗，
+  所以新視窗開同一個 URL、原 tab 關掉，**back/forward、scroll 位置、表單內容都會失去**，
+  UI 上不假裝保留。判定在 `TabDragOut.decide`：取消、已被分頁列接受、沒有可開啟的網址、
+  放手點在任何可見 Scope 視窗內（8pt 容差）→ 一律不開。
+- **多視窗的會話**：`WindowManager` 長期持有所有 window controller（`NSWindow` 不持有它，
+  否則新視窗一閃就消失）。只有 **primary** 讀寫 `session.db`；拖出來的新視窗（secondary）
+  完全不碰 —— `session_tabs` 沒有「視窗」這一維，兩個都寫會互相覆蓋，使用者下次啟動
+  就少一批分頁。多視窗的會話要加 `window_id` 欄，那是 M1.5 之後的事。
+- 拖走**最後一個**分頁 → primary 關窗（app 不退出：`applicationShouldTerminateAfterLastWindowClosed`
+  是 `false`）。Dock 圖示再按一下，`ensureVisible()` 會先補一個新分頁才顯示 ——
+  一個「有視窗、沒有分頁、也沒有選單可以救」的瀏覽器（⌘T 要視窗的 responder chain）
+  是不可接受的狀態，所以這兩件事是同一條斷言組。
 
 ## 9. 符號與 trace 環境（G4）
 

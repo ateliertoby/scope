@@ -72,7 +72,17 @@ expect_exit() {
 # 「Opening in existing browser session.」—— 那會被誤讀成「引擎壞了」。
 kill_scope() {
   pkill -f "Scope.app/Contents/MacOS/Scope" 2>/dev/null
-  sleep 1
+  # 等它真的消失，不要用固定 sleep 1。
+  #
+  # 2026-11-07（C6）：固定 sleep 在機器忙的時候不夠，舊進程還在，下一句
+  # `open -a` 就把 URL 交給**那個舊實例**；而它是回歸用 `SCOPE_SESSION_OFF=1`
+  # 直接開的，於是永遠不寫會話資料庫 —— 症狀是「app 沒有起來」，但 app
+  # 其實活著（Apple Event 照樣收到）。八條斷言一起紅，而原因在上一段。
+  local i=0
+  while pgrep -f "Scope.app/Contents/MacOS/Scope" > /dev/null 2>&1 && [ "$i" -lt 50 ]; do
+    sleep 0.2
+    i=$((i + 1))
+  done
   # Chromium 的 process singleton：被 SIGTERM 之後 `SingletonLock` 可能留在原地。
   # 留著的話下一次 `CefInitialize` 會直接回 false
   # （"Failed to create … SingletonLock: File exists … Aborting now"），
@@ -645,6 +655,44 @@ PY
   expect_contains "開網址：暖啟動開新分頁" "$browser_log" "PASS  多了一個分頁"
   expect_contains "開網址：系統列為 http 處理程式" "$browser_log" "PASS  系統把 Scope 列為 http 的處理程式"
   expect_contains "開網址：總判定" "$browser_log" "總判定：PASS"
+
+  # --- 2o. 拖放（M1.5 C6）------------------------------------------------
+  #
+  # 三層，分別驗不同的東西：
+  #   1. 引擎那一層（檔案／網址拖到頁面）：**不是我們的程式碼**。驗的是
+  #      Chromium 的 `WebContentsViewCocoa` 在、而且登記了那些型別，加上
+  #      「我們沒有在容器上登記同樣的型別把它偷走」。
+  #   2. 分頁列（外部網址／檔案 → 開分頁）：我們的程式碼，用假
+  #      `NSDraggingInfo` 逐條驗，包括兩個拒絕。
+  #   3. 拖出成新視窗：真的開視窗，含三個對照（視窗內、取消、會話主人）。
+  #
+  # 真拖放（有人真的按住滑鼠拖）**沒有**自動化 —— 環境沒有方法合成一個
+  # 跨行程的拖曳。這一條要人手做，見 M1.5 §8 C6 的「沒做的事」。
+  local drag_log="$OUT/drag.log"
+  rm -f "$drag_log"
+  kill_scope
+  SCOPE_DRAG_TEST=4 SCOPE_DRAG_QUIT=1 "$APP" > "$drag_log" 2>&1
+  expect_contains "拖放：分頁列接受外部型別" "$drag_log" "PASS  分頁列登記了 url／file-url／純文字"
+  expect_contains "拖放：容器不與引擎搶 drop" "$drag_log" "PASS  內容容器沒有登記任何拖放型別"
+  expect_contains "拖放：引擎自己接檔案與網址" "$drag_log" "PASS  引擎自己接了檔案與網址的拖放"
+  expect_contains "拖放：網址開分頁" "$drag_log" "PASS  第二條網址：多了一個分頁"
+  expect_contains "拖放：唯一空白分頁被換掉" "$drag_log" "PASS  外部網址：唯一的空白分頁被換掉"
+  expect_contains "拖放：javascript: 被拒絕" "$drag_log" "PASS  javascript: 被拒絕"
+  expect_contains "拖放：普通文字被拒絕" "$drag_log" "PASS  普通文字被拒絕"
+  expect_contains "拖放：像網址的文字補 https" "$drag_log" "PASS  像網址的文字補上了 https"
+  expect_contains "拖放：檔案開分頁" "$drag_log" "PASS  檔案：分頁是那個 file:// 網址"
+  expect_contains "拖放：視窗內放手不開新視窗" "$drag_log" "PASS  對照：放手在視窗內不會開新視窗"
+  expect_contains "拖放：取消不開新視窗" "$drag_log" "PASS  對照：取消拖曳不會開新視窗"
+  expect_contains "拖放：拖出成新視窗" "$drag_log" "PASS  拖出：多了一個視窗"
+  expect_contains "拖放：原分頁關閉" "$drag_log" "PASS  拖出：原本那個分頁已經關掉"
+  expect_contains "拖放：新視窗沒有歷史（選項 A）" "$drag_log" "PASS  拖出：新分頁沒有上一頁"
+  expect_contains "拖放：新視窗不寫會話" "$drag_log" "PASS  拖出：新視窗不是會話的主人"
+  # 最後一個分頁被拖走：primary 關窗，Dock 再按一下要補回一個分頁。
+  # 沒有這三條，「活著但沒有視窗、也沒有選單可以救」的狀態只能靠人手發現。
+  expect_contains "拖放：最後一個分頁拖出成新視窗" "$drag_log" "PASS  最後一個分頁：判定是「新視窗」"
+  expect_contains "拖放：primary 的視窗關掉" "$drag_log" "PASS  最後一個分頁：primary 的視窗已關"
+  expect_contains "拖放：Dock 再開補回分頁" "$drag_log" "PASS  Dock 再開：primary 補回一個分頁"
+  expect_contains "拖放：診斷結論" "$drag_log" "結果：PASS"
 }
 
 

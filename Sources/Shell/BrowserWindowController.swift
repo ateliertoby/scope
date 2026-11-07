@@ -22,8 +22,19 @@ import Content
 @MainActor
 final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
 
+    /// 這一個視窗是不是「會話的主人」。
+    ///
+    /// 只有 primary 讀寫 `session.db`。secondary 是 C6 拖出來的新視窗：
+    /// 它**完全不碰會話資料庫** —— 理由見 `WindowManager` 的檔頭
+    /// （schema 沒有視窗這一維，兩個視窗都寫就互相覆蓋）。
+    enum WindowMode {
+        case primary
+        case secondary
+    }
+
     private static let blankURL = URL(string: "about:blank")!
 
+    private let mode: WindowMode
     private let store: TabStore
     private let surfaceFactory: SurfaceFactory
     private let rootView = BrowserRootView()
@@ -71,11 +82,11 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     private var tabStrip: TabStripView { rootView.tabStrip }
     private var container: ContentContainerView { rootView.contentContainer }
 
-    init() {
+    init(mode: WindowMode = .primary) {
         let factory = SurfaceFactory()
         let store = TabStore(makeSurface: { factory.make() })
         let session = SessionCoordinator(path: Self.sessionPath(),
-                                         enabled: Self.sessionEnabled) { [store] in
+                                         enabled: mode == .primary && Self.sessionEnabled) { [store] in
             store.sessionSnapshot(cleanExit: false)
         }
 
@@ -92,8 +103,13 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         window.isReleasedWhenClosed = false
         window.minSize = NSSize(width: 640, height: 420)
         window.center()
-        window.setFrameAutosaveName("ScopeMainWindow")
+        // 只有主視窗記住位置。secondary 若也記，第二個視窗會疊在主視窗上，
+        // 而使用者會以為「拖出來的新視窗開了但裡面是空白」。
+        if mode == .primary {
+            window.setFrameAutosaveName("ScopeMainWindow")
+        }
 
+        self.mode = mode
         self.surfaceFactory = factory
         self.store = store
         self.session = session
@@ -104,11 +120,13 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         // 選單動作走 responder chain，所以確保它一定在鏈上。
         window.makeFirstResponder(rootView)
         wire()
-        restoreSession()
-        // 冷啟動帶網址時，Apple Event 可能在視窗存在之前就到了（排在 router）。
-        // 在這裡才接手，是因為上面的 `restoreSession()` 已經決定好「有沒有一個
-        // 未動過的空白分頁可以換掉」。
-        attachOpenURLs()
+        if mode == .primary {
+            restoreSession()
+            // 冷啟動帶網址時，Apple Event 可能在視窗存在之前就到了（排在 router）。
+            // 在這裡才接手，是因為上面的 `restoreSession()` 已經決定好「有沒有一個
+            // 未動過的空白分頁可以換掉」。
+            attachOpenURLs()
+        }
         // 恢復之後才開始追蹤：之前每一次 `restore` 的變更通知都會排一次寫入，
         // 而那個時候的清單還是恢復到一半的。
         session.startTracking()
@@ -153,6 +171,18 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         }
         tabStrip.onMove = { [weak self] id, destination in
             self?.store.move(id: id, to: destination)
+        }
+        // C6：由別的 app 拖一條網址／一個檔案到分頁列 → 開分頁。
+        //
+        // 走的是與「系統開啟網址」同一條政策（`open(urls:)`）：唯一的空白分頁
+        // 會被換掉、重複網址只開一個。兩條路各寫一份的話，「拖進來」與
+        // 「open -a」對同一個網址會有不同結果，而使用者只會覺得隨機。
+        tabStrip.onOpenDroppedURLs = { [weak self] urls in
+            self?.open(urls: urls)
+        }
+        // C6：分頁被拖出視窗之後放手。
+        tabStrip.onDragOutTab = { [weak self] id, point in
+            self?.moveTabToNewWindow(id, at: point)
         }
 
         rootView.omnibox.onCommit = { [weak self] raw in
@@ -506,6 +536,20 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
 
     /// 診斷用：目前分頁的內容層。焦點測試要比對 first responder 是否在它裡面。
     var debugActiveSurface: (any ContentSurface)? { store.activeTab?.surface }
+
+    // MARK: - 診斷：視圖（拖放要驗「誰是放置目標」）
+
+    var debugTabStrip: TabStripView { rootView.tabStrip }
+    var debugContentContainer: ContentContainerView { rootView.contentContainer }
+    var debugRootView: BrowserRootView { rootView }
+
+    /// 這一個視窗是不是會話的主人（＝會不會讀寫 `session.db`）。
+    ///
+    /// 診斷刻意斷言這個**布林**而不是「資料庫裡有幾行」：診斷檯本身跑在
+    /// `SCOPE_SESSION_OFF=1` 之下（否則每一節都會恢復上一節的分頁），
+    /// 在那個環境裡「沒有打開資料庫」對所有視窗都成立 —— 一條永遠為真的
+    /// 斷言等於沒有斷言。
+    var debugIsSessionOwner: Bool { mode == .primary }
     var debugActiveIndex: Int? { store.tabs.firstIndex(where: { $0.id == store.activeID }) }
 
     // MARK: - 下載（⌥⌘L）
@@ -1030,6 +1074,75 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
                 tab.surface.load(url)
             }
         }
+    }
+
+    // MARK: - 分頁拖出成新視窗（C6）
+
+    /// 最近一次拖出的判定結果（給診斷與 log）。`nil` = 沒有發生過。
+    private(set) var lastDragOutDecision: String?
+
+    /// 診斷用：覆寫「拖曳是否被取消」。
+    ///
+    /// 真正的判斷是 `NSEvent.pressedMouseButtons != 0`，而自動化沒有辦法
+    /// 令滑鼠鍵按著不放。沒有這個開關，「按 ESC 不會開新視窗」那條分支就
+    /// 永遠沒有測試覆蓋（而它正是最容易寫錯的一條）。
+    var debugDragCancelledOverride: Bool?
+
+    private var isDragCancelled: Bool {
+        debugDragCancelledOverride ?? (NSEvent.pressedMouseButtons != 0)
+    }
+
+    /// 一個分頁被拖離所有視窗之後放手。
+    ///
+    /// **選項 A**：新視窗載入同一個網址，然後關掉原分頁。歷史會失去 ——
+    /// CEF 的 browser 不能換視窗，這是硬限制，不是偷懶（見 `TabDragOut`）。
+    ///
+    /// `cancelled` 的判斷：`draggingSession(_:endedAt:operation:)` **沒有**
+    /// 「取消」旗標，AppKit 把「拖到沒有目標的地方放手」與「按 ESC」
+    /// 報成同一件事（空 operation）。兩者都要分辨，否則「拖出去之後按 ESC」
+    /// 會開一個新視窗 —— 那是使用者最不希望發生的事。
+    /// 用「滑鼠鍵是否仍然按著」分辨：按 ESC 時手指還在拖，放手時已經鬆開。
+    /// 這是一個**未經真機驗證的啟發式**（環境沒有方法自動按住滑鼠），
+    /// 已在 C6 執行紀錄列為待人手確認。
+    private func moveTabToNewWindow(_ id: UUID, at screenPoint: NSPoint) {
+        guard let tab = store.tabs.first(where: { $0.id == id }) else { return }
+
+        let decision = TabDragOut.decide(
+            screenPoint: screenPoint,
+            windowFrames: WindowManager.shared.windowFrames,
+            url: tab.url,
+            dropAccepted: false,
+            cancelled: isDragCancelled
+        )
+
+        switch decision {
+        case .ignore(let reason):
+            lastDragOutDecision = reason
+            NSLog("[scope] 拖出分頁：不開新視窗（%@）", reason)
+        case .newWindow(let url):
+            lastDragOutDecision = "新視窗"
+            NSLog("[scope] 拖出分頁：新視窗 %@", url.absoluteString)
+            WindowManager.shared.openInNewWindow(url: url, near: screenPoint)
+            store.close(id)
+            if store.count == 0 {
+                // 最後一個分頁被拖走：留一個空視窗沒有意義（Safari 也是關掉）。
+                // controller 由 `WindowManager` 持有，所以 primary 仍然活著，
+                // 下次 reopen 會再開一個分頁出來。
+                window?.performClose(nil)
+            }
+        }
+    }
+
+    /// 主視窗被關掉之後再叫回來（Dock 圖示、`applicationShouldHandleReopen`）。
+    ///
+    /// 沒有分頁時要開一個：一個「有視窗但沒有分頁」的瀏覽器看起來像壞了，
+    /// 而且沒有任何選單可以救它（⌘T 需要視窗的 responder chain）。
+    func ensureVisible() {
+        if store.count == 0 {
+            openNewTab()
+        }
+        showWindow(nil)
+        window?.makeKeyAndOrderFront(nil)
     }
 
     /// 會話資料庫的位置。
