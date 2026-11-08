@@ -74,6 +74,9 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     /// 都會把它彈回來，變成關不掉的視窗。
     private var seenDownloadIDs: Set<UInt32> = []
 
+    /// 上一次在分享面板選了哪一個服務（`nil` = 取消或還沒選過）。
+    private(set) var lastShareChoice: String?
+
     /// 診斷用：SCOPE_SOAK_MINUTES / SCOPE_MEM_TEST —— C5：長時間 soak 與記憶體。
     /// 觀察層的資料來源。**唯一擁有者**：面板與診斷共用同一個排空，
     /// 否則兩邊會互相搶事件（排空是消費性的，搶輸那邊永遠顯示 0）。
@@ -751,6 +754,151 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         alert.alertStyle = .warning
         alert.runModal()
     }
+    // MARK: - 分享（C7）
+
+    /// 分享目前的頁面（`⌘⇧K`，或「檔案 → 分享…」）。
+    ///
+    /// **為甚麼不是 `NSSharingServicePicker`**：計劃寫的是 picker，第一版也照做了，
+    /// 但實測它在本機**完全畫不出任何視窗** —— `show(relativeTo:of:preferredEdge:)`
+    /// 在 0.06–0.5 秒之後返回，期間全系統視窗清單（CGWindowList，含其他進程）
+    /// 一個都沒有增加；同一個進程裡普通的 `NSMenu.popUp` 卻畫得出（layer=101，
+    /// 對照組）。同一段程式在一個最小 AppKit 程式、以及有 bundle id 的 .app 裡
+    /// 結果一樣，所以不是我們的接線問題，而是這個環境的 picker 不顯示。
+    ///
+    /// 交一個「按了冇反應」的分享，就是 C1 那個投訴（「點了沒反應」）的翻版。
+    /// 所以改成自己彈一個 `NSMenu`：服務清單仍然由系統給
+    /// （`NSSharingService.sharingServices(forItems:)`），而選單的顯示
+    /// 是**可以證實**的（診斷會用 CGWindowList 數出來）。
+    ///
+    /// 代價要寫明：`sharingServices` 在 macOS 13 被標為 deprecated
+    /// （官方建議改用 `standardShareMenuItem`，但那個 API 未放進選單之前
+    /// `submenu` 是 nil，拿不到清單）。deprecated 不等於不能用，實測這部機
+    /// 回 7 個服務。若將來它真的消失，這裡會退化成「只有拷貝連結」——
+    /// 而不是整個功能消失。
+    @objc func sharePage(_ sender: Any?) {
+        presentShareMenu()
+    }
+
+    /// 最近一次分享的 items（給診斷）。`nil` = 沒有分享過。
+    ///
+    /// 診斷要斷言的是「items 的形狀」，不是「有沒有 crash」——
+    /// 後者在面板完全空白時也照樣綠。
+    private(set) var lastShareItems: [ShareItem]?
+
+    /// 最近一次彈出的分享選單（給診斷；也是選單存活期間的持有者）。
+    private(set) var lastShareMenu: NSMenu?
+
+    /// 選單上「系統服務」那幾項對應的服務物件（`tag` 是索引）。
+    private var shareServices: [NSSharingService] = []
+
+    /// 建立分享選單（**不顯示**）。`nil` = 這一頁沒有東西可以分享。
+    ///
+    /// 與「顯示」分開，是因為 `popUp` 會阻塞到選單關閉（選單追蹤迴圈），
+    /// 而自動化沒有辦法關掉一個沒有人按的選單（ESC 進不去、`cancelTracking`
+    /// 由背景執行緒呼叫也無效 —— 兩個都實測過）。所以診斷只能驗「選單裡有甚麼」，
+    /// 以及最後用背景執行緒看它有沒有真的畫在螢幕上。
+    func makeShareMenu() -> NSMenu? {
+        guard let tab = store.activeTab, SharePayload.canShare(url: tab.url) else {
+            return nil
+        }
+
+        let items = SharePayload.items(url: tab.url, title: tab.title)
+        lastShareItems = items
+
+        let menu = NSMenu(title: "分享")
+        // 每一項我們都自己指定 target，所以不需要 AppKit 再問一次。
+        menu.autoenablesItems = false
+
+        // 第一項是我們自己的：系統的服務清單裡沒有「拷貝連結」，
+        // 而它是分享一整頁時最常用的一個（Safari 也有）。
+        // 也因為它是我們實作的，所以「真的能用」這一點可以被完全驗證
+        // （寫入 pasteboard 再讀回來），不需要靠別的 app 有反應。
+        let copy = NSMenuItem(title: "拷貝連結", action: #selector(copyShareLink(_:)), keyEquivalent: "")
+        copy.target = self
+        menu.addItem(copy)
+        menu.addItem(.separator())
+
+        // 系統的服務。清單會隨使用者裝了哪些 app、登入了哪些帳號而變，
+        // 所以不寫死（寫死等於永遠落後）。
+        //
+        // deprecation：這一行是整個專案唯一一個 `sharingServices` 呼叫，而它
+        // 在 macOS 13 被標為 deprecated。官方建議的 `standardShareMenuItem`
+        // 在未放進選單之前 `submenu` 是 nil（實測：加了、`update()` 之後仍然是
+        // nil），拿不到清單。deprecated ≠ 不能用，實測本機回 7 個服務；
+        // 若將來它真的消失，這裡會退化成「只有拷貝連結」，而不是整個功能消失。
+        let shared: [Any] = [tab.url]
+        shareServices = NSSharingService.sharingServices(forItems: shared)
+            .filter { $0.canPerform(withItems: shared) }
+
+        for (index, service) in shareServices.enumerated() {
+            let item = NSMenuItem(title: service.title,
+                                  action: #selector(performShareService(_:)),
+                                  keyEquivalent: "")
+            item.target = self
+            item.image = service.image
+            item.tag = index
+            menu.addItem(item)
+        }
+
+        NSLog("[scope] 分享：%@（自己 1 項 + 系統 %d 個服務）",
+              tab.url.absoluteString, shareServices.count)
+        return menu
+    }
+
+    /// 彈出分享選單（`⌘⇧K`）。
+    func presentShareMenu() {
+        guard let menu = makeShareMenu() else {
+            // 灰掉的那一項按不到；走到這裡代表是快捷鍵或診斷。
+            NSLog("[scope] 分享：這一頁沒有可以分享的網址（%@）",
+                  store.activeTab?.url.absoluteString ?? "沒有分頁")
+            NSSound.beep()
+            return
+        }
+        lastShareMenu = menu
+        menu.popUp(positioning: nil, at: shareMenuAnchor(), in: rootView.omnibox)
+        // `popUp` 阻塞到選單關閉，所以回來代表已經收起。
+        lastShareMenu = nil
+    }
+
+    /// 選單的彈出位置：網址欄的左下角（＝「這一頁」在畫面上的位置）。
+    ///
+    /// 用整個 contentView 當錨點會令選單從視窗正中間彈出來，看起來像別人的東西。
+    func shareMenuAnchor() -> NSPoint {
+        NSPoint(x: 12, y: rootView.omnibox.bounds.minY - 4)
+    }
+
+    /// 拷貝目前分頁的網址。預設寫系統剪貼簿。
+    @objc func copyShareLink(_ sender: Any?) {
+        copyShareLink(to: .general)
+    }
+
+    /// 寫進指定的 pasteboard。診斷用一個獨立 pasteboard，
+    /// 免得把使用者正在複製的東西洗掉。
+    @discardableResult
+    func copyShareLink(to pasteboard: NSPasteboard) -> Bool {
+        guard let url = store.activeTab?.url, SharePayload.canShare(url: url) else { return false }
+        pasteboard.clearContents()
+        return pasteboard.setString(url.absoluteString, forType: .string)
+    }
+
+    /// 使用者選了一個系統服務。
+    @objc func performShareService(_ sender: Any?) {
+        guard let item = sender as? NSMenuItem,
+              item.tag >= 0, item.tag < shareServices.count,
+              let url = store.activeTab?.url else { return }
+        lastShareChoice = item.title
+        // 服務收到的 items 與選單建立時一致：只有網址 + （非空）標題。
+        let payload = SharePayload.items(url: url, title: store.activeTab?.title ?? "")
+        let items: [Any] = payload.map { item -> Any in
+            switch item {
+            case .url(let url): return url
+            case .text(let text): return text
+            }
+        }
+        NSLog("[scope] 分享：執行「%@」%@", item.title, url.absoluteString)
+        shareServices[item.tag].perform(withItems: items)
+    }
+
     @objc func nextTab(_ sender: Any?) { commands.nextTab() }
     @objc func previousTab(_ sender: Any?) { commands.previousTab() }
 
@@ -785,6 +933,9 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         case #selector(exportReport(_:)):
             // 沒有樣本就沒有東西可匯出 —— 讓它灰掉，而不是匯出一份空殼。
             return observation.latest != nil
+        case #selector(sharePage(_:)):
+            // `about:blank` 沒有網址可以給人。灰掉比「彈一個空的面板」好。
+            return SharePayload.canShare(url: store.activeTab?.url)
         case #selector(nextTab(_:)), #selector(previousTab(_:)):
             return state.tabCount > 1
         case #selector(findNext(_:)), #selector(findPrevious(_:)):

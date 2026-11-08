@@ -102,6 +102,9 @@ func boot() {
     // 診斷用：SCOPE_DRAG_TEST=N —— C6：拖放（檔案／網址／tab 拖出）。
     DragDiagnostics.scheduleIfRequested()
 
+    // 診斷用：SCOPE_SHARE_TEST=N —— C7：服務（Services）與分享面板。
+    ShareDiagnostics.scheduleIfRequested()
+
     // 診斷用：SCOPE_DUMP_CEF_AFTER=N 之後，用 GetText / PrintToPDF 驗證真的 render 了。
     CEFDiagnostics.scheduleIfRequested()
 

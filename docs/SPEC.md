@@ -302,8 +302,8 @@ struct LongTaskSample {
 - [ ] ⌘K command palette（SwiftUI）
 - [ ] 標準 Edit／View／History／Window 選單 + 正確 `validateMenuItem`（呢個係「像 Mac app」的最大來源）
 - [ ] 右鍵選單（CEF context menu → `NSMenu`）
-- [ ] Services 選單（`NSPerformService`，支援「用 Scope 開啟選中的 URL」）
-- [ ] Share sheet（`NSSharingServicePicker`）
+- [x] Services 選單（支援「用 Scope 開啟選中的 URL」）—— M1.5 C7：`NSServices` 宣告 + `NSApp.servicesMenu`；訊息落在 `AppDelegate`（responder chain 查得到，這一條是診斷的一部分）。**沒有**用 `NSPerformService`：那是「我們去叫別的 app 做事」，方向相反（見 §8.9）
+- [x] 分享 —— M1.5 C7：**不是** `NSSharingServicePicker`。實測它在這部機畫不出任何視窗（連最小 AppKit 程式也一樣），所以自建 `NSMenu`：拷貝連結（我們實作）＋ 系統服務清單（`sharingServices`，依帳號／安裝的 app 而變）。理由與代價見 §8.9
 - [x] 拖放：URL 拖入、tab 拖出成新 window、圖片／檔案拖入 web view —— M1.5 C6：`URL`／檔案／像網址的文字拖到分頁列 → 開分頁（`javascript:` 與普通文字拒絕，並記下原因）；檔案拖到 `<input type=file>` 與 URL 拖到頁面**由 Chromium 自己的放置目標處理**（用合成 `NSDraggingInfo` 驗到：檔案進到 input、URL 在同一分頁導航）；tab 拖出 → 新視窗同 URL、原 tab 關閉（**選項 A：不保留 back/forward 與頁面狀態**，見 §8.2）。跨視窗搬 tab 做不到（browser 綁定建立時的 `CefWindowInfo`）
 - [x] 原生 find bar（⌘F）—— Chromium 有自己一套，UI 用我們的，行為委派給它（M1.5 C2：`n/m` 逐 tab、ESC 清高亮；見 M1.5 §8 C2）
 - [x] 下載：`CefDownloadHandler` + 原生進度 UI（決策見 §8.4；M1.5 C3：同名 ` (1)`、取消後無殘骸、下載期間主執行緒最大停頓 57–65ms）
@@ -472,6 +472,47 @@ struct LongTaskSample {
   是 `false`）。Dock 圖示再按一下，`ensureVisible()` 會先補一個新分頁才顯示 ——
   一個「有視窗、沒有分頁、也沒有選單可以救」的瀏覽器（⌘T 要視窗的 responder chain）
   是不可接受的狀態，所以這兩件事是同一條斷言組。
+
+### 8.9 服務與分享（C7）
+
+**服務（別的 app 把選取的東西交給我們）**
+
+- 三處必須一致，否則服務**會出現在選單裡、按下去毫無反應**（沒有 log、沒有錯誤）：
+  1. `Info.plist` → `NSServices` 的 `NSMessage`（`openURLFromService`）
+  2. 實作的 selector（`openURLFromService:userData:error:`，在 `AppDelegate`）
+  3. `NSPortName` == `CFBundleName`（服務提供者是用 bundle 名註冊的）
+- `NSSendTypes` 決定**收得到哪幾種選取**：`public.url`（Safari 選連結）、
+  `public.utf8-plain-text`（TextEdit 選字）、`NSStringPboardType`（舊 app）、
+  `public.file-url`（Finder 選檔案）。少一個型別，對應的選取就不會出現我們。
+- `NSApp.servicesMenu` 存在才有「服務」子選單（內容由 AppKit 每次開啟前填）。
+- 判斷在 `ServiceURLs.extract`（純函數、有單元測試）：**逐行**看、只留本身解析成網址的
+  那些（`.search` 一律拒絕 —— 服務不是搜尋框）、走 `OpenURLPolicy` 白名單、去重、
+  上限 20 條（選取一整份清單不應該一秒叫出幾百個 renderer）。
+- 次序：拿到任何**型別正確的網址**之後就不再讀純文字。有些 app 同時放網址與標題，
+  兩者都餵進去，一個叫 `example.com` 的標題會變成第二條網址。
+- 失敗要回錯誤字串（系統會顯示 alert）：靜靜不做，使用者只會覺得壞了，
+  而我們連一個可以查的字串都沒有。
+
+**分享（這一頁）**
+
+- **不用 `NSSharingServicePicker`**。計劃寫的是它，實作也照做了，但實測它在本機
+  完全畫不出任何視窗：`show(relativeTo:of:preferredEdge:)` 在 0.06–0.5s 後返回，
+  期間全系統視窗清單（CGWindowList，含其他進程）一個都沒增加；同一個進程裡
+  普通的 `NSMenu.popUp` 卻畫得出（layer=101，對照組）。最小 AppKit 程式、
+  有 bundle id 的 .app、app 在前台且 key window —— 全部一樣。
+  交一個「按了冇反應」的分享就是 C1 那個投訴的翻版，所以改成自己彈 `NSMenu`：
+  - 第一項是我們自己的「拷貝連結」（系統服務清單裡沒有這個，而它最常用，
+    也最容易被完全驗證：寫 pasteboard 再讀回來）。
+  - 其餘是系統的服務，由 `NSSharingService.sharingServices(forItems:)` 取得並以
+    `canPerform` 過濾 —— 清單隨使用者裝的 app／登入的帳號改變，不寫死。
+  - 代價：`sharingServices` 在 macOS 13 被標為 deprecated（`standardShareMenuItem`
+    在未放進選單前 `submenu` 是 nil，拿不到清單）。這是專案裡唯一的 deprecation
+    警告，是刻意的；若將來它消失，退化為「只有拷貝連結」而不是功能整體消失。
+- items 的形狀（`SharePayload`）：網址一定在；標題只有**非空且與網址不同**時才加
+  （空字串會變成選單裡一格空白）。`about:blank`／`javascript:` 不能分享 ——
+  選單項目灰掉，而不是彈一個空的。
+- 錨點：網址欄左下角（＝「這一頁」在畫面上的位置）。用 contentView 會令選單從
+  視窗正中央彈出來。
 
 ## 9. 符號與 trace 環境（G4）
 

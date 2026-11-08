@@ -132,8 +132,16 @@ enum FindDiagnostics {
         type("needle", in: window)
 
         // 打字會即時觸發搜尋，結果是非同步回來的。
+        //
+        // 等到「有計數**而且**有 active match」才算穩定：Chromium 對一次新的
+        // 搜尋會先回 `17` 個匹配、ordinal = 0，我們補送一次 findNext 之後
+        // 才變 `1/17`。只等 `matchCount != nil` 會剛好停在那一格 ——
+        // 2026-11-08 就是這樣紅了一次（顯示 `–/17`，而產品其實幾十毫秒後
+        // 就會變成 `1/17`）。這是斷言搶在穩態之前，不是產品錯；
+        // 但也不能因此改成「接受 –/17」，那會令真正的壞掉變得看不出來。
         wait {
             controller.debugActiveFind.matchCount != nil
+                && controller.debugActiveFind.activeOrdinal != nil
         } then: {
             check(controller.debugFindQuery == "needle",
                   "打的字真的進了 find bar 的輸入框（現在是「\(controller.debugFindQuery)」）")

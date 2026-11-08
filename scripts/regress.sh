@@ -693,6 +693,40 @@ PY
   expect_contains "拖放：primary 的視窗關掉" "$drag_log" "PASS  最後一個分頁：primary 的視窗已關"
   expect_contains "拖放：Dock 再開補回分頁" "$drag_log" "PASS  Dock 再開：primary 補回一個分頁"
   expect_contains "拖放：診斷結論" "$drag_log" "結果：PASS"
+
+  # ---------------------------------------------------------------- C7 ----
+  #
+  # 服務（Services）與分享。兩層：
+  #   1. 宣告層：`Info.plist` 的 `NSServices`、`NSPortName` 與 bundle 名一致、
+  #      `NSMessage` 與實作的 selector 一致。這三件事任一錯了，服務會
+  #      **出現在別的 app 的選單裡、按下去毫無反應** —— 症狀沒有 log。
+  #   2. 行為層：用真的 `NSPasteboard` 餵文字／NSURL／垃圾給同一個處理函式。
+  # 分享那一條的「選單真的畫在螢幕上」用 CGWindowList 量（layer≠0）。
+  # 真服務（TextEdit → 右鍵 → 服務）要人手，見 M1.5 §8 C7。
+  local share_log="$OUT/share.log"
+  rm -f "$share_log"
+  kill_scope
+  SCOPE_SHARE_TEST=4 SCOPE_SHARE_QUIT=1 "$APP" > "$share_log" 2>&1
+  expect_contains "服務：宣告了 1 條" "$share_log" "PASS  Info.plist 宣告了 1 條服務"
+  expect_contains "服務：NSMessage 一致" "$share_log" "PASS  NSMessage 是 openURLFromService"
+  expect_contains "服務：NSPortName 等於 bundle 名" "$share_log" "PASS  NSPortName 等於 CFBundleName"
+  expect_contains "服務：App 選單裡有服務子選單" "$share_log" "PASS  那個項目的子選單就是 NSApp.servicesMenu"
+  expect_contains "服務：responder chain 找得到" "$share_log" "PASS  responder chain 找得到 openURLFromService"
+  expect_contains "服務：純文字網址被接受" "$share_log" "PASS  純文字網址：換掉了那一個空白分頁"
+  expect_contains "服務：NSURL 開新分頁" "$share_log" "PASS  NSURL：開了一個新分頁"
+  expect_contains "服務：javascript: 被拒絕" "$share_log" "PASS  javascript: 被拒絕"
+  expect_contains "服務：普通文字被拒絕" "$share_log" "PASS  普通文字被拒絕"
+  expect_contains "服務：多行開多個分頁" "$share_log" "PASS  兩行網址：開了兩個分頁"
+  expect_contains "服務：最多 20 個分頁" "$share_log" "PASS  25 條網址：只開上限 20 個"
+  expect_contains "服務：檔案網址可以開" "$share_log" "PASS  檔案網址：新分頁是那個檔案"
+  expect_contains "服務：網址＋標題只開一個" "$share_log" "PASS  網址＋標題同時存在：只開一個分頁"
+  expect_contains "分享：第一項是拷貝連結" "$share_log" "PASS  分享：第一項是「拷貝連結」"
+  expect_contains "分享：有系統服務" "$share_log" "PASS  分享：系統提供了"
+  expect_contains "分享：拷貝連結真的可用" "$share_log" "PASS  分享：拷貝連結寫進 pasteboard"
+  expect_contains "分享：沒有標題的頁照樣可以分享" "$share_log" "PASS  無標題頁：選單照樣有"
+  expect_contains "分享：選單真的畫在螢幕上" "$share_log" "PASS  分享：選單真的畫在螢幕上"
+  expect_contains "分享：選單出現在網址欄下方" "$share_log" "PASS  分享：選單出現在網址欄下方"
+  expect_contains "分享：診斷結論" "$share_log" "結果：PASS（"
 }
 
 

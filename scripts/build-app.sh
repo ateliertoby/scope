@@ -63,6 +63,14 @@ echo "==> 組裝 $APP"
 #
 # 搬去暫存區（`mktemp -d`，由系統清理）同樣得到「乾淨的目標目錄」，
 # 但不需要刪除任何東西，也就不會被守衛擋。
+#
+# 先驗 plist 才搬舊 bundle：壞的 plist 會令 `Bundle.main.infoDictionary` 讀不到
+# 任何鍵（服務、URL scheme 全部「沒有宣告」），而症狀會是「功能壞了」。
+# 驗在搬之前 —— 否則失敗時舊 bundle 已經被搬走，剩下的是一個半成品。
+plutil -lint "$ROOT/Resources/Info.plist" > /dev/null || {
+  echo "✗ Info.plist 格式錯誤：$ROOT/Resources/Info.plist" >&2
+  exit 1
+}
 if [[ -e "$APP" ]]; then
   STALE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/scope-stale.XXXXXX")"
   mv "$APP" "$STALE_DIR/" || {

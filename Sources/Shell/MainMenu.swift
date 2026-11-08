@@ -21,7 +21,12 @@ enum MainMenu {
     static func install(into app: NSApplication) {
         let mainMenu = NSMenu()
 
-        mainMenu.addItem(appMenu())
+        // 服務選單先建：App 選單要把它收進去，而 AppKit 是「有一個
+        // `NSApp.servicesMenu` 才會去填它」。
+        let services = servicesMenu()
+        app.servicesMenu = services
+
+        mainMenu.addItem(appMenu(services: services))
         mainMenu.addItem(fileMenu())
         mainMenu.addItem(editMenu())
         mainMenu.addItem(viewMenu())
@@ -34,13 +39,31 @@ enum MainMenu {
         app.mainMenu = mainMenu
     }
 
+    /// 「服務」子選單。
+    ///
+    /// **空的 `NSMenu` 是正確做法**：內容由 AppKit 每次開啟前填（那是系統與
+    /// 其他 app 的事，不是我們的）。我們的工作只有兩件 —— 把它放進 App 選單，
+    /// 以及在 `Info.plist` 宣告自己的服務（`NSServices`）。
+    ///
+    /// 宣告了但沒有 `NSApp.servicesMenu` 的症狀：**別的 app** 看得到
+    /// 「用 Scope 開啟」，**我們自己**的選單裡卻沒有「服務」——
+    /// 而使用者會以為那個 app 沒有支援服務。
+    private static func servicesMenu() -> NSMenu {
+        NSMenu(title: "服務")
+    }
+
     // MARK: - 各選單
 
-    private static func appMenu() -> NSMenuItem {
+    private static func appMenu(services: NSMenu) -> NSMenuItem {
         let item = NSMenuItem()
         let menu = NSMenu()
 
         menu.addItem(named("關於 Scope", #selector(NSApplication.orderFrontStandardAboutPanel(_:))))
+        menu.addItem(.separator())
+        let servicesItem = NSMenuItem(title: "服務", action: nil, keyEquivalent: "")
+        servicesItem.submenu = services
+        servicesItem.identifier = NSUserInterfaceItemIdentifier("ScopeServicesMenuItem")
+        menu.addItem(servicesItem)
         menu.addItem(.separator())
         menu.addItem(named("隱藏 Scope", #selector(NSApplication.hide(_:)), "h"))
         menu.addItem(named("隱藏其他", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option]))
@@ -65,6 +88,9 @@ enum MainMenu {
         menu.addItem(named("重開已關閉的分頁", #selector(BrowserWindowController.reopenClosedTab(_:)), "t", [.command, .shift]))
         menu.addItem(.separator())
         menu.addItem(named("匯出用量報告…", #selector(BrowserWindowController.exportReport(_:)), "s", [.command, .shift]))
+        // ⌘⇧K 是「分享」自己的鍵（不是任何系統保留鍵）。刻意不放進工具列：
+        // 我們的工具列只有網址欄，多一粒按鈕會令它變成 Chrome 的樣子。
+        menu.addItem(named("分享…", #selector(BrowserWindowController.sharePage(_:)), "k", [.command, .shift]))
         menu.addItem(.separator())
         // ⌥⌘L 跟 Safari 一樣。刻意不用 ⌘⇧J（Chrome 的「下載」是 ⌘⇧J 之外的
         // 位置其實是 DevTools）—— 學一半的快捷鍵比沒有更難記。

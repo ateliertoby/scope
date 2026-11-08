@@ -66,6 +66,38 @@
 	</array>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<!-- C7：向系統宣告一個「服務」。
+	     `NSMessage` 是**訊息名稱**，不是 selector —— 實際被呼叫的是
+	     `openURLFromService:userData:error:`，由 AppDelegate 實作。
+	     `NSPortName` 要等於 `CFBundleName`（服務提供者就是用這個名字註冊的）；
+	     不一致的症狀是服務出現在別的 app 的選單裡、按下去毫無反應。
+	     `NSSendTypes` 決定我們**收得到**哪幾種選取：
+	       - `public.url`：在 Safari 選一條連結
+	       - `public.utf8-plain-text`：在 TextEdit／任何 app 選一段文字
+	       - `NSStringPboardType`：舊 app 用的別名（仍然有人送）
+	       - `public.file-url`：在 Finder 選一個檔案（.html、圖片）
+	     少一個型別，對應的那種選取就不會出現我們 —— 而不是「出現了但沒反應」。 -->
+	<key>NSServices</key>
+	<array>
+		<dict>
+			<key>NSMenuItem</key>
+			<dict>
+				<key>default</key>
+				<string>用 Scope 開啟</string>
+			</dict>
+			<key>NSMessage</key>
+			<string>openURLFromService</string>
+			<key>NSPortName</key>
+			<string>Scope</string>
+			<key>NSSendTypes</key>
+			<array>
+				<string>public.url</string>
+				<string>public.utf8-plain-text</string>
+				<string>NSStringPboardType</string>
+				<string>public.file-url</string>
+			</array>
+		</dict>
+	</array>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSSupportsAutomaticGraphicsSwitching</key>

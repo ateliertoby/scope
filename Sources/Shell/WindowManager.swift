@@ -38,6 +38,19 @@ final class WindowManager {
 
     var primaryController: BrowserWindowController? { primary }
 
+    /// 選單／服務動作應該作用在哪一個視窗：**key window 優先**，否則 primary。
+    ///
+    /// 為甚麼不是直接用 primary：C6 之後可以有幾個視窗，而「用 Scope 開啟」
+    /// 是使用者對著某個視窗按的 —— 把分頁開在另一個視窗（甚至在它後面）
+    /// 會令使用者以為沒有反應。沒有 key window 時（視窗被關掉、或動作來自
+    /// 服務而不是點擊）才退回 primary。
+    var frontController: BrowserWindowController? {
+        if let key = NSApp.keyWindow?.windowController as? BrowserWindowController {
+            return key
+        }
+        return primary
+    }
+
     /// 所有**可見**視窗的 frame（螢幕座標）。
     ///
     /// 要包含所有視窗，不是只有來源那一個：否則「由 A 視窗拖到 B 視窗」

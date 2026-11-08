@@ -59,6 +59,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         WindowManager.shared.prepareForTermination()
     }
 
+    // MARK: - 服務（C7）
+
+    /// 「服務」選單的收件人。`Info.plist` 的 `NSServices` → `NSMessage`
+    /// 寫的是 `openURLFromService`，所以 selector 必須是
+    /// `openURLFromService:userData:error:`（三段）。
+    ///
+    /// 為甚麼放在 `AppDelegate` 而不是某個 view：`pbs` 沿 responder chain
+    /// 找實作，而 `NSApplication` 的搜尋範圍包含 delegate。放在 view 上的話，
+    /// 只要 first responder 換成 `NSWindow`（關一個分頁就會），鏈就跳過它，
+    /// 服務就變成「選單有、按了沒反應」。
+    ///
+    /// `error` 是 out 參數：回 `nil` 代表成功，回字串系統會顯示一個 alert。
+    /// 靜靜失敗是我們最不想要的結果（使用者無法分辨「沒有反應」與「壞了」）。
+    @objc func openURLFromService(_ pasteboard: NSPasteboard,
+                                  userData: String,
+                                  error: AutoreleasingUnsafeMutablePointer<NSString?>) {
+        if let message = ServicesBridge.handle(pasteboard) {
+            error.pointee = message as NSString
+        }
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         if ProcessInfo.processInfo.environment["SCOPE_CEF_TRACE"] != nil {
             let windows = NSApp.windows.map {
