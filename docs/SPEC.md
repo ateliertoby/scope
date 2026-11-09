@@ -296,12 +296,17 @@ struct LongTaskSample {
 
 ### T1（M0–M1 必須有）
 
-- [ ] 原生 `NSWindow`（`NSWindowStyleMask.fullSizeContentView`、`titlebarAppearsTransparent`、自訂 titlebar 高度）
-- [ ] 自訂 tab strip（`NSView` + 手寫 drag & drop；**不用 SwiftUI**）
-- [ ] ⌘L omnibox（自繪 suggestion list）、⌘T／⌘W／⌘⇧T／⌘1–9
-- [ ] ⌘K command palette（SwiftUI）
-- [ ] 標準 Edit／View／History／Window 選單 + 正確 `validateMenuItem`（呢個係「像 Mac app」的最大來源）
-- [ ] 右鍵選單（CEF context menu → `NSMenu`）
+- [x] 原生 `NSWindow`（`NSWindowStyleMask.fullSizeContentView`、`titlebarAppearsTransparent`、自訂 titlebar 高度）
+      —— `BrowserWindowController.swift:98–106`；標題列高度由 `TabStripView.Metrics.height = 36` 決定
+- [x] 自訂 tab strip（`NSView` + 手寫 drag & drop；**不用 SwiftUI**）
+      —— `TabStripView: NSView`，拖放三段自己實作（見 §8.2）；SwiftUI 只用在命令面板與下載面板
+- [x] ⌘L omnibox（自繪 suggestion list）、⌘T／⌘W／⌘⇧T／⌘1–9
+      —— `MainMenu.swift:82–88`（⌘L／⌘T／⌘W／⌘⇧T）與 `:166–176`（⌘1–⌘8 選第 n 個、⌘9 最後一個）
+- [x] ⌘K command palette（SwiftUI）—— `CommandPalette.swift`（`NSHostingView` + 無邊框視窗）
+- [x] 標準 Edit／View／History／Window 選單 + 正確 `validateMenuItem`（呢個係「像 Mac app」的最大來源）
+      —— `BrowserWindowController.swift:912`；狀態由 `BrowserCommands` 每次分頁變更重算，不在驗證時碰 `TabStore`
+- [x] 右鍵選單（CEF context menu → `NSMenu`）—— `ScopeBrowserView.mm` 的 `CefContextMenuHandler`
+      （`OnBeforeContextMenu` → `ContextMenuBuilder` 純函式 → `NSMenu`；**觀感**要用家判斷，見 M1.5 §8 C1）
 - [x] Services 選單（支援「用 Scope 開啟選中的 URL」）—— M1.5 C7：`NSServices` 宣告 + `NSApp.servicesMenu`；訊息落在 `AppDelegate`（responder chain 查得到，這一條是診斷的一部分）。**沒有**用 `NSPerformService`：那是「我們去叫別的 app 做事」，方向相反（見 §8.9）
 - [x] 分享 —— M1.5 C7：**不是** `NSSharingServicePicker`。實測它在這部機畫不出任何視窗（連最小 AppKit 程式也一樣），所以自建 `NSMenu`：拷貝連結（我們實作）＋ 系統服務清單（`sharingServices`，依帳號／安裝的 app 而變）。理由與代價見 §8.9
 - [x] 拖放：URL 拖入、tab 拖出成新 window、圖片／檔案拖入 web view —— M1.5 C6：`URL`／檔案／像網址的文字拖到分頁列 → 開分頁（`javascript:` 與普通文字拒絕，並記下原因）；檔案拖到 `<input type=file>` 與 URL 拖到頁面**由 Chromium 自己的放置目標處理**（用合成 `NSDraggingInfo` 驗到：檔案進到 input、URL 在同一分頁導航）；tab 拖出 → 新視窗同 URL、原 tab 關閉（**選項 A：不保留 back/forward 與頁面狀態**，見 §8.2）。跨視窗搬 tab 做不到（browser 綁定建立時的 `CefWindowInfo`）
@@ -423,6 +428,29 @@ struct LongTaskSample {
 > （兩臂的 renderer 數目 19 vs 18，多一個 OOPIF 就是多一個進程）。
 > 量觀測層要用**內容固定**的閒置探針（`MODE=idle ./scripts/soak-ab.sh`）。
 > 詳見 `docs/plans/M2.md` §12。
+
+> **2026-11-09 第四次實測（M1.5 C8）：啟動沒有變慢，變慢的是我的量法。**
+>
+> | 指標 | 實測 | 判定 |
+> |---|---|---|
+> | 啟動 → 首頁可見（預熱後 5 次，三次獨立量測） | 中位數 **571／626／553ms** | 900ms 內 |
+> | 啟動分段（穩態） | `dlopen` **35–55ms**、`CefExecuteProcess` **0–5ms**、`CefInitialize` **84–105ms** | 與 M1 同級 |
+> | 30 分鐘 soak（10 個真實網站） | 0 renderer 崩潰、0 主執行緒卡頓、0 新 crash；記憶體 +22.0%（300s 基線 1.46GB → 結束 1.78GB） | PASS（門檻 35%） |
+> | 觀測層成本（soak 期間） | 1.65＋1.00＋0.39 ms／秒 ≈ **0.30%** 一個核心 | 遠低於 1% |
+>
+> **C1–C7 之後第一次量到「引擎 683ms、最慢 3034ms」，看起來像回歸，其實是量測緊接
+> 在 `build-app.sh` 之後** —— 磁碟剛寫完幾百 MB，`dlopen` 341MB 的 framework 全部要
+> 從磁盤讀。分段之後看得清清楚楚：那一次的 `dlopen` 累計 2564ms，而 `CefInitialize`
+> 仍然是 84–105ms。
+>
+> 所以量測協定改成「先預熱一次、丟棄」。**判定條件沒有放寬**（最慢一次 ≤ 900ms
+> 仍然不變），預熱那次的數字也仍然印出來（實測 887ms／367ms 引擎），
+> 因為它正好是「冷 dlopen 有多貴」的唯一證據。
+>
+> 分段計時（`ScopeEngine.mm` 的 `TraceStep`）是這一輪唯一新增的程式碼，而它是
+> 為了回答「我們的東西有沒有拖慢引擎」——`CefClient` 的 `Get*Handler` 是 O(1)，
+> 實測也確認了；但「沒有拖慢」這句話在分段之前是**推測**，現在是數字。
+
 
 ---
 
@@ -550,8 +578,9 @@ struct LongTaskSample {
 | 里程碑 | 內容 | 退出條件（可驗證） |
 |---|---|---|
 | **M0 骨架** | AppKit window、tab strip、⌘K palette、stub content view，**無 CEF** | `swift build` + `scripts/build-app.sh` 出得到可跑的 `.app`；10 個 tab 可開關、可拖放排序 |
-| **M1 接上 CEF** | 官方 CEF binary、windowed、導航、上下頁、omnibox | 連續瀏覽 10 個真實網站 30 分鐘無 crash；⌘L／⌘T／⌘W 全部正常；中文輸入法在輸入框正常（候選字窗位置正確） |
-| **M2 觀測 v1** | L1 面板、per-tab CPU／RSS／網路、匯出報告 | 在 3 次點擊內指出「邊個 tab 食最多 CPU 同邊個 origin 主導」；對一個真實的重網站，歸因結果與 Chrome Task Manager 差距 < 20% |
+| **M1 接上 CEF** ✅ 2026-11-01 | 官方 CEF binary、windowed、導航、上下頁、omnibox | 連續瀏覽 10 個真實網站 30 分鐘無 crash；⌘L／⌘T／⌘W 全部正常；中文輸入法在輸入框正常（候選字窗位置正確） |
+| **M1.5 T1 收尾** ✅ 2026-11-09 | C1 動作通道（`OnBeforePopup` + 右鍵）、C2 find bar、C3 下載、C4 會話恢復、C5 預設瀏覽器、C6 拖放、C7 Services／Share | 回歸由 74 → **170** 條全綠；每個新斷言都做過「改壞會紅」；30 分鐘 soak 無泄漏；啟動中位數 **571–626ms**（預算 900）；T1 的 13 個 checkbox 全部 `[x]`（tab 拖出按選項 A，代價寫在 §8.8） |
+| **M2 觀測 v1** ⚠ 2026-11-05（功能完成；**Chrome 對照 < 20% 未驗**，等 Chrome Task Manager 的數字） | L1 面板、per-tab CPU／RSS／網路、匯出報告 | 在 3 次點擊內指出「邊個 tab 食最多 CPU 同邊個 origin 主導」；對一個真實的重網站，歸因結果與 Chrome Task Manager 差距 < 20% |
 | **M3 休眠 + 會話** | §5.5、§8.2 | G5 達成；重啟後 tab 全部恢復，只有 active 載入 |
 | **M4 符號** | 自 build + `Debug-component`、trace → source line | 在 profile 中由一個 > 200ms 的 layout 追到 `third_party/blink/renderer/` 具體檔案行號 |
 | **M5 分發**（僅產品路線） | 簽名、公證、更新 | 在乾淨機器上雙擊可開；自動更新可從 N-1 升到 N |

@@ -727,6 +727,28 @@ PY
   expect_contains "分享：選單真的畫在螢幕上" "$share_log" "PASS  分享：選單真的畫在螢幕上"
   expect_contains "分享：選單出現在網址欄下方" "$share_log" "PASS  分享：選單出現在網址欄下方"
   expect_contains "分享：診斷結論" "$share_log" "結果：PASS（"
+
+  # ----------------------------------------------------------------- C8 ---
+  #
+  # 啟動時間的分段 trace 本身是一把量尺。一支量尺被靜靜拆掉，比數字變差更難發現
+  # —— 「引擎 850ms」與「引擎 850ms（dlopen 40 + init 100 + dyld 700）」是
+  # 兩個完全不同的結論（C8 就是靠它分清「我們的 handler 拖慢」與「機器磁碟冷」）。
+  #
+  # 這裡只斷言「量尺還在」與「它會講話」，**不**斷言 900ms 預算：
+  # 回歸機器忙的時候，5 次取樣可能出現一次超過 900ms，那會令回歸本身不穩，
+  # 而預算判定是 C8 手動量測的事（結果寫在 M1.5 §8）。
+  local startup_log="$OUT/startup.log"
+  rm -f "$startup_log"
+  kill_scope
+  SCOPE_STARTUP_TRACE=1 SCOPE_QUIT_AFTER=4 "$APP" > "$startup_log" 2>&1
+  expect_contains "啟動：dlopen 分段" "$startup_log" "step dlopen framework"
+  expect_contains "啟動：CefExecuteProcess 分段" "$startup_log" "step CefExecuteProcess"
+  expect_contains "啟動：CefInitialize 分段" "$startup_log" "step CefInitialize"
+  expect_contains "啟動：首頁里程碑" "$startup_log" "首頁載入完成"
+  # 量測協定（預熱一次不計入）也要鎖住，否則「前兩次受編譯污染」會再發生一次。
+  # 直接 grep 腳本本體，不要 `cat` 成變數：`grep -F` 對多行 pattern 是「任何一行
+  # 匹配就算中」，那會令這一條在協定被改壞之後仍然綠。
+  expect_contains "啟動：量測腳本有預熱步" "$ROOT/scripts/startup.sh" "預熱，不計入"
 }
 
 

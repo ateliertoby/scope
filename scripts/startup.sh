@@ -33,6 +33,23 @@ echo "注意：這是暖 page cache 的數字。真正的冷啟（開機後第�
 echo "      主要是讀 341MB 的 framework；本機沒法在不重開機的情況下重現。"
 echo ""
 
+# 預熱一次（不計入）：`dlopen` 341MB 的 framework 是否在 page cache，
+# 決定「引擎初始化」是 250ms 還是 2500ms。M1 量到 195–291ms 很穩，是因為
+# 那時 framework 已經暖；C8 直接在 `build-app.sh` 之後跑，前兩次量到
+# 683–3034ms —— 那是**編譯剛寫完大量檔案、磁碟還在忙**，不是我們的程式變慢。
+# 分段證據（`SCOPE_STARTUP_TRACE` 的 step）：穩態時 dlopen 35–55ms、
+# `CefInitialize` 84–105ms，與 M1 同級。
+#
+# 所以協定固定為「先預熱一次、丟棄，再量」。這不是為了讓數字好看 ——
+# 判定條件（最慢一次 ≤ 900ms）沒有放寬，而且預熱那次的數字仍然印出來。
+pkill -f "Scope.app/Contents/MacOS/Scope" 2>/dev/null
+sleep 1.2
+SCOPE_STARTUP_TRACE=1 SCOPE_QUIT_AFTER=4 "$APP" > "$OUT/warmup.log" 2>&1
+printf "  （預熱，不計入）引擎 %s ｜ 首頁 %s\n" \
+  "$(grep -m1 '引擎初始化完成' "$OUT/warmup.log" | grep -oE '[0-9]+ ms' | head -1)" \
+  "$(grep -m1 '首頁載入完成' "$OUT/warmup.log" | grep -oE '[0-9]+ ms' | head -1)"
+sleep 0.5
+
 declare -a TOTAL
 for i in $(seq 1 "$RUNS"); do
   # 一定要先殺掉舊實例：Chromium 的 process singleton 會令第二次 init 失敗，

@@ -11,8 +11,12 @@
 
 #include <atomic>
 #include <cstdio>
+#include <ctime>
 #include <string>
 #include <vector>
+
+#include <libproc.h>
+#include <sys/proc_info.h>
 
 /// renderer 非正常結束的累計次數。
 ///
@@ -87,6 +91,51 @@ NSString *DefaultLogPath() {
   return [base stringByAppendingPathComponent:@"cef.log"];
 }
 
+/// 自進程啟動（含 dyld）以來的毫秒數。原點與 Swift 的 `StartupTrace` 相同
+/// （`proc_pidinfo` 的 `pbi_start_tvsec/usec`），所以這裡的數字可以直接
+/// 與 `[startup] 引擎初始化完成 N ms` 那條對照。
+double SinceProcessStart() {
+  static double origin = [] {
+    struct proc_bsdinfo info;
+    int size = sizeof(info);
+    int got = proc_pidinfo(getpid(), PROC_PIDTBSDINFO, 0, &info, size);
+    if (got != size) {
+      return 0.0;
+    }
+    return (double)info.pbi_start_tvsec + (double)info.pbi_start_tvusec / 1e6;
+  }();
+  struct timeval now;
+  gettimeofday(&now, nullptr);
+  double current = (double)now.tv_sec + (double)now.tv_usec / 1e6;
+  return origin > 0.0 ? (current - origin) * 1000.0 : 0.0;
+}
+
+/// 印一段的累計與增量。
+///
+/// 為什麼要分段：`SCOPE_STARTUP_TRACE` 只有一個「引擎初始化完成」里程碑，
+/// 它把三件完全不同的事壓成一個數字 —— `dlopen` 341MB 的 framework
+/// （受 page cache／磁碟狀態影響，屬於環境）、`CefExecuteProcess`
+/// （主進程正常拿到 -1，幾乎 0）、以及 `CefInitialize`（真正的工作）。
+/// 混在一起時，「引擎 850ms」分不出是**我們的 handler 拖慢了初始化**，
+/// 還是**這部機這一刻的磁碟冷**。C8 要回答的正是前者。
+void TraceStep(const char *label, double *previous) {
+  if (getenv("SCOPE_STARTUP_TRACE") == nullptr) {
+    return;
+  }
+  double now = SinceProcessStart();
+  // 取不到進程啟動時間時印「—」，不印 0。0 會被讀成「這一段不用時間」，
+  // 而真相是「量不到」—— 這是本專案反覆付出代價的一類錯誤。
+  if (now <= 0.0) {
+    fprintf(stdout, "[startup]   step %-20s      — ms\n", label);
+    fflush(stdout);
+    return;
+  }
+  fprintf(stdout, "[startup]   step %-20s %6.0f ms  (+%5.0f)\n",
+          label, now, now - *previous);
+  fflush(stdout);
+  *previous = now;
+}
+
 /// 從已載入（或未載入）的 framework bundle 讀執行期版本。
 NSString *FrameworkVersion() {
   NSString *frameworks = [[NSBundle mainBundle] privateFrameworksPath];
@@ -112,6 +161,8 @@ NSString *FrameworkVersion() {
     return YES;
   }
 
+  double step = SinceProcessStart();
+
   if (g_loader == nullptr) {
     g_loader = new CefScopedLibraryLoader();
     if (!g_loader->LoadInMain()) {
@@ -121,6 +172,7 @@ NSString *FrameworkVersion() {
       g_loader = nullptr;
       return NO;
     }
+    TraceStep("dlopen framework", &step);
   }
 
   if (g_logPath == nil) {
@@ -138,6 +190,7 @@ NSString *FrameworkVersion() {
   if (exitCode >= 0) {
     exit(exitCode);
   }
+  TraceStep("CefExecuteProcess", &step);
 
   CefSettings settings;
   // M1 明確不啟用 sandbox：ad-hoc 簽名 + sandbox 只會製造假 bug。
@@ -157,6 +210,7 @@ NSString *FrameworkVersion() {
   }
 
   g_initialized = CefInitialize(mainArgs, settings, app, nullptr);
+  TraceStep("CefInitialize", &step);
   return g_initialized;
 }
 
