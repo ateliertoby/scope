@@ -105,6 +105,10 @@ func boot() {
     // 診斷用：SCOPE_SHARE_TEST=N —— C7：服務（Services）與分享面板。
     ShareDiagnostics.scheduleIfRequested()
 
+    // 診斷用：SCOPE_PIDMAP_AFTER=N —— 印出「分頁 → renderer pid」對應表。
+    // 沒有它，對照 Chrome 時只能靠記憶體大小猜哪個 pid 是哪個站。
+    PidMapDiagnostics.scheduleIfRequested()
+
     // 診斷用：SCOPE_DUMP_CEF_AFTER=N 之後，用 GetText / PrintToPDF 驗證真的 render 了。
     CEFDiagnostics.scheduleIfRequested()
 

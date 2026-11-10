@@ -461,9 +461,14 @@ struct LongTaskSample {
 > | Hacker News | 38.5 | 20.5 | +18.0 |
 > | Swift.org | 93.4 | 56.6 | **+36.8** |
 >
-> 中位數 **65%**、最大 88% → 按計劃 §8 的規則 **FAIL**。但差距的形狀是
-> **每進程固定 ~16MB**（四頁都是 +16.6～20.8），扣掉之後前四頁的內容記憶體
-> 只差 1–13%。`vmmap` 顯示那 16MB 集中在 `__DATA_CONST`（Chrome 的 framework
+> 用**同一刻、兩邊都靜置 12 分鐘以上**的穩定值重測：Scope 36.1／79.1／60.6／39.3／77.6
+> 對 Chrome 19.8／58.7／39.0／20.5／50.9，**中位數 55.4%、最大 91.7% → 仍然 FAIL**。
+> 絕對差 **+16.3～+26.7MB**，比百分比穩定得多。第一次的 65% 含「量到載入後峰值」
+> 的偏差（`report.sh` 只等 75 秒 —— 那是協定缺陷，不是產品缺陷）。
+>
+> 按計劃 §8 的規則結論是 **FAIL**。但差距的形狀是
+> **每進程固定 ~16MB**（穩定值：四頁 +16.3～21.6，Swift +26.7），扣掉之後
+> 前四頁的內容記憶體只差 1–13%。`vmmap` 顯示那 16MB 集中在 `__DATA_CONST`（Chrome 的 framework
 > 在 dyld shared cache、CEF 的不在）與 PartitionAlloc arena（Chrome 有記憶體
 > 壓力信號會 trim，CEF 沒有）。H3（Task Manager 的 Memory Footprint ＝
 > `phys_footprint`）用 Process ID 逐個對過，差異 ≤ 0.4MB。
