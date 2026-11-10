@@ -362,6 +362,11 @@ run_cef() {
   rm -f "$obs_log"
   rm -rf "$obs_reports"
   mkdir -p "$obs_reports"
+  # 觀測層的成本斷言（取樣 < 10ms／秒）在機器忙的時候會失真：
+  # 2026-11-10 實測同一個 binary，load 5.36 時 12.7ms（紅）、load 3.63 時 2.8ms（綠）。
+  # 那不是產品回歸，是「量測成本」這件事本身受負載影響。所以把當刻的負載印出來 ——
+  # 下次紅的時候一眼看得出是產品還是機器，不用再花七分鐘重跑一次去分辨。
+  echo "  （機器負載：$(uptime | sed 's/.*load averages: //')）"
   SCOPE_OBS_REPORT_DIR="$obs_reports" ./scripts/observe.sh "$obs_log" > /dev/null 2>&1
   exit_code=$?
 
