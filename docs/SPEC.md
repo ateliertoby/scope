@@ -451,6 +451,27 @@ struct LongTaskSample {
 > 為了回答「我們的東西有沒有拖慢引擎」——`CefClient` 的 `Get*Handler` 是 O(1)，
 > 實測也確認了；但「沒有拖慢」這句話在分段之前是**推測**，現在是數字。
 
+> **2026-11-10 第五次實測（M2 的 Chrome 對照）：不是比例膨脹，是每個 renderer 的固定成本。**
+>
+> | 分頁 | Scope | Chrome | 差 |
+> |---|--:|--:|--:|
+> | Example Domain | 36.5 | 19.7 | +16.8 |
+> | Wikipedia | 75.3 | 58.7 | +16.6 |
+> | Python.org | 57.2 | 36.4 | +20.8 |
+> | Hacker News | 38.5 | 20.5 | +18.0 |
+> | Swift.org | 93.4 | 56.6 | **+36.8** |
+>
+> 中位數 **65%**、最大 88% → 按計劃 §8 的規則 **FAIL**。但差距的形狀是
+> **每進程固定 ~16MB**（四頁都是 +16.6～20.8），扣掉之後前四頁的內容記憶體
+> 只差 1–13%。`vmmap` 顯示那 16MB 集中在 `__DATA_CONST`（Chrome 的 framework
+> 在 dyld shared cache、CEF 的不在）與 PartitionAlloc arena（Chrome 有記憶體
+> 壓力信號會 trim，CEF 沒有）。H3（Task Manager 的 Memory Footprint ＝
+> `phys_footprint`）用 Process ID 逐個對過，差異 ≤ 0.4MB。
+>
+> 詳見 `docs/reports/2026-11-10-chrome-compare.md`。**這一條未達成，沒有調參數
+> 讓它變成 18%。**
+
+
 
 ---
 
@@ -580,7 +601,7 @@ struct LongTaskSample {
 | **M0 骨架** | AppKit window、tab strip、⌘K palette、stub content view，**無 CEF** | `swift build` + `scripts/build-app.sh` 出得到可跑的 `.app`；10 個 tab 可開關、可拖放排序 |
 | **M1 接上 CEF** ✅ 2026-11-01 | 官方 CEF binary、windowed、導航、上下頁、omnibox | 連續瀏覽 10 個真實網站 30 分鐘無 crash；⌘L／⌘T／⌘W 全部正常；中文輸入法在輸入框正常（候選字窗位置正確） |
 | **M1.5 T1 收尾** ✅ 2026-11-09 | C1 動作通道（`OnBeforePopup` + 右鍵）、C2 find bar、C3 下載、C4 會話恢復、C5 預設瀏覽器、C6 拖放、C7 Services／Share | 回歸由 74 → **170** 條全綠；每個新斷言都做過「改壞會紅」；30 分鐘 soak 無泄漏；啟動中位數 **571–626ms**（預算 900）；T1 的 13 個 checkbox 全部 `[x]`（tab 拖出按選項 A，代價寫在 §8.8） |
-| **M2 觀測 v1** ⚠ 2026-11-05（功能完成；**Chrome 對照 < 20% 未驗**，等 Chrome Task Manager 的數字） | L1 面板、per-tab CPU／RSS／網路、匯出報告 | 在 3 次點擊內指出「邊個 tab 食最多 CPU 同邊個 origin 主導」；對一個真實的重網站，歸因結果與 Chrome Task Manager 差距 < 20% |
+| **M2 觀測 v1** ⚠ 2026-11-05（功能完成；**Chrome 對照未達成**） | L1 面板、per-tab CPU／RSS／網路、匯出報告 | 在 3 次點擊內指出「邊個 tab 食最多 CPU 同邊個 origin 主導」；對一個真實的重網站，歸因結果與 Chrome Task Manager 差距 < 20% |
 | **M3 休眠 + 會話** | §5.5、§8.2 | G5 達成；重啟後 tab 全部恢復，只有 active 載入 |
 | **M4 符號** | 自 build + `Debug-component`、trace → source line | 在 profile 中由一個 > 200ms 的 layout 追到 `third_party/blink/renderer/` 具體檔案行號 |
 | **M5 分發**（僅產品路線） | 簽名、公證、更新 | 在乾淨機器上雙擊可開；自動更新可從 N-1 升到 N |

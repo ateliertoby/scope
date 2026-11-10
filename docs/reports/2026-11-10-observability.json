@@ -1,0 +1,377 @@
+{
+  "engine" : {
+    "cef" : "156.0.14+g4fa4ab5+chromium-156.0.8078.48",
+    "level" : "sampling",
+    "levelLabel" : "L1 取樣"
+  },
+  "generatedAt" : "2026-11-10T11:14:56Z",
+  "health" : {
+    "cancelledRequests" : 0,
+    "droppedEvents" : 0,
+    "sequenceGaps" : 0,
+    "truncatedURLs" : 1
+  },
+  "network" : {
+    "attributedBytes" : 2196743,
+    "bytesByType" : {
+      "css" : 206553,
+      "document" : 121819,
+      "font" : 139709,
+      "image" : 925452,
+      "other" : 419287,
+      "script" : 381243,
+      "xhr" : 2680
+    },
+    "consistent" : true,
+    "totalBytes" : 2196743,
+    "totalRequests" : 103,
+    "unattributedBytes" : 0,
+    "unattributedRequests" : 0,
+    "unknownByteRequests" : 0
+  },
+  "renderer" : {
+    "allBytes" : 377674240,
+    "attributedBytes" : 350850816,
+    "consistent" : true
+  },
+  "sampling" : {
+    "hz" : 1,
+    "samples" : 63,
+    "seconds" : 62.365604043006897
+  },
+  "schema" : "scope.observability/1",
+  "slowest" : [
+    {
+      "bytes" : 2258,
+      "durationMS" : 1461.1403330000001,
+      "httpStatus" : 200,
+      "tabTitle" : "Swift Programming Language",
+      "ttfbMS" : 1460.393417,
+      "type" : "image",
+      "url" : "https://www.swift.org/assets/images/icon-mastodon.svg"
+    },
+    {
+      "bytes" : 669,
+      "durationMS" : 1441.1755000000001,
+      "httpStatus" : 200,
+      "tabTitle" : "Swift Programming Language",
+      "ttfbMS" : 1440.116209,
+      "type" : "image",
+      "url" : "https://www.swift.org/assets/images/icon-feed.svg"
+    },
+    {
+      "bytes" : 364805,
+      "durationMS" : 1420.4344169999999,
+      "httpStatus" : 200,
+      "tabTitle" : "Swift Programming Language",
+      "ttfbMS" : 1410.119042,
+      "type" : "image",
+      "url" : "https://www.swift.org/assets/images/landing-page/swoops/swoop-0.png"
+    },
+    {
+      "bytes" : 782,
+      "durationMS" : 994.76754200000005,
+      "httpStatus" : 200,
+      "tabTitle" : "Swift Programming Language",
+      "ttfbMS" : 991.88266699999997,
+      "type" : "image",
+      "url" : "https://www.swift.org/assets/images/icon-bluesky.svg"
+    },
+    {
+      "bytes" : 432,
+      "durationMS" : 988.96666700000003,
+      "httpStatus" : 200,
+      "tabTitle" : "Swift Programming Language",
+      "ttfbMS" : 987.506125,
+      "type" : "image",
+      "url" : "https://www.swift.org/assets/images/icon-x.svg"
+    }
+  ],
+  "tabs" : [
+    {
+      "cpuMedian60s" : 0,
+      "cpuPercent" : 0.35200070118432963,
+      "cpuSamples" : 60,
+      "footprintBytes" : 35294464,
+      "id" : "A8452B83-8FBF-41DF-A9A2-284AAA77DC83",
+      "index" : 1,
+      "isOpen" : true,
+      "isShared" : false,
+      "network" : {
+        "bytes" : 2110,
+        "bytesByType" : {
+          "document" : 2110
+        },
+        "consistent" : true,
+        "hiddenOriginCount" : 0,
+        "origins" : [
+          {
+            "bytes" : 2110,
+            "origin" : "file:",
+            "requests" : 1,
+            "thirdParty" : false
+          }
+        ],
+        "otherOriginBytes" : 0,
+        "overflowBytes" : 0,
+        "requests" : 1,
+        "thirdPartyBytes" : 0,
+        "thirdPartyShare" : 0,
+        "unknownByteRequests" : 0
+      },
+      "processCount" : 1,
+      "state" : "ok",
+      "title" : "新分頁"
+    },
+    {
+      "cpuMedian60s" : 0,
+      "cpuPercent" : 0.017832494559718221,
+      "cpuSamples" : 60,
+      "footprintBytes" : 38292736,
+      "id" : "1BF414EE-CB0B-4C5A-963B-08C204FAC36F",
+      "index" : 2,
+      "isOpen" : true,
+      "isShared" : false,
+      "network" : {
+        "bytes" : 1713,
+        "bytesByType" : {
+          "document" : 334,
+          "script" : 1379
+        },
+        "consistent" : true,
+        "hiddenOriginCount" : 0,
+        "origins" : [
+          {
+            "bytes" : 1713,
+            "origin" : "https://example.com",
+            "requests" : 2,
+            "thirdParty" : false
+          }
+        ],
+        "otherOriginBytes" : 0,
+        "overflowBytes" : 0,
+        "requests" : 2,
+        "thirdPartyBytes" : 0,
+        "thirdPartyShare" : 0,
+        "unknownByteRequests" : 0
+      },
+      "processCount" : 1,
+      "state" : "ok",
+      "title" : "Example Domain"
+    },
+    {
+      "cpuMedian60s" : 4.0936678591290709,
+      "cpuPercent" : 5.245438079298272,
+      "cpuSamples" : 60,
+      "footprintBytes" : 79007040,
+      "id" : "F7F19F23-C975-48DF-89D9-454B2C2EC7A5",
+      "index" : 3,
+      "isOpen" : true,
+      "isShared" : false,
+      "network" : {
+        "bytes" : 264269,
+        "bytesByType" : {
+          "css" : 27614,
+          "document" : 67686,
+          "image" : 97830,
+          "other" : 0,
+          "script" : 71139
+        },
+        "consistent" : true,
+        "hiddenOriginCount" : 0,
+        "origins" : [
+          {
+            "bytes" : 223943,
+            "origin" : "https://en.wikipedia.org",
+            "requests" : 28,
+            "thirdParty" : false
+          },
+          {
+            "bytes" : 39736,
+            "origin" : "https://thumb.wikimedia.org",
+            "requests" : 3,
+            "thirdParty" : true
+          },
+          {
+            "bytes" : 590,
+            "origin" : "https://upload.wikimedia.org",
+            "requests" : 2,
+            "thirdParty" : true
+          }
+        ],
+        "otherOriginBytes" : 0,
+        "overflowBytes" : 0,
+        "requests" : 33,
+        "thirdPartyBytes" : 40326,
+        "thirdPartyShare" : 0.15259451543692223,
+        "unknownByteRequests" : 0
+      },
+      "processCount" : 1,
+      "state" : "ok",
+      "title" : "Web browser - Wikipedia"
+    },
+    {
+      "cpuMedian60s" : 0.05729557396723519,
+      "cpuPercent" : 0.17660872311380313,
+      "cpuSamples" : 60,
+      "footprintBytes" : 59968896,
+      "id" : "695D1302-6249-4B0E-98C9-6D2E1E1296F9",
+      "index" : 4,
+      "isOpen" : true,
+      "isShared" : false,
+      "network" : {
+        "bytes" : 467767,
+        "bytesByType" : {
+          "css" : 158535,
+          "document" : 11786,
+          "font" : 139709,
+          "image" : 28863,
+          "script" : 126194,
+          "xhr" : 2680
+        },
+        "consistent" : true,
+        "hiddenOriginCount" : 0,
+        "origins" : [
+          {
+            "bytes" : 355931,
+            "origin" : "https://www.python.org",
+            "requests" : 24,
+            "thirdParty" : false
+          },
+          {
+            "bytes" : 109991,
+            "origin" : "https://ajax.googleapis.com",
+            "requests" : 3,
+            "thirdParty" : true
+          },
+          {
+            "bytes" : 1601,
+            "origin" : "https://analytics.python.org",
+            "requests" : 2,
+            "thirdParty" : false
+          },
+          {
+            "bytes" : 227,
+            "origin" : "https://2p66nmmycsj3.statuspage.io",
+            "requests" : 1,
+            "thirdParty" : true
+          },
+          {
+            "bytes" : 17,
+            "origin" : "https://console.python.org",
+            "requests" : 1,
+            "thirdParty" : false
+          }
+        ],
+        "otherOriginBytes" : 0,
+        "overflowBytes" : 0,
+        "requests" : 31,
+        "thirdPartyBytes" : 110218,
+        "thirdPartyShare" : 0.2356258564627261,
+        "unknownByteRequests" : 0
+      },
+      "processCount" : 1,
+      "state" : "ok",
+      "title" : "Welcome to Python.org"
+    },
+    {
+      "cpuMedian60s" : 0,
+      "cpuPercent" : 0.26838367791441964,
+      "cpuSamples" : 60,
+      "footprintBytes" : 40356992,
+      "id" : "2FAF94BF-6F3C-4A0A-8349-907BDF1C6A58",
+      "index" : 5,
+      "isOpen" : true,
+      "isShared" : false,
+      "network" : {
+        "bytes" : 9802,
+        "bytesByType" : {
+          "css" : 1834,
+          "document" : 5499,
+          "image" : 489,
+          "script" : 1980
+        },
+        "consistent" : true,
+        "hiddenOriginCount" : 0,
+        "origins" : [
+          {
+            "bytes" : 9802,
+            "origin" : "https://news.ycombinator.com",
+            "requests" : 6,
+            "thirdParty" : false
+          }
+        ],
+        "otherOriginBytes" : 0,
+        "overflowBytes" : 0,
+        "requests" : 6,
+        "thirdPartyBytes" : 0,
+        "thirdPartyShare" : 0,
+        "unknownByteRequests" : 0
+      },
+      "processCount" : 1,
+      "state" : "ok",
+      "title" : "Hacker News"
+    },
+    {
+      "cpuMedian60s" : 4.0238950574193817,
+      "cpuPercent" : 4.2642281976049992,
+      "cpuSamples" : 60,
+      "footprintBytes" : 97930688,
+      "id" : "315C1393-4A2B-4980-839B-A9CE4A16C869",
+      "index" : 6,
+      "isOpen" : true,
+      "isShared" : false,
+      "network" : {
+        "bytes" : 1451082,
+        "bytesByType" : {
+          "css" : 18570,
+          "document" : 34404,
+          "image" : 798270,
+          "other" : 419287,
+          "script" : 180551
+        },
+        "consistent" : true,
+        "hiddenOriginCount" : 0,
+        "origins" : [
+          {
+            "bytes" : 1366289,
+            "origin" : "https://www.swift.org",
+            "requests" : 28,
+            "thirdParty" : false
+          },
+          {
+            "bytes" : 84750,
+            "origin" : "https://developer.apple.com",
+            "requests" : 1,
+            "thirdParty" : true
+          },
+          {
+            "bytes" : 43,
+            "origin" : "https://securemetrics.apple.com",
+            "requests" : 1,
+            "thirdParty" : true
+          }
+        ],
+        "otherOriginBytes" : 0,
+        "overflowBytes" : 0,
+        "requests" : 30,
+        "thirdPartyBytes" : 84793,
+        "thirdPartyShare" : 0.058434326936727211,
+        "unknownByteRequests" : 0
+      },
+      "processCount" : 1,
+      "state" : "ok",
+      "title" : "Swift Programming Language"
+    }
+  ],
+  "unattributed" : {
+    "browserBytes" : 128602240,
+    "gpuBytes" : 348458560,
+    "networkBytes" : 26921408,
+    "rendererBytes" : 26823424,
+    "rendererPIDs" : [
+      61422
+    ],
+    "storageBytes" : 22399232
+  }
+}
