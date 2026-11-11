@@ -60,6 +60,13 @@ struct ShellRegressionTests {
     }
 
     private func makeController() throws -> Fixture {
+        // **單元測試不讀使用者的會話資料庫。**
+        //
+        // 下面幾條斷言寫死「一開始只有 1 個分頁」，而 `SCOPE_SESSION_OFF` 之前
+        // 只在 `scripts/regress.sh` 裡設定 —— 於是「回歸裡跑」全綠、「單獨跑
+        // swift test」在使用者開著 5 個分頁時紅 6 條，而兩者跑的是同一份程式。
+        // 2026-11-11 實際撞到（C1）。在來源關掉，不在每條測試裡補救。
+        setenv("SCOPE_SESSION_OFF", "1", 1)
         let controller = BrowserWindowController()
         return Fixture(controller: controller, window: try #require(controller.window))
     }
