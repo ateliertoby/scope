@@ -216,6 +216,20 @@ extern NSString *const ScopeContextMenuKeyImageURL;
 /// 非同步關閉。收到 `scopeBrowserDidClose:` 之後才算真的結束。
 - (void)closeBrowser;
 
+/// `OnBeforeClose` 是否已經到了 —— 也就是引擎真的放掉了這個 browser。
+///
+/// 為甚麼要有這個：`closeBrowser` 是非同步的，回傳時 renderer **仍然活著**。
+/// 「畫面沒有了」與「記憶體還了」是兩件事，而 M3 的休眠整個前提是後者。
+/// 沒有這個旗標就只能靠「renderer pid 消失了沒有」由外部推論。
+@property (nonatomic, readonly) BOOL didClose;
+
+/// 診斷：`CefBrowserHost::WasHidden`。
+///
+/// **產品程式碼沒有用它**（分頁切換目前靠 view 的隱藏）。M3 C0 要回答的問題是
+/// 「只告訴引擎『這個分頁看不見』，renderer 的 footprint 會不會降」——
+/// 如果會，休眠就不必關掉 browser，整個設計可以便宜一個量級。
+- (void)setBrowserHidden:(BOOL)hidden;
+
 /// 頁內搜尋。`findNext == NO` 代表開一個**新**搜尋（換字、或重新打開 find bar），
 /// `YES` 代表在同一個搜尋裡前後跳。
 ///

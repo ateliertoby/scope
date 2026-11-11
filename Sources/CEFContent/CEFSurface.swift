@@ -429,6 +429,14 @@ extension CEFSurface {
     /// 只給診斷用：browser 是否真的建立了。
     public var isBrowserCreated: Bool { browserView.isBrowserCreated }
 
+    /// 只給診斷用：`OnBeforeClose` 到了沒有（引擎真的放掉了這個 browser）。
+    public var debugDidClose: Bool { browserView.didClose }
+
+    /// 只給診斷用：`WasHidden`。M3 C0 用它量「隱藏」與「關閉」的差別。
+    public func debugSetHidden(_ hidden: Bool) {
+        browserView.setBrowserHidden(hidden)
+    }
+
     /// CEF 的 browser id。M2 歸因主鍵 —— renderer 的握手訊息帶的是同一個值。
     public var browserIdentifier: Int { browserView.browserIdentifier }
 

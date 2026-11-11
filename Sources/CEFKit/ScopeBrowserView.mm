@@ -1245,6 +1245,21 @@ class ScopeClient : public CefClient,
 
 // MARK: - 關閉
 
+- (BOOL)didClose {
+  // `_browserCreated` 在建立之前也是 NO，所以要一併看 `_closing`：
+  // 「從來沒有建立過」與「建立過然後關掉了」是兩件事。
+  return _closing && !_browserCreated;
+}
+
+- (void)setBrowserHidden:(BOOL)hidden {
+  CefRefPtr<CefBrowser> browser = [self browser];
+  if (browser == nullptr) {
+    return;
+  }
+  SCOPETRACE("WasHidden(%d)", hidden);
+  browser->GetHost()->WasHidden(hidden ? true : false);
+}
+
 - (void)closeBrowser {
   SCOPETRACE("closeBrowser 進入（closing=%d created=%d）", _closing, _browserCreated);
   if (_closing) {

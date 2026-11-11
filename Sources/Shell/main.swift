@@ -115,6 +115,9 @@ func boot() {
     // 診斷用：SCOPE_INPUT_TEST=N —— 焦點、點擊、鍵盤、滾輪的客觀驗證（C2）。
     InputDiagnostics.scheduleIfRequested()
 
+    // 診斷用：SCOPE_HIBERNATE_PROBE=snapshot|hidden|close|oopif|all —— M3 的先驗三問。
+    HibernateProbe.scheduleIfRequested()
+
     // NSApplication.delegate 是 unowned(unsafe) 語義，不會持有 delegate。
     // 這裡靠 app.run() 阻塞住 stack frame 來保證它活著，直到程式結束。
     let delegate = AppDelegate()
