@@ -117,7 +117,7 @@ enum NavigationDiagnostics {
             return finish()
         }
         controller?.debugLoad(page)
-        waitUntil("導航到第二頁之後才出現歷史（canGoBack=true）", timeout: 10) {
+        waitUntil("導航到第二頁之後才出現歷史（canGoBack=true）", timeout: 20) {
             controller?.debugNavigationState.canGoBack == true
         }
     }
@@ -127,7 +127,7 @@ enum NavigationDiagnostics {
         // 走選單動作本身（`goBack(_:)`），不是直接叫 surface ——
         // 要驗的就是「選單那條路」。
         controller.goBack(nil)
-        waitUntil("上一頁回到第一頁", timeout: 10) {
+        waitUntil("上一頁回到第一頁", timeout: 20) {
             guard let url = controller.debugNavigationState.url else { return false }
             return url.contains("newtab")
         }
@@ -141,7 +141,7 @@ enum NavigationDiagnostics {
         check("選單狀態同步（canGoForward=true）",
               controller.debugCommandState.canGoForward)
         controller.goForward(nil)
-        waitUntil("下一頁回到第二頁", timeout: 10) {
+        waitUntil("下一頁回到第二頁", timeout: 20) {
             guard let url = controller.debugNavigationState.url else { return false }
             return url.contains("selftest") && controller.debugNavigationState.canGoForward == false
         }
@@ -170,7 +170,7 @@ enum NavigationDiagnostics {
         check("查詢「上一頁」第一條就是它", first?.id == "go-back", first?.title ?? "空清單")
         controller.debugPaletteRunFirst()
         check("執行之後面板收起", !controller.debugPaletteVisible)
-        waitUntil("面板執行「上一頁」真的回到第一頁", timeout: 10) {
+        waitUntil("面板執行「上一頁」真的回到第一頁", timeout: 20) {
             guard let url = controller.debugNavigationState.url else { return false }
             return url.contains("newtab")
         }
@@ -252,6 +252,11 @@ enum NavigationDiagnostics {
     }
 
     /// 等一個條件成立；成立就下一步，超時就記一個失敗再下一步。
+    ///
+    /// 超時由 10 秒放寬到 20 秒（2026-11-12）：機器負載 6.8 時，一個
+    /// `file://` 頁面的 `didFinishLoad` 可以晚幾秒才來，而 10 秒不夠 ——
+    /// 那一次回歸有 8 條紅全部是這一條的下游。這一條要答的是「歷史會不會
+    /// 出現」，不是「幾快出現」。
     ///
     /// 超時**不中止**：後面的斷言仍然會跑，一次就看到全部問題比逐個修快。
     private static func waitUntil(_ label: String, timeout: Double, _ condition: @escaping () -> Bool) {

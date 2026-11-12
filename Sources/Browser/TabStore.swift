@@ -28,6 +28,17 @@ public final class TabStore {
     @ObservationIgnored
     public var onFindChange: ((UUID) -> Void)?
 
+    /// 某個分頁剛剛被關閉。**在 surface 開始收尾之後、`tabs` 移除之前**呼叫。
+    ///
+    /// 為甚麼需要它而不是讓殼層在六個 `store.close(id)` 呼叫點各自清理：
+    /// 那些呼叫點分散在分頁列的 × 按鈕、⌘W、命令面板、拖出成新視窗、診斷……
+    /// 六個地方各寫一次「順便刪掉這個 tab 的快照檔」，總有一天漏一個，
+    /// 而症狀是「快照目錄慢慢變大」—— 沒有人會發現，直到磁碟滿。
+    ///
+    /// 殼層用它刪 `SnapshotStore` 裡屬於這個分頁的 PNG（M3 C2）。
+    @ObservationIgnored
+    public var onTabClosed: ((UUID) -> Void)?
+
     @ObservationIgnored
     private var closed = ClosedTabStack()
 
@@ -162,6 +173,9 @@ public final class TabStore {
         // 只移除不移交關閉的話，renderer 進程會一直活著。
         tab.surface.close()
         tabs.remove(at: idx)
+        // 通知在移除之後（呼叫者看到的是「已經關了」的狀態），但帶著 id ——
+        // 因為「哪一個」正是它需要的資訊，而陣列已經沒有它了。
+        onTabClosed?(id)
 
         if activeID == id {
             if tabs.isEmpty {
@@ -177,13 +191,18 @@ public final class TabStore {
 
     public func closeOthers(keeping id: UUID) {
         guard tabs.contains(where: { $0.id == id }) else { return }
+        var closedIDs: [UUID] = []
         for (idx, tab) in tabs.enumerated().reversed() where tab.id != id {
             closed.push(ClosedTabRecord(url: tab.url, title: tab.title, index: idx))
             tab.surface.close()
+            closedIDs.append(tab.id)
         }
         tabs.removeAll { $0.id != id }
         activeID = id
         notify()
+        // 逐個通知。`closeOthers` 一次關掉的可能有 9 個分頁，每個都有自己的
+        // 快照檔 —— 只通知一次（不帶 id）會令另外 8 個檔永遠留在磁碟上。
+        for closedID in closedIDs { onTabClosed?(closedID) }
     }
 
     // MARK: - 切換

@@ -52,6 +52,15 @@ public struct FindState: Equatable, Sendable {
     /// 只做一次是刻意的 —— 見 `activateFirstMatchIfNeeded`。
     public var pendingActivation = false
 
+    /// 已經送過幾次「補一次 findNext」。
+    ///
+    /// 為甚麼需要計數：補送的那一次有可能剛好落在 Chromium 仍在收尾第一次
+    /// 搜尋的時間窗，而被吃掉。那時 `pendingActivation` 已經清掉，於是
+    /// 永遠停在 `–/17`（有 17 個匹配、但沒有一個是 active）。
+    /// 2026-11-12 在負載 9 的機器上實測到（等 15 秒都沒有 active match）。
+    /// 上限 3 次：再多只是把同一個請求重複送，而每一次都會動到畫面選取。
+    public private(set) var activationAttempts: Int = 0
+
     /// 見過的最大 identifier。用來丟掉**上一個查詢遲到的結果**。
     ///
     /// CEF 的 `Find()` 沒有 identifier 參數（它不是我們發的號），所以無法
@@ -77,11 +86,29 @@ public struct FindState: Equatable, Sendable {
         matchCount = nil
         activeOrdinal = nil
         pendingActivation = true
+        activationAttempts = 0
     }
 
     /// 結果到了，但仍然沒有 active match → 需要補一次 `findNext`。
     public var needsActivation: Bool {
         pendingActivation && (matchCount ?? 0) > 0 && (activeOrdinal ?? 0) == 0
+    }
+
+    /// 補送過了，ordinal 仍然是 0 → 可以再試（有上限）。
+    ///
+    /// 與 `needsActivation` 分開是為了「只送一次」與「送過但沒有用」兩種情況
+    /// 在型別上就分得開：前者是正常的第一次，後者是「上一次被吃掉了」。
+    public var canRetryActivation: Bool {
+        !pendingActivation
+            && (matchCount ?? 0) > 0
+            && (activeOrdinal ?? 0) == 0
+            && activationAttempts < 3
+    }
+
+    /// 記一次「已經送出補啟動的 findNext」。
+    public mutating func noteActivationSent() {
+        activationAttempts += 1
+        pendingActivation = false
     }
 
     /// 收下一次回報。回傳 `true` 代表這個回報有被採用（呼叫者要重畫）。

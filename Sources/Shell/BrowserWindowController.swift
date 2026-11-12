@@ -42,6 +42,10 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     /// 會話持久化。**在恢復完成之後**才開始追蹤變更（見 `restoreSession`）。
     private let session: SessionCoordinator
 
+    /// 休眠分頁的畫面快照（M3）。目前只有「分頁關閉時刪檔」這一條路徑 ——
+    /// 真正寫入是 C3 的 coordinator。
+    let snapshots: SnapshotStore
+
     /// 命令面板。provider 每次開啟時重建命令，所以分頁清單永遠是最新的。
     ///
     /// `urlCommand` 是動態的：查詢隨時在變，所以它是一個閉包而不是清單的一部分。
@@ -116,6 +120,7 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         self.surfaceFactory = factory
         self.store = store
         self.session = session
+        self.snapshots = SnapshotStore(directory: SnapshotStore.defaultDirectory())
 
         super.init(window: window)
 
@@ -161,6 +166,11 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     private func wire() {
         store.onChange = { [weak self] in
             self?.storeDidChange()
+        }
+        // 分頁關閉 → 刪掉它的休眠快照。六個 `store.close(id)` 呼叫點
+        // 各自清理的話，總有一天漏一個，而症狀只是「目錄慢慢變大」。
+        store.onTabClosed = { [weak self] id in
+            self?.snapshots.deleteAll(for: id)
         }
 
         tabStrip.onSelect = { [weak self] id in
@@ -661,10 +671,46 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     /// 只做一次（`pendingActivation` 在 `beginSearch` 時設定）：
     /// 搜尋進行中反覆補刀會令 highlight 不斷由頭跳。
     private func activateFirstMatchIfNeeded() {
-        guard let tab = store.activeTab, tab.find.needsActivation else { return }
-        tab.find.pendingActivation = false
-        tab.surface.find(tab.find.query, forward: true, findNext: true)
+        guard let tab = store.activeTab else { return }
+        if tab.find.needsActivation {
+            tab.find.noteActivationSent()
+            tab.surface.find(tab.find.query, forward: true, findNext: true)
+            scheduleActivationRetry(for: tab.id)
+        }
     }
+
+    /// 補送 `findNext` 之後，如果 ordinal 仍然是 0，再試一次（上限 3 次）。
+    ///
+    /// 為甚麼需要它：`pendingActivation` 是「只做一次」的旗標，而補送的那一次
+    /// 有可能剛好落在 Chromium 仍在收尾第一次搜尋的時間窗內，被吃掉。
+    /// 那時畫面上會永遠停在 `–/17`（有 17 個匹配、沒有一個 active），
+    /// 按 Enter 才會動 —— 使用者的感覺就是「⌘F 搜尋壞了」。
+    /// 2026-11-12 在負載 9 的機器上實測到（等 15 秒都沒有 active match）。
+    ///
+    /// 用 `DispatchQueue.main.asyncAfter` 而不是 `Timer`：C4 那次實測
+    /// `Timer` + `RunLoop.main.add(.common)` 在 CEF 的 message loop 下沒有觸發。
+    private func scheduleActivationRetry(for tabID: UUID) {
+        activationRetryToken += 1
+        let token = activationRetryToken
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.activationRetryToken == token,
+                      let tab = self.store.tabs.first(where: { $0.id == tabID }),
+                      tab.find.canRetryActivation
+                else { return }
+                NSLog("[scope] find：補啟動沒有生效（ordinal 仍然 0），重試第 %d 次",
+                      tab.find.activationAttempts + 1)
+                tab.find.noteActivationSent()
+                tab.surface.find(tab.find.query, forward: true, findNext: true)
+                self.refreshFindBar()
+                self.scheduleActivationRetry(for: tabID)
+            }
+        }
+    }
+
+    /// 每次補啟動／重試都會遞增；舊的排程看到 token 不同就放棄。
+    /// 沒有它，快速改查詢字時上一次的排程會對新的一次搜尋補送 `findNext`。
+    private var activationRetryToken = 0
 
     /// 把 active tab 的狀態畫到 bar 上。
     private func refreshFindBar() {

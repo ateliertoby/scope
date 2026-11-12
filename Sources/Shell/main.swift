@@ -118,6 +118,9 @@ func boot() {
     // 診斷用：SCOPE_HIBERNATE_PROBE=snapshot|hidden|close|oopif|all —— M3 的先驗三問。
     HibernateProbe.scheduleIfRequested()
 
+    // 診斷用：SCOPE_SNAPSHOT_TEST=N —— M3 C2：快照儲存（像素往返、3MB 上限、壞檔）。
+    SnapshotDiagnostics.scheduleIfRequested()
+
     // NSApplication.delegate 是 unowned(unsafe) 語義，不會持有 delegate。
     // 這裡靠 app.run() 阻塞住 stack frame 來保證它活著，直到程式結束。
     let delegate = AppDelegate()

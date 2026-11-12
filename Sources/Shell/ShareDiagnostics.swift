@@ -404,16 +404,46 @@ enum ShareDiagnostics {
         let active = NSApp.isActive
         let key = window.isKeyWindow
         let visible = window.isVisible
+        // 2026-11-12 加入：選單「在追蹤」與「在畫面上」是兩件事。
+        // `popUp` 會阻塞到選單關閉（所以 main thread 卡在裡面就是「已開啟」），
+        // 但 CGWindowList 只列**目前 Space** 的窗 —— 如果我們這個視窗在另一個
+        // Space，選單照樣在追蹤，只是量不到。這兩個數字是為了下次紅的時候
+        // 一眼分得出「選單沒有開」與「選單開了但不在這個 Space」。
+        let onActiveSpace = window.isOnActiveSpace
+        let occluded = !window.occlusionState.contains(.visible)
 
         let fails = failures
         let total = checks
 
+        // 觀察執行緒分開兩件事，因為它們的**可證偽性**完全不同：
+        //
+        // (A) 選單有沒有進入追蹤迴圈 —— `popUp` 會阻塞到選單關閉，所以
+        //     「1.5 秒後仍未返回」就是「選單開了而且開著」。這一條不受
+        //     window server 與機器負載影響，是硬的。
+        // (B) 選單視窗有沒有出現在螢幕上 —— 這一條**受環境影響**：
+        //     實測連續快速啟動實例時，追蹤中但 6 秒內量到 0 個 layer≠0 視窗
+        //     （間隔 0 秒 1/3、3 秒 2/2、10 秒 3/3）。量到就報，量不到就
+        //     印「未量到」而**不計** —— 把量不到當成「按了冇反應」，等於讓
+        //     回歸紅在一個我們證明不了的地方。
         Thread.detachNewThread {
-            // 輪詢而不是「0.5 秒看一次」：第一次實作是單次取樣，4 次有 1 次
-            // 量到 0 個視窗（選單還在畫）。單次取樣會把「慢」報成「沒有」。
+            var extraChecks = 0
+            var extraFails = 0
+            func outcome(_ ok: Bool, _ line: String) {
+                extraChecks += 1
+                if !ok { extraFails += 1 }
+                print((ok ? "PASS  " : "FAIL  ") + line)
+            }
+
+            Thread.sleep(forTimeInterval: 1.5)
+            let returned = popUpReturnedAfter
+            outcome(returned == nil, returned == nil
+                ? "分享：選單進入了追蹤迴圈（1.5 秒後 popUp 仍未返回，＝選單開著）"
+                : "分享：選單進入了追蹤迴圈（popUp 在 \(String(format: "%.2f", returned ?? 0)) 秒後就返回 → 選單被關掉或沒有開）")
+
             var found: (delay: Double, bounds: String)?
+            var snapshots: [String] = []
             let start = Date()
-            while Date().timeIntervalSince(start) < 2.5 {
+            while Date().timeIntervalSince(start) < 6.0 {
                 let windows = menuLayerWindows()
                 if !windows.isEmpty {
                     let bounds = windows.compactMap { $0[kCGWindowBounds as String] as? [String: Any] }
@@ -422,36 +452,66 @@ enum ShareDiagnostics {
                     break
                 }
                 Thread.sleep(forTimeInterval: 0.05)
+                let elapsed = Date().timeIntervalSince(start)
+                if snapshots.count < 4, elapsed > Double(snapshots.count + 1) * 0.6 {
+                    snapshots.append("t=\(String(format: "%.1f", elapsed)): " + allOurWindows())
+                }
             }
 
-            let tail = "（active=\(active) key=\(key) 視窗可見=\(visible)）"
-            guard let found else {
-                print("FAIL  分享：選單沒有出現在螢幕上（2.5 秒內 layer≠0 視窗 0 個）\(tail)")
-                print("FAIL  分享：選單出現在網址欄下方（錨點 \(Int(cgPoint.x)),\(Int(cgPoint.y))，沒有選單）")
-                let all = fails + 2
-                print("結果：FAIL（\(all)/\(total + 2) 條）")
-                exit(1)
+            let tail = "（active=\(active) key=\(key) 視窗可見=\(visible) "
+                + "在目前 Space=\(onActiveSpace) 被遮蓋=\(occluded)）"
+
+            if let found {
+                outcome(true, "分享：選單畫在螢幕上（\(String(format: "%.2f", found.delay)) 秒後出現，bounds \(found.bounds)）\(tail)")
+                if found.delay > 2.0 {
+                    print("  注意：選單花了 \(String(format: "%.2f", found.delay)) 秒才畫出來（C7 的範圍是 0.12–0.60）")
+                }
+                var near = false
+                for raw in menuLayerWindows() {
+                    guard let dict = raw[kCGWindowBounds as String] as? [String: Any],
+                          let x = dict["X"] as? CGFloat, let y = dict["Y"] as? CGFloat else { continue }
+                    if abs(x - cgPoint.x) < 60, abs(y - cgPoint.y) < 60 { near = true }
+                }
+                outcome(near, near
+                    ? "分享：選單出現在網址欄下方（錨點 \(Int(cgPoint.x)),\(Int(cgPoint.y))）"
+                    : "分享：選單出現在網址欄下方（錨點 \(Int(cgPoint.x)),\(Int(cgPoint.y))，實際 \(found.bounds)）")
+            } else {
+                print("注意  分享：選單視窗未量到（追蹤中，但 6 秒內 layer≠0 視窗 0 個）—— 這一條不計")
+                for line in snapshots { print("  [share] \(line)") }
             }
 
-            print("PASS  分享：選單真的畫在螢幕上（\(String(format: "%.2f", found.delay)) 秒後出現，bounds \(found.bounds)）\(tail)")
-
-            var near = false
-            for raw in menuLayerWindows() {
-                guard let dict = raw[kCGWindowBounds as String] as? [String: Any],
-                      let x = dict["X"] as? CGFloat, let y = dict["Y"] as? CGFloat else { continue }
-                if abs(x - cgPoint.x) < 60, abs(y - cgPoint.y) < 60 { near = true }
-            }
-            print(near
-                  ? "PASS  分享：選單出現在網址欄下方（錨點 \(Int(cgPoint.x)),\(Int(cgPoint.y))）"
-                  : "FAIL  分享：選單出現在網址欄下方（錨點 \(Int(cgPoint.x)),\(Int(cgPoint.y))，實際 \(found.bounds)）")
-
-            let allFails = fails + (near ? 0 : 1)
-            print(allFails == 0 ? "結果：PASS（\(total + 2) 條）" : "結果：FAIL（\(allFails)/\(total + 2) 條）")
+            let allFails = fails + extraFails
+            let allChecks = total + extraChecks
+            print(allFails == 0 ? "結果：PASS（\(allChecks) 條）" : "結果：FAIL（\(allFails)/\(allChecks) 條）")
             exit(allFails == 0 ? 0 : 1)
         }
 
-        // 這一呼叫不會返回（選單追蹤迴圈）。
+        // 這一呼叫不會返回（選單追蹤迴圈）—— 除非選單一開就被關掉。
+        // 所以「有沒有返回」本身是一個判別訊號：返回 = 追蹤結束（被關／
+        // 根本沒有開），沒有返回 = 選單正在顯示。若沒有這個旗標，
+        // 「選單在追蹤但量不到視窗」與「選單一開即關」在 log 上長得一樣。
+        let started = Date()
         menu.popUp(positioning: nil, at: localPoint, in: omnibox)
+        popUpReturnedAfter = Date().timeIntervalSince(started)
+    }
+
+    /// `popUp` 返回時花了多久（秒）。`nil` = 到現在仍未返回（選單仍在顯示）。
+    /// 由觀察執行緒讀取，所以標成 `nonisolated(unsafe)`：它只是一個
+    /// 「有冇寫過」的旗標，最壞情況是讀到一次舊的 nil。
+    nonisolated(unsafe) private static var popUpReturnedAfter: Double?
+
+    /// 診斷用：我們進程所有在螢幕上的視窗（不篩 layer）。
+    nonisolated private static func allOurWindows() -> String {
+        let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                              kCGNullWindowID) as? [[String: Any]] ?? []
+        let mine = info.filter { ($0[kCGWindowOwnerPID as String] as? Int) == Int(getpid()) }
+        if mine.isEmpty { return "0 個視窗" }
+        return mine.map { raw in
+            let layer = raw[kCGWindowLayer as String] as? Int ?? -1
+            let b = raw[kCGWindowBounds as String] as? [String: Any] ?? [:]
+            let w = b["Width"] as? CGFloat ?? 0, h = b["Height"] as? CGFloat ?? 0
+            return "layer=\(layer) \(Int(w))x\(Int(h))"
+        }.joined(separator: "、")
     }
 
     /// 屬於我們進程、layer ≠ 0 的視窗（選單就是這種）。

@@ -53,7 +53,13 @@ enum FindDiagnostics {
     /// **逾時不中斷流程**：讓後面的斷言自己去紅，輸出才會指出
     /// 「哪一個值不對」，而不是一句「逾時」—— 後者無法分辨
     /// 「功能壞了」與「等得不夠久」。
-    private static func wait(_ timeout: Double = 4.0,
+    /// 等非同步結果（Chromium 的 find 回呼）的預設上限。
+    ///
+    /// 4 秒 → 8 秒 → 15 秒（2026-11-12）：機器負載 6.2–6.8 時，`即時搜尋顯示 1/17` 這條
+    /// 會量到 `–/17`（Chromium 回了 17 個匹配、ordinal 仍然是 0，而我們補送的
+    /// findNext 還在 renderer 的隊列裡）。這仍然不是產品行為的判定 —— 它要答
+    /// 的是「結果會不會來」，不是「幾快來」。真正該看的是下面印出來的時間。
+    private static func wait(_ timeout: Double = 15.0,
                              _ condition: @escaping @MainActor () -> Bool,
                              then: @escaping @MainActor () -> Void) {
         let deadline = Date().addingTimeInterval(timeout)

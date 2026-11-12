@@ -170,4 +170,58 @@ struct FindRoutingTests {
         #expect(notifications == 1, "沒有變就不該重畫")
         #expect(store.tabs[0].find.matchCount == 4)
     }
+
+    // MARK: - C2：補啟動的重試（2026-11-12）
+
+    @Test("補啟動送過一次之後，ordinal 仍然是 0 → 可以重試")
+    func retryAllowedWhenOrdinalStaysZero() {
+        var state = FindState()
+        state.beginSearch("swift")
+        #expect(state.needsActivation == false, "還沒有結果，不需要補")
+
+        state.apply(FindResult(identifier: 1, matchCount: 17, activeOrdinal: 0, isFinal: true))
+        #expect(state.needsActivation, "有 17 個但 ordinal=0 → 要補一次")
+        state.noteActivationSent()
+        #expect(state.needsActivation == false, "送過就不再自動送（避免每收到一次結果就補一次）")
+        #expect(state.canRetryActivation, "ordinal 仍然是 0 → 允許重試")
+
+        // 重試一次仍然沒有用 → 仍然可以（上限 3）
+        state.noteActivationSent()
+        #expect(state.canRetryActivation)
+        state.noteActivationSent()
+        #expect(state.canRetryActivation == false, "3 次之後停止：再送只是重複同一個請求")
+    }
+
+    @Test("有了 active match 就不需要重試")
+    func noRetryOnceActivated() {
+        var state = FindState()
+        state.beginSearch("swift")
+        state.apply(FindResult(identifier: 1, matchCount: 17, activeOrdinal: 0, isFinal: true))
+        state.noteActivationSent()
+        state.apply(FindResult(identifier: 2, matchCount: 17, activeOrdinal: 1, isFinal: true))
+        #expect(state.canRetryActivation == false)
+        #expect(state.needsActivation == false)
+    }
+
+    @Test("改了查詢字 → 重試計數歸零（新的一次搜尋）")
+    func newSearchResetsAttempts() {
+        var state = FindState()
+        state.beginSearch("a")
+        state.apply(FindResult(identifier: 1, matchCount: 3, activeOrdinal: 0, isFinal: true))
+        state.noteActivationSent()
+        #expect(state.activationAttempts == 1)
+
+        state.beginSearch("ab")
+        #expect(state.activationAttempts == 0)
+        #expect(state.needsActivation == false, "新搜尋還沒有結果")
+    }
+
+    @Test("沒有結果（0 個匹配）時不重試")
+    func noRetryWithoutMatches() {
+        var state = FindState()
+        state.beginSearch("zzzz")
+        state.apply(FindResult(identifier: 1, matchCount: 0, activeOrdinal: 0, isFinal: true))
+        #expect(state.needsActivation == false)
+        #expect(state.canRetryActivation == false, "沒有東西可以啟動，重試只會白送")
+    }
 }
