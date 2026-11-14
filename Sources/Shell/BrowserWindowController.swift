@@ -64,6 +64,10 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     /// overlay 要收；這一個只是「剛載入完捲一下」。混在一起會令
     /// `WakeTrace` 出現一個沒有 snapshot 的 `snapshotShown`。
     private var pendingRestoreScroll: [UUID: Double] = [:]
+    /// 已經把 `scrollTo` 送出去、正在等讀回的會話恢復。擋的是同一個分頁的
+    /// `pageDidFinishLoading` 來兩次（`load(url)` 之後 `about:blank` 的完成
+    /// 先到，實測）。
+    private var restoreScrollInFlight: Set<UUID> = []
 
     /// 每個分頁的活動時間（M3 C1 的 `TabActivity`）。時間來源只有 `Date()`，
     /// 而查詢時由呼叫者傳 `now` —— 這一段沒有任何時鐘狀態。
@@ -82,6 +86,9 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
 
     /// 最近 40 次還原的時序。診斷與回歸讀它（`SCOPE_HIB_TEST=wake`）。
     private(set) var wakeTraces: [WakeTrace] = []
+    /// **累計**完成過幾次還原。`wakeTraces` 有 40 條上限，所以它的 count
+    /// 會飽和 —— 診斷要問「這一次有沒有新的」，一定要用這個單調遞增的數字。
+    private(set) var wakeTraceTotal = 0
 
     private struct PendingWake {
         var trace: WakeTrace
@@ -1532,6 +1539,10 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
             // 高度可以捲（會夾在 0），而那個 0 會被後來的載入覆蓋掉。
             if let entry = plan.first(where: { $0.isActive }), entry.scrollY > 0 {
                 pendingRestoreScroll[active.id] = entry.scrollY
+                // 同時告訴 registry：由現在到捲動套用為止，**目標**優先於
+                // 頁面回報。沒有這一句的話，慢頁（實測 16 秒）在載入途中
+                // 回報的 0 會被 5 秒自動寫入寫進資料庫，把記憶抹掉。
+                scrolls.beginRestore(entry.scrollY, for: active.id)
                 NSLog("[scope] 會話恢復：待捲回 %.0f（載入完成之後）", entry.scrollY)
             }
             active.surface.load(active.url)
@@ -1565,6 +1576,13 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
                                            surface: nil,
                                            scrollTarget: tab.hibernated?.scrollY,
                                            timeout: nil)
+
+        // 由現在到 `finishWake` 為止，目標位置優先於頁面回報（理由見
+        // `ScrollRegistry.restoreTargets`）：新載入的頁面會先回報 0，
+        // 而那個 0 經自動寫入會把使用者記得的位置抹掉。
+        if let target = tab.hibernated?.scrollY, target > 0 {
+            scrolls.beginRestore(target, for: tab.id)
+        }
 
         // **先釘住這一層**。下一輪 `store.wake` 之後 `tab.surface` 會變成引擎，
         // 而 `container.sync` 見到「掛著的 view ≠ surface.view」就會把
@@ -1630,13 +1648,28 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         installScrollWatch(for: id)
 
         // 會話恢復的 active 分頁：捲回上次離開時的位置。
-        if let target = pendingRestoreScroll.removeValue(forKey: id) {
+        // 目標**不**在這裡移除：`applyScroll` 有最多 5 次重試，那 2 秒之內
+        // 頁面可能還在回報 0，而自動寫入隨時會跑。要等套用完成才放手。
+        if let target = pendingRestoreScroll[id] {
             guard target > 0,
-                  let surface = store.tabs.first(where: { $0.id == id })?.surface else { return }
-            applyScroll(target: target, on: surface, for: id) { actual in
+                  let surface = store.tabs.first(where: { $0.id == id })?.surface else {
+                pendingRestoreScroll[id] = nil
+                scrolls.endRestore(for: id)
+                return
+            }
+            // `pageDidFinishLoading` 對同一個分頁會來**兩次**（實測：`load(url)`
+            // 之後 `about:blank` 的完成先到）。目標現在不再在送出去之前移除，
+            // 所以要自己擋重複 —— 否則會捲兩次，而第二次可能蓋掉使用者在
+            // 那 90ms 之內自己捲的位置。
+            guard !restoreScrollInFlight.contains(id) else { return }
+            restoreScrollInFlight.insert(id)
+            applyScroll(target: target, on: surface, for: id) { [weak self] actual in
                 NSLog("[scope] 會話恢復：捲回 %.0f，讀回 %@",
                       target,
                       actual.map { String(format: "%.0f", $0) } ?? "讀不到")
+                self?.restoreScrollInFlight.remove(id)
+                self?.pendingRestoreScroll[id] = nil
+                self?.scrolls.endRestore(for: id)
             }
             return
         }
@@ -1651,6 +1684,14 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     private func noteScrollReport(_ surface: any ContentSurface, raw: String) {
         guard let tab = store.tabs.first(where: { $0.surface === surface }) else { return }
         scrolls.noteReport(raw, for: tab.id)
+        // 位置也是會話的一部分。只有位置變了（沒有切分頁、標題沒有改）的時候
+        // 也要在停手幾秒之後寫一次 —— 沒有這一句，「捲了很久 → crash」會
+        // 失去整段位置，而使用者的感覺與「回到頂部」一樣（C6 的發現 1 說
+        // ⌘Q 那條路問不到引擎，所以「一直記」是唯一的路，而「一直記」還要
+        // 「記得寫下去」）。
+        //
+        // `noteChange` 是合併式節流：最多每 5 秒一次寫入，不是每個回報一次。
+        session.noteChange()
     }
 
     /// 頁面載入完成之後，把捲動監聽器裝上（M3 C6）。
@@ -1799,6 +1840,9 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         guard var wake = pendingWakes.removeValue(forKey: id) else { return }
         wake.timeout?.cancel()
         wake.timeout = nil
+        // 還原結束（成功或放手）：回報重新話事。留在這裡的話，使用者還原
+        // 之後自己捲走，我們會永遠寫一個過時的位置。
+        scrolls.endRestore(for: id)
 
         switch outcome {
         case .shown:
@@ -1812,6 +1856,7 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         if store.activeID == id { storeDidChange() }
 
         wakeTraces.append(wake.trace)
+        wakeTraceTotal += 1
         if wakeTraces.count > 40 { wakeTraces.removeFirst(wakeTraces.count - 40) }
 
         let ms = wake.trace.millisecondsToInteractive.map { String(format: "%.0f", $0) } ?? "—"
@@ -2476,6 +2521,7 @@ extension BrowserWindowController {
 
     var debugWakeTraces: [WakeTrace] { wakeTraces }
     var debugLastWakeTrace: WakeTrace? { wakeTraces.last }
+    var debugWakeTraceTotal: Int { wakeTraceTotal }
     var debugPendingWakeCount: Int { pendingWakes.count }
 
     /// 診斷用：正在飛的那一次還原的時序（未終結）。驗「同一輪 runloop 之內

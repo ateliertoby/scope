@@ -82,6 +82,42 @@ struct ScrollRegistryTests {
         #expect(registry.value(for: id) == nil)
     }
 
+    // MARK: - 還原進行中的目標（M3 C7）
+
+    /// 這一組鎖的是回歸量出來的那個 bug：慢頁在載入途中回報 0，而 5 秒
+    /// 自動寫入把那個 0 寫進資料庫，抹掉使用者記得的位置（實測頁面 16 秒
+    /// 才載完，機器忙的時候很容易）。修法是「目標還在飛的時候，目標優先」。
+    @Test("還原中：頁面回報 0 不會抹掉目標")
+    func restoreTargetWinsOverReport() {
+        let registry = ScrollRegistry()
+        registry.noteReport("3000", for: id)
+        registry.beginRestore(3000, for: id)
+        // 新載入的頁面就在頂部，所以它一定先回報 0。
+        registry.noteReport("0", for: id)
+        #expect(registry.value(for: id) == 3000, "還原未完成時，0 不可以蓋掉目標")
+
+        registry.endRestore(for: id)
+        #expect(registry.value(for: id) == 0, "還原結束之後，回報重新話事")
+    }
+
+    @Test("還原中休眠：取走的是目標，而且不再留住")
+    func takePrefersRestoreTarget() {
+        let registry = ScrollRegistry()
+        registry.beginRestore(1234, for: id)
+        #expect(registry.take(for: id) == 1234)
+        #expect(registry.value(for: id) == nil)
+        #expect(registry.restoringCount == 0)
+    }
+
+    @Test("關掉分頁：還原目標一併清掉")
+    func discardClearsRestoreTarget() {
+        let registry = ScrollRegistry()
+        registry.beginRestore(777, for: id)
+        registry.discard(for: id)
+        #expect(registry.value(for: id) == nil)
+        #expect(registry.restoringCount == 0)
+    }
+
     @Test("摘要講得出「知道几个」與「在頂部几个」")
     func summaryMentionsKnown() {
         let registry = ScrollRegistry()

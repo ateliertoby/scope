@@ -27,17 +27,36 @@ import Content
 @MainActor
 enum HibernationDiagnostics {
 
-    private enum Mode {
+    private enum Mode: String {
         case guards
         case budget
         case wake
         /// 七個守衛（C5）：每條「攔住」＋ 每條「放手之後休眠」。
         case guards2
         case all
+
+        /// 給人看與給回歸看的階段名。**回歸的總表用這個字串對齊**，
+        /// 改名就要同步改 `scripts/hibernate-test.sh` 的 stage 清單。
+        var label: String {
+            switch self {
+            case .guards: return "C3 動作與快照"
+            case .budget: return "C3 記憶體與停頓"
+            case .wake: return "C4 還原"
+            case .guards2: return "C5 七個守衛"
+            case .all: return "C3 動作＋記憶體"
+            }
+        }
     }
 
     static var controller: BrowserWindowController?
     private static var failures = 0
+    /// 這一輪**跑過**幾條斷言。
+    ///
+    /// C7 之前只數紅的條數，於是「跑 3 條全部綠」與「跑 150 條全部綠」在
+    /// log 上長得一模一樣 —— 一份提早結束的診斷會看起來完全正常。現在
+    /// `finish()` 會把數目印出來，而外殼（`hibernate-test.sh`）會獨立重數
+    /// 一次 `PASS` 行，兩者對不上就紅。
+    private static var assertions = 0
     private static var mode: Mode = .all
     private static var heartbeat: Heartbeat?
     /// 10 次還原的「可互動」毫秒數（C4）。
@@ -60,7 +79,7 @@ enum HibernationDiagnostics {
         }
         let delay = ProcessInfo.processInfo.environment["SCOPE_HIB_TEST_AFTER"]
             .flatMap(Double.init) ?? 2.5
-        print("== M3 C3 休眠動作（模式 \(mode)）==")
+        print("== M3 休眠診斷：\(mode.rawValue)（\(mode.label)）==")
         Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { _ in
             MainActor.assumeIsolated { start() }
         }
@@ -72,6 +91,13 @@ enum HibernationDiagnostics {
             exit(2)
         }
         controller = candidate
+        // 整個台的前提是「休眠開著、門檻 0、掃描很快」。少一條，診斷會用
+        // 幾十秒的等待換來一堆「沒有休眠」的紅 —— 而那些紅看起來像產品壞了。
+        // 寧願在這裡三秒內講清楚：是環境變數沒設對。
+        if !candidate.hibernation.isEnabled {
+            print("FAIL  診斷：休眠被 SCOPE_HIB_OFF 關掉了 —— 這個台需要 SCOPE_HIB_OFF=0")
+            exit(3)
+        }
         if ProcessInfo.processInfo.environment["SCOPE_HIB_DIR"] == nil {
             // 快照會寫進使用者真正的目錄。不致命，但要講出來 ——
             // 回歸一定要指去暫存目錄，否則「關分頁刪檔」會動到日常使用中的檔案。
@@ -581,11 +607,19 @@ enum HibernationDiagnostics {
             check(pending?.entries.first?.note == "snapshot",
                   "還原 #\(n)：那一層是 **有圖** 的 snapshot（現在 \(String(describing: pending?.entries.first?.note))）")
 
+            // 「完成了」不可以只看「有一條 terminal trace」。第一次寫的版本
+            // 就是這樣：上一輪的 trace 仍然是 `wakeTraces.last`，而它一樣
+            // terminal、一樣是同一個 tab —— 於是這一條在**新的還原還未完成**
+            // 時就會 PASS，然後下面兩條（overlay 收起、捲動讀回）在負載高
+            // 的時候紅。修法：記住開始之前的累計次數，要見到**新的一條**。
+            let tracesBefore = c.debugWakeTraceTotal
             poll(timeout: 10, until: {
-                guard let trace = c.debugLastWakeTrace else { return false }
-                return trace.tabID == tallID && trace.isTerminal
+                c.debugWakeTraceTotal > tracesBefore
+                    && c.debugLastWakeTrace?.tabID == tallID
+                    && c.debugPendingWakeCount == 0
+                    && c.debugOverlayCount == 0
             }, then: { finished in
-                check(finished, "還原 #\(n)：完成了")
+                check(finished, "還原 #\(n)：完成了（新的 trace \(c.debugWakeTraceTotal - tracesBefore) 條）")
                 check(c.debugOverlayCount == 0,
                       "還原 #\(n)：完成之後 snapshot 那一層收起了（現在 \(c.debugOverlayCount)）")
                 guard let trace = c.debugLastWakeTrace else { return done() }
@@ -733,12 +767,19 @@ enum HibernationDiagnostics {
     }
 
     static func check(_ ok: Bool, _ message: String) {
+        assertions += 1
         print(ok ? "PASS  \(message)" : "FAIL  \(message)")
         if !ok { failures += 1 }
     }
 
     static func finish() {
-        print(failures == 0 ? "結果：PASS" : "結果：FAIL（\(failures) 條）")
+        // 一行講完三件事：結論、跑了幾條、紅幾條。回歸會獨立重數 `PASS` 行，
+        // 所以這個數字不是「自己說自己好」——它是一個會被對帳的宣稱。
+        if failures == 0 {
+            print("結果：PASS（\(assertions) 條）")
+        } else {
+            print("結果：FAIL（\(assertions) 條，\(failures) 條紅）")
+        }
         if ProcessInfo.processInfo.environment["SCOPE_HIB_QUIT"] != nil {
             exit(failures == 0 ? 0 : 1)
         }

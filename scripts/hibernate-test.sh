@@ -228,85 +228,187 @@ URLS="http://127.0.0.1:$PORT1/a.html,http://127.0.0.1:$PORT2/b.html,file://$WWW/
 
 echo "休眠診斷：work=$WORK port1=$PORT1 port2=$PORT2"
 
-# 兩輪，兩次啟動。
+# -------------------------------------------------------------------- 診斷台
 #
-# 為甚麼不是一次跑完：C3（守衛＋預算）要三個分頁、要量進程；C4（還原）要
-# 來回切十次、每次都要等一次休眠。兩者的前提互相干擾，而且合起來跑會令
-# 任何一條紅都要先花幾十秒才知道是哪一輪。
-run_mode() {
-  local mode="$1"
-  local log="$2"
-  SCOPE_HIB_TEST="$mode" \
+# 四個階段、四次啟動，但**只有一個判定**。
+#
+# 為甚麼要分四次啟動：三個階段的前提互相干擾 —— C5 的守衛會令 C4 的
+# 「等它休眠」永遠等不到，C3 的記憶體量測會被 C4 的十次還原污染。合起來
+# 跑，任何一條紅都要先花幾十秒才分得出是哪一段壞；分開跑，log 第一行就
+# 寫著是哪個階段。
+#
+# 為甚麼要有「期望條數」：C7 之前每個階段只數「紅幾條」，所以「跑到第 3
+# 條就停」與「109 條全綠」在 log 上長得一模一樣 —— 一份提早結束的診斷會
+# 看起來完全正常。現在每個階段都要同時對三樣東西：
+#
+#   1. 退出碼 0；
+#   2. `FAIL` 行數是 0；
+#   3. `PASS` 行數 == app 宣稱的「結果：PASS（N 條）」== 下表期望值。
+#
+# 第 3 項是「宣稱」與「實際」的對帳：app 說 18 條，log 上就要真的有 18 行
+# `PASS`。期望值是**綠跑一次量到之後寫死**的 —— 日後少跑一段、迴圈少一
+# 次、或者有人用 `SCOPE_GUARD_ONLY` 過濾掉六個守衛，數目就對不上而紅。
+# 改動斷言要同步改這些數字；這是刻意的摩擦，不是漏了自動化。
+
+EXPECT_guards=18
+EXPECT_budget=21
+EXPECT_wake=109
+EXPECT_guards2=38
+
+stage_label() {
+  case "$1" in
+    guards) echo "C3 動作與快照" ;;
+    budget) echo "C3 記憶體與停頓" ;;
+    wake) echo "C4 還原" ;;
+    guards2) echo "C5 七個守衛" ;;
+    *) echo "未知階段" ;;
+  esac
+}
+
+stage_expected() {
+  case "$1" in
+    guards) echo "$EXPECT_guards" ;;
+    budget) echo "$EXPECT_budget" ;;
+    wake) echo "$EXPECT_wake" ;;
+    guards2) echo "$EXPECT_guards2" ;;
+  esac
+}
+
+run_stage() {
+  local name="$1" log="$2" extra=""
+  # 只有守衛那一輪要放寬自動播放：它要**造出**「有片在播」那個狀態。
+  # Chromium 預設會攔下沒有使用者手勢的有聲自動播放（實測：`play()` 之後
+  # paused 仍然是 true，而把 muted 由 true 改回 false 會令它立刻再被暫停）。
+  # 守衛本身的判定條件沒有因此放寬 —— 它讀的仍然是
+  # `!paused && readyState > 2 && !muted`。
+  if [ "$name" = "guards2" ]; then
+    extra="--autoplay-policy=no-user-gesture-required"
+  fi
+  SCOPE_HIB_TEST="$name" \
   SCOPE_HIB_OFF=0 \
   SCOPE_HIB_AFTER=0 \
   SCOPE_HIB_SCAN=0.3 \
   SCOPE_HIB_DIR="$WORK/snapshots" \
   SCOPE_HIB_URLS="$URLS" \
+  SCOPE_GUARD_BASE="http://127.0.0.1:$PORT2" \
   SCOPE_HIB_QUIT=1 \
-  "$APP" > "$log" 2>&1
+  "$APP" $extra > "$log" 2>&1
   echo $?
 }
 
-STATUS_A="$(run_mode "${SCOPE_HIB_TEST:-all}" "$WORK/app.log")"
-sleep 1
-STATUS_B="$(run_mode "wake" "$WORK/app-wake.log")"
-sleep 1
-# 第三輪：七個守衛。與前兩輪分開的理由同上一樣 —— 它要 POST、要 6 秒的慢頁、
-# 要一個真的在播的影片，任何一項與前兩輪的頁面混在一起都會互相干擾。
-# `--autoplay-policy=no-user-gesture-required` 只是為了**造出**「有片在播」
-# 那個狀態：Chromium 預設會攔下沒有使用者手勢的有聲自動播放（實測：
-# `play()` 之後 paused 仍然是 true，而把 muted 由 true 改回 false 會令它
-# 立刻再被暫停）。守衛本身的判定條件沒有因此放寬 —— 它讀的仍然是
-# `!paused && readyState > 2 && !muted`。
-SCOPE_HIB_TEST="guards2" \
-SCOPE_HIB_OFF=0 \
-SCOPE_HIB_AFTER=0 \
-SCOPE_HIB_SCAN=0.3 \
-SCOPE_HIB_DIR="$WORK/snapshots" \
-SCOPE_GUARD_BASE="http://127.0.0.1:$PORT2" \
-SCOPE_HIB_QUIT=1 \
-"$APP" --autoplay-policy=no-user-gesture-required > "$WORK/app-guards.log" 2>&1
-STATUS_C=$?
-STATUS=$(( STATUS_A != 0 || STATUS_B != 0 || STATUS_C != 0 ))
+STAGE_ROWS=""
+TOTAL_ASSERTIONS=0
+GREEN_STAGES=0
+STAGE_COUNT=0
+FAILED=0
+
+check_stage() {
+  local name="$1" log="$2" status="$3"
+  local expect passes fails claimed ok=0
+  expect="$(stage_expected "$name")"
+  passes=$(grep -c '^PASS  ' "$log" 2>/dev/null)
+  fails=$(grep -c '^FAIL  ' "$log" 2>/dev/null)
+  # 缺檔時 `grep -c` 回空字串（不是 0），而 `[ "" -ne 0 ]` 會報錯並回「假」——
+  # 那一條錯誤訊息會靜靜消失，看起來像「沒有問題」。所以先補 0，再另外驗檔案。
+  [ -n "$passes" ] || passes=0
+  [ -n "$fails" ] || fails=0
+  # 為甚麼用 sed 而不是 `grep -o '[0-9]*'`：BSD grep 對「可以匹配空字串」的
+  # pattern 用 `-o` 時，遇到第一個空匹配就整行都不輸出（實測：明明是
+  # 「結果：PASS（18 條）」，管線的第二步回空字串）。第一版就是這樣壞的，
+  # 而它的症狀是「宣稱冇條」——看起來像 app 沒有印結果，其實是量尺壞了。
+  # 這一條本身也是一個發現：抽取數字的那一步要有對照，否則它會靜靜地回「冇」。
+  claimed=$(sed -n 's/.*結果：PASS（\([0-9][0-9]*\) 條）.*/\1/p' "$log" 2>/dev/null | tail -1)
+  # 紅的那一輪印的是「結果：FAIL（N 條，M 條紅）」。那一樣是一個可以被對帳的
+  # 宣稱 —— 抽不到它的話，紅的階段會多印一句「宣稱冇條」，把真正的原因蓋住。
+  [ -n "$claimed" ] || claimed=$(sed -n 's/.*結果：FAIL（\([0-9][0-9]*\) 條.*/\1/p' "$log" 2>/dev/null | tail -1)
+
+  STAGE_COUNT=$((STAGE_COUNT + 1))
+  TOTAL_ASSERTIONS=$((TOTAL_ASSERTIONS + passes))
+
+  if [ ! -f "$log" ]; then
+    echo "  ❌ ${name}：連 log 都沒有（${log}）"
+    ok=1
+  fi
+  if [ "$status" -ne 0 ]; then
+    echo "  ❌ ${name}：退出碼 ${status}"
+    ok=1
+  fi
+  if [ "$fails" -ne 0 ]; then
+    echo "  ❌ ${name}：有 ${fails} 條紅"
+    grep '^FAIL  ' "$log" | head -5 | sed 's/^/       /'
+    ok=1
+  fi
+  # 「宣稱」與「實際」：兩個數字都來自同一份 log，但它們由兩條不同的路徑
+  # 產生（`finish()` 的計數器 vs 逐行 `print`）。對不上就是其中之一壞了。
+  if [ "$claimed" != "$passes" ]; then
+    echo "  ❌ ${name}：宣稱「${claimed:-冇}」條，log 上卻有 ${passes} 行 PASS"
+    ok=1
+  fi
+  if [ "$passes" -ne "$expect" ]; then
+    echo "  ❌ ${name}：跑了 ${passes} 條，期望 ${expect}（提早結束？少跑一段？）"
+    ok=1
+  fi
+
+  if [ "$ok" -eq 0 ]; then
+    STAGE_ROWS="${STAGE_ROWS}  階段 ${name}：PASS、${passes} 條、0 紅（$(stage_label "$name")）
+"
+    GREEN_STAGES=$((GREEN_STAGES + 1))
+  else
+    STAGE_ROWS="${STAGE_ROWS}  階段 ${name}：FAIL、${passes} 條、${fails} 紅（$(stage_label "$name")）
+"
+    FAILED=1
+  fi
+}
+
+ALL_STAGES="guards budget wake guards2"
+WANTED="${SCOPE_HIB_STAGES:-$ALL_STAGES}"
+PARTIAL=0
+[ "$WANTED" = "$ALL_STAGES" ] || PARTIAL=1
+
+for name in $WANTED; do
+  log="$WORK/app-${name}.log"
+  rm -f "$log"
+  status="$(run_stage "$name" "$log")"
+  check_stage "$name" "$log" "$status"
+  sleep 1
+done
 
 echo ""
-echo "=== 引擎輸出：守衛與預算（PASS／FAIL） ==="
-grep -E "PASS |FAIL |結果：|\[hib\]" "$WORK/app.log" | sed 's/^/  /'
+echo "=== 診斷台總表 ==="
+printf '%s' "$STAGE_ROWS"
+if [ "$PARTIAL" -eq 0 ]; then
+  if [ "$FAILED" -eq 0 ]; then
+    echo "  總計：PASS、${TOTAL_ASSERTIONS} 條斷言、${GREEN_STAGES}/${STAGE_COUNT} 階段綠"
+  else
+    echo "  總計：FAIL、${TOTAL_ASSERTIONS} 條斷言、${GREEN_STAGES}/${STAGE_COUNT} 階段綠"
+  fi
+else
+  # 部分執行是開發用的（改一段守衛不用等四輪）。它刻意講得很大聲，而且
+  # `regress.sh` 會斷言「4/4 階段綠」—— 這個 env 漏進去就紅。
+  echo "  部分執行：${WANTED}（開發用，不可以當成回歸）"
+fi
 echo ""
-echo "=== 引擎輸出：還原（PASS／FAIL） ==="
-grep -E "PASS |FAIL |結果：|\[hib\]" "$WORK/app-wake.log" | sed 's/^/  /'
-echo ""
-echo "=== 引擎輸出：七個守衛（PASS／FAIL） ==="
-grep -E "PASS |FAIL |結果：|\[hib\]" "$WORK/app-guards.log" | sed 's/^/  /'
+
+for name in $WANTED; do
+  echo "=== 引擎輸出：${name}（$(stage_label "$name")）==="
+  grep -E "PASS |FAIL |結果：|\[hib\]" "$WORK/app-${name}.log" | sed 's/^/  /'
+  echo ""
+done
 
 # ------------------------------------------------------------------ 獨立核對
 #
 # 上面的斷言是 app 自己講的。這裡再由 shell 直接看磁碟：快照檔有幾個、
 # 幾大。兩邊都要對 —— 一份「app 說寫了但磁碟上不存在」的報告是最差的一種。
-echo ""
 echo "=== 磁碟上的快照 ==="
 COUNT="$(find "$WORK/snapshots" -name '*.png' 2>/dev/null | wc -l | tr -d ' ')"
-TOTAL="$(du -sk "$WORK/snapshots" 2>/dev/null | awk '{print $1}')"
-echo "  檔案數：${COUNT}，總大小：${TOTAL:-0} KB"
+SIZE_KB="$(du -sk "$WORK/snapshots" 2>/dev/null | awk '{print $1}')"
+echo "  檔案數：${COUNT}，總大小：${SIZE_KB:-0} KB"
 
-FAILED=0
 if [ "$COUNT" -lt 2 ]; then
   echo "  ❌ 至少兩個快照檔（現在 ${COUNT}）"
   FAILED=1
 else
   echo "  ✅ 至少兩個快照檔"
-fi
-if [ "$STATUS_A" -ne 0 ]; then
-  echo "  ❌ 守衛與預算那一輪退出碼 ${STATUS_A}"
-  FAILED=1
-fi
-if [ "$STATUS_B" -ne 0 ]; then
-  echo "  ❌ 還原那一輪退出碼 ${STATUS_B}"
-  FAILED=1
-fi
-if [ "$STATUS_C" -ne 0 ]; then
-  echo "  ❌ 守衛那一輪退出碼 ${STATUS_C}"
-  FAILED=1
 fi
 
 echo ""
@@ -314,5 +416,5 @@ if [ "$FAILED" -eq 0 ]; then
   echo "總判定：PASS"
   exit 0
 fi
-echo "總判定：FAIL（log：${WORK}/app.log）"
+echo "總判定：FAIL（log：${WORK}）"
 exit 1

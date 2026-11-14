@@ -28,6 +28,18 @@ final class ScrollRegistry {
     /// 最近一次已知的位置。
     private var values: [UUID: Double] = [:]
 
+    /// 還原／喚醒**進行中**的目標位置。
+    ///
+    /// 為甚麼需要這一格（C7 回歸量到）：還原的頁面在載入途中會回報 0
+    /// （它就在頂部），而會話自動寫入每 5 秒一次。機器忙的時候頁面可以
+    /// 載入 **16 秒**（實測），於是自動寫入把 0 寫進資料庫，把使用者記得的
+    /// 位置抹掉 —— 如果 app 在還原完成前結束，下一次啟動就回到頂部。
+    ///
+    /// 所以在「我們已經知道要去哪裡、但還沒到」這段時間，目標優先於回報。
+    /// 一旦 `endRestore`（捲動已套用或已放手），回報重新話事 —— 否則
+    /// 使用者在還原之後自己捲走，我們會永遠寫一個過時的位置。
+    private var restoreTargets: [UUID: Double] = [:]
+
     /// 強制讀取的 generation。快速連按 ⌘1 ⌘2 會令同一個分頁在第一次回覆
     /// 之前再讀一次，兩次回覆的次序決定你記住哪一個位置。
     private var generations: [UUID: Int] = [:]
@@ -82,29 +94,46 @@ final class ScrollRegistry {
         }
     }
 
+    // MARK: - 還原進行中的目標
+
+    /// 開始一次還原：由現在到 `endRestore` 之間，這一格優先於頁面回報。
+    func beginRestore(_ target: Double, for id: UUID) {
+        restoreTargets[id] = target
+    }
+
+    /// 還原已套用（或者放手）。之後回報重新話事。
+    func endRestore(for id: UUID) {
+        restoreTargets.removeValue(forKey: id)
+    }
+
+    var restoringCount: Int { restoreTargets.count }
+
     // MARK: - 讀取
 
     /// 現在這個分頁在哪。`nil` = 不知道。
-    func value(for id: UUID) -> Double? { values[id] }
+    func value(for id: UUID) -> Double? { restoreTargets[id] ?? values[id] }
 
     /// 取走（休眠時用）：位置會被寫進 `HibernatedState`，同一個值不應該
     /// 再從這裡被讀第二次（否則「休眠之後 registry 仍然記著」會令人以為
     /// 那個分頁仍然活著）。
     func take(for id: UUID) -> Double? {
         generations[id] = nil
-        return values.removeValue(forKey: id)
+        let target = restoreTargets.removeValue(forKey: id)
+        let reported = values.removeValue(forKey: id)
+        return target ?? reported
     }
 
     func discard(for id: UUID) {
         values.removeValue(forKey: id)
         generations.removeValue(forKey: id)
+        restoreTargets.removeValue(forKey: id)
     }
 
     /// 診斷用：一句話講清楚現在知道幾個、其中幾個是 0。
     var summary: String {
         let zeros = values.values.filter { $0 == 0 }.count
-        return "已知 \(values.count) 個（其中 \(zeros) 個在頂部）、回報 \(reportCount)"
-            + "（失敗 \(reportMisses)）、強制 \(forcedCount)（失敗 \(forcedMisses)）"
-            + "、被取代 \(supersededCount)"
+        return "已知 \(values.count) 個（其中 \(zeros) 個在頂部）、還原中 \(restoreTargets.count)、"
+            + "回報 \(reportCount)（失敗 \(reportMisses)）"
+            + "、強制 \(forcedCount)（失敗 \(forcedMisses)）、被取代 \(supersededCount)"
     }
 }

@@ -497,6 +497,15 @@ enum SessionDiagnostics {
     /// 「那個位置真的跨進程傳過來」。兩者可以一條綠一條紅（例如寫入時
     /// 位置還沒回報），而那種情況只看畫面的話完全看不出來。
     private static func verifyStoredScroll(expected: Double, controller: BrowserWindowController) {
+        // **先寫一次，再讀。**
+        //
+        // 會話的寫入是節流的（5 秒 debounce），所以「讀資料庫」本身在驗一件
+        // 與時間有關的事。C7 的回歸就是這樣紅的：機器忙，頁面 16 秒才載完，
+        // 而 5 秒那次自動寫入已經把 0 寫進去（還原未完成）。真正要驗的是
+        // 「我們會寫下去的那份快照對不對」，所以先 flush 再讀 —— 這一條
+        // 才不會因為「剛好還未寫」而紅，也不會因為「種子本來就是 3000」
+        // 而假綠（C6 的教訓：空集合上的真）。
+        controller.debugFlushSession(cleanExit: false)
         do {
             let reader = try SessionStore(path: controller.debugSessionPath)
             defer { reader.close() }
@@ -566,7 +575,21 @@ enum SessionDiagnostics {
                 // 「自動寫入會帶位置」，而不是只有明確 flush 才會。
                 controller.debugApplyScroll(toY: scrollTarget, at: 2) { applied in
                 after(0.8) {
-                poll(until: { controller.debugSessionSaveCount > savesBefore }, timeout: 15) {
+                // 等的是「**寫入包含位置**的那一次」，不是「第一次寫入」。
+                //
+                // C7 的回歸在負載 7.8 的時候紅在這裡：五秒寫入排在
+                // `applyScroll` 完成之前（頁面 16 秒才載完），於是第一次
+                // 寫入的內容是 0，而舊的條件（saveCount 一變就讀）就停了。
+                // 修完 `noteScrollReport → noteChange` 之後，位置本身會令
+                // 寫入再排一次，所以「等到磁碟上是 3000」是有意義的等待，
+                // 不是放寬斷言 —— 逾時之後下面照樣讀一次並報實際值。
+                poll(until: {
+                    guard controller.debugSessionSaveCount > savesBefore,
+                          let disk = try? SessionStore(path: path).load(),
+                          disk.tabs.indices.contains(2) else { return false }
+                    return ScrollCapture.isRestored(target: scrollTarget,
+                                                    actual: disk.tabs[2].scrollY)
+                }, timeout: 25) {
                 check(controller.debugSessionSaveCount > savesBefore,
                       "不用指令：節流自己寫了一次（\(savesBefore) → \(controller.debugSessionSaveCount)）")
                 if let onDisk = try? SessionStore(path: path).load() {
