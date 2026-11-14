@@ -44,15 +44,6 @@ final class FrameCache {
     /// 而原因與休眠完全無關。
     private var encoding: Set<UUID> = []
 
-    /// 離開前台那一刻的 `window.scrollY`。**與截圖同一個時機讀**：
-    /// 使用者見到的圖與我們記下的位置要是同一個瞬間，否則還原之後
-    /// 「畫面是當時那一頁，但位置不是當時那個位置」。
-    ///
-    /// 沒有值 = 不知道（不是 0）。讀不到時刻意**清掉**舊值：一個上一趟的
-    /// 位置會被當成這一趟的，而錯的捲動位置比「回到頂部」更難察覺。
-    private var scrolls: [UUID: Double] = [:]
-    private var scrollGenerations: [UUID: Int] = [:]
-
     /// 診斷：排過幾次、丟棄幾次（被更新的版本取代）、編碼失敗幾次。
     private(set) var requestedCount = 0
     private(set) var supersededCount = 0
@@ -118,52 +109,10 @@ final class FrameCache {
     /// 這個分頁的圖仍然在背景編碼中（還沒有可以 take 的東西）。
     func isEncoding(_ id: UUID) -> Bool { encoding.contains(id) }
 
-    // MARK: - 捲動位置（C4）
-
-    /// 排一次「讀捲動位置」，回一個 generation。
-    ///
-    /// 為甚麼要 generation：快速連按 ⌘1 ⌘2 會令同一個分頁在第一次回覆
-    /// 之前再讀一次（JS 是非同步的），兩次回覆的次序決定你記住哪一個位置。
-    /// 與截圖那一條完全同一個理由。
-    func beginScrollCapture(for id: UUID) -> Int {
-        let generation = (scrollGenerations[id] ?? 0) + 1
-        scrollGenerations[id] = generation
-        scrollRequests += 1
-        return generation
-    }
-
-    func completeScrollCapture(_ raw: String?, generation: Int, for id: UUID) {
-        guard scrollGenerations[id] == generation else {
-            scrollSuperseded += 1
-            return
-        }
-        if let value = ScrollCapture.parse(raw) {
-            scrolls[id] = value
-        } else {
-            scrollMisses += 1
-            scrolls[id] = nil
-        }
-    }
-
-    /// 取走（休眠時用）。取走之後同一個值不會再被用第二次。
-    func takeScroll(for id: UUID) -> Double? {
-        scrollGenerations[id] = nil
-        return scrolls.removeValue(forKey: id)
-    }
-
-    /// 診斷用。
-    func peekScroll(for id: UUID) -> Double? { scrolls[id] }
-
-    private(set) var scrollRequests = 0
-    private(set) var scrollMisses = 0
-    private(set) var scrollSuperseded = 0
-
     func discard(for id: UUID) {
         frames.removeValue(forKey: id)
         encoding.remove(id)
         generations.removeValue(forKey: id)
-        scrolls.removeValue(forKey: id)
-        scrollGenerations.removeValue(forKey: id)
     }
 
     /// 診斷用：把 PNG 解碼，讀中心那一點的顏色。

@@ -129,7 +129,11 @@ public final class TabStore {
         for entry in plan {
             let surface = makeSurface(entry)
             surface.delegate = self
-            let tab = TabModel(url: entry.url, title: entry.title, surface: surface)
+            // 恢復出來的休眠分頁要帶住狀態：`hydrate` 由 `tab.hibernated`
+            // 讀「醒來之後捲回哪裡」，而那條路與 C3 的休眠完全相同。
+            let tab = TabModel(url: entry.url, title: entry.title,
+                               hibernated: (surface as? any DormantSurface)?.hibernatedState,
+                               surface: surface)
             tabs.append(tab)
             created.append(tab)
             if entry.isActive { active = tab.id }
@@ -233,13 +237,19 @@ public final class TabStore {
 
     /// 現在這一刻的會話快照（給持久化用）。
     ///
-    /// 只取「重建得回來」的四樣東西：次序（陣列本身就是次序）、網址、標題、
-    /// 哪一個是 active。`isLoading`、find bar 狀態、下載進度**不存** ——
-    /// 存了就會在下次啟動時假裝還在跑。
-    public func sessionSnapshot(cleanExit: Bool) -> SessionSnapshot {
+    /// 只取「重建得回來」的五樣東西：次序（陣列本身就是次序）、網址、標題、
+    /// 哪一個是 active、捲到哪裡。`isLoading`、find bar 狀態、下載進度**不存**
+    /// —— 存了就會在下次啟動時假裝還在跑。
+    ///
+    /// `scrollY` 由呼叫者提供：位置住在殼層（頁面回報與離開前台時的讀取），
+    /// 而 `TabStore` 不應該知道那些通道。回 `nil` 代表「不知道」，這裡寫 0
+    /// —— 資料庫那一欄是 `NOT NULL`，而「回到頂部」比「一個猜出來的位置」好。
+    public func sessionSnapshot(cleanExit: Bool,
+                                scrollY: (TabModel) -> Double?) -> SessionSnapshot {
         SessionSnapshot(
             tabs: tabs.map { tab in
-                SessionTab(url: tab.url, title: tab.title, isActive: tab.id == activeID)
+                SessionTab(url: tab.url, title: tab.title, isActive: tab.id == activeID,
+                           scrollY: scrollY(tab) ?? 0)
             },
             cleanExit: cleanExit,
             savedAt: Date()

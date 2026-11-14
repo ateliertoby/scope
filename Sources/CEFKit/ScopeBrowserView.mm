@@ -1653,6 +1653,18 @@ class ScopeClient : public CefClient,
   const NSInteger token = [[rest substringToIndex:secondColon.location] integerValue];
   NSString *payload = [rest substringFromIndex:secondColon.location + 1];
 
+  // token 0 是保留的：**沒有人問**的回報（頁面的 scroll 監聽器）。
+  // `probeJavaScript` 的 token 由 1 起，所以兩者不會撞。
+  //
+  // 為什麼不給它一個普通 token：普通 token 的回呼只會被叫一次然後被丟掉，
+  // 而這個通道是同一個頁面一輩子都在用的 —— 用回呼表會漏、會長大。
+  if (token == 0) {
+    if (self.scrollReportHandler != nil) {
+      self.scrollReportHandler(payload);
+    }
+    return;
+  }
+
   void (^callback)(NSString *) = _probeCallbacks[@(token)];
   if (callback == nil) {
     return;

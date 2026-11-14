@@ -14,10 +14,20 @@ public struct SessionTab: Sendable, Equatable {
     /// 是不是當時的 active 分頁。**整份快照最多一個 true**（見 `sanitized`）。
     public let isActive: Bool
 
-    public init(url: URL, title: String, isActive: Bool) {
+    /// 離開那一刻主 frame 的 `window.scrollY`（CSS px）。schema v2（M3 C6）。
+    ///
+    /// **0 是「回到頂部」，不是「不知道」** —— 這裡與 `HibernatedState.scrollY`
+    /// 的 `nil` 語義不同，因為資料庫那一欄是 `NOT NULL DEFAULT 0`：v1 的分頁
+    /// 遷移上來之後沒有位置可言，那時「頂部」正是它會出現的樣子。
+    /// 真正「讀不到」的情況發生在寫入之前（登錄表裡沒有值），那時寫 0 ——
+    /// 寧可回到頂部，也不要把一個舊位置當成新位置。
+    public let scrollY: Double
+
+    public init(url: URL, title: String, isActive: Bool, scrollY: Double = 0) {
         self.url = url
         self.title = title
         self.isActive = isActive
+        self.scrollY = scrollY
     }
 }
 
@@ -82,7 +92,8 @@ public struct SessionSnapshot: Sendable, Equatable {
         for tab in tabs where isRestorable(tab.url) {
             result.append(SessionTab(url: tab.url,
                                      title: String(tab.title.prefix(512)),
-                                     isActive: false))
+                                     isActive: false,
+                                     scrollY: sanitizedScroll(tab.scrollY)))
             if result.count >= limit { break }
         }
         guard !result.isEmpty else { return [] }
@@ -97,8 +108,22 @@ public struct SessionSnapshot: Sendable, Equatable {
 
         result[activeIndex] = SessionTab(url: result[activeIndex].url,
                                          title: result[activeIndex].title,
-                                         isActive: true)
+                                         isActive: true,
+                                         scrollY: result[activeIndex].scrollY)
         return result
+    }
+
+    /// 把一個來自磁碟的捲動位置收斂成可以直接用的值。
+    ///
+    /// 這裡刻意不是「夾住」而是「歸零」：`1e12` 夾成 `1e7` 會令頁面捲到
+    /// 一個使用者從未到過的位置，而那個位置看起來完全正常（就是頁底）。
+    /// 歸零至少是「回到頂部」—— 一個使用者認得、而且不會誤以為我們記得的狀態。
+    ///
+    /// `NaN` 一定要擋：`min(NaN, x)` 在 Swift 是 NaN，而 `scrollTo(0, NaN)`
+    /// 在 JS 裡會靜靜地不動（C1 的 `max(0, .nan)` 教訓是同一個形狀）。
+    public static func sanitizedScroll(_ value: Double) -> Double {
+        guard value.isFinite, value >= 0, value <= ScrollCapture.maxY else { return 0 }
+        return value
     }
 }
 
@@ -114,6 +139,17 @@ public enum SessionRestore {
         public let isActive: Bool
         /// 只有 active 那一個是 `false` —— 其餘休眠。
         public let isHibernated: Bool
+        /// 上次離開時的位置（0 = 頂部）。active 那一個載入完成之後要捲回去；
+        /// 休眠那幾個要帶進 `HibernatedState`，等它們被切到時才套用。
+        public let scrollY: Double
+
+        public init(url: URL, title: String, isActive: Bool, isHibernated: Bool, scrollY: Double = 0) {
+            self.url = url
+            self.title = title
+            self.isActive = isActive
+            self.isHibernated = isHibernated
+            self.scrollY = scrollY
+        }
     }
 
     /// SPEC §8.2：恢復時**只載入 active tab**，其餘 hibernated。
@@ -127,7 +163,8 @@ public enum SessionRestore {
             PlanEntry(url: tab.url,
                       title: tab.title,
                       isActive: tab.isActive,
-                      isHibernated: !tab.isActive)
+                      isHibernated: !tab.isActive,
+                      scrollY: tab.scrollY)
         }
     }
 }

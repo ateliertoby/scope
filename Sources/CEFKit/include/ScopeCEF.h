@@ -303,6 +303,22 @@ extern NSString *const ScopeContextMenuKeyImageURL;
 /// 診斷與焦點管理用。它是這個 view 的子視圖，CEF 建立之後才有。
 @property (nonatomic, readonly, nullable) NSView *cefContentView;
 
+#pragma mark 捲動位置回報（M3 C6）
+
+/// 頁面自己回報的捲動位置（原始字串，`Math.round(y*100)/100`）。
+///
+/// 由頁面裡一個節流的 `scroll` 監聽器送出來，通道是 `console.log('SCOPE:0:…')`。
+/// **不是**查詢：我們沒有問，它自己說。
+///
+/// 為什麼需要「它自己說」：⌘Q 的次序是先關 browser、才寫會話
+/// （`ScopeApplication.terminate` → `CEFEngine.closeAllBrowsers()` →
+/// `applicationWillTerminate`）。寫入那一刻引擎已經不在，所以那一條路上
+/// 「問引擎現在在哪」永遠問不到 —— 只有「一直記著」才行。
+///
+/// 在 UI 執行緒（＝主執行緒）呼叫。解析留給 Swift 那一層（`ScrollCapture.parse`）：
+/// 這一層只負責轉發字串，不判斷它是不是一個合理的數字。
+@property (nonatomic, copy, nullable) void (^scrollReportHandler)(NSString *raw);
+
 #pragma mark 診斷（不需要螢幕截圖權限）
 
 /// 在頁面的主 frame 執行一段 **JS 表達式**，把 `String(結果)` 交回。

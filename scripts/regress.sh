@@ -540,6 +540,43 @@ PY
     [ -f "$real_db-shm" ] && cp "$real_db-shm" "$backup_dir/session.db-shm" 2>/dev/null
   fi
 
+  # C6 的 v1 來源要**在**下面那個 roundtrip 之前抓：roundtrip 用的是真庫，
+  # 而它一開啟就會把真庫遷移成 v2。抓晚了就只剩一個 v2 庫可以「遷移」，
+  # 那一條測試會永遠綠（根本沒有東西要遷移）。
+  local v1_db="$session_dir/real-v1.db"
+  local v1_count=0
+  local v1_urls=""
+  local v1_source="synthetic"
+  rm -f "$v1_db" "$v1_db-wal" "$v1_db-shm"
+  if [ -f "$real_db" ] && [ "$(sqlite3 "$real_db" "select version from schema_version limit 1;" 2>/dev/null)" = "1" ]; then
+    cp "$real_db" "$v1_db"
+    [ -f "$real_db-wal" ] && cp "$real_db-wal" "$v1_db-wal" 2>/dev/null
+    [ -f "$real_db-shm" ] && cp "$real_db-shm" "$v1_db-shm" 2>/dev/null
+    v1_source="使用者的真實 v1 庫"
+  fi
+  if [ "$v1_source" = "synthetic" ]; then
+    # 使用者機器上沒有 v1 庫（第一次跑，或者之前已經遷移過）：用 v1 當年的
+    # DDL 造一個。這仍然是「真正的 v1」，只是分頁是假的 —— 而回歸會把這件事
+    # 寫在日誌裡，不會假裝它是使用者的資料。
+    sqlite3 "$v1_db" <<'SQL'
+CREATE TABLE schema_version (version INTEGER NOT NULL);
+INSERT INTO schema_version (version) VALUES (1);
+CREATE TABLE session_tabs (
+    position  INTEGER PRIMARY KEY,
+    url       TEXT    NOT NULL,
+    title     TEXT    NOT NULL,
+    is_active INTEGER NOT NULL
+);
+CREATE TABLE session_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO session_tabs VALUES (0, 'file:///tmp/scope-migrate-one.html', 'V1 One', 0);
+INSERT INTO session_tabs VALUES (1, 'file:///tmp/scope-migrate-two.html', 'V1 Two', 1);
+INSERT INTO session_tabs VALUES (2, 'file:///tmp/scope-migrate-three.html', 'V1 Three', 0);
+INSERT INTO session_meta VALUES ('clean_exit', '1');
+SQL
+  fi
+  v1_count="$(sqlite3 "$v1_db" "select count(*) from session_tabs;" 2>/dev/null)"
+  v1_urls="$(sqlite3 "$v1_db" "select url from session_tabs order by position;" 2>/dev/null | paste -sd'|' -)"
+
   local roundtrip_log="$OUT/session-roundtrip.log"
   kill_scope
   SCOPE_SESSION_OFF=0 SCOPE_SESSION_TEST=3 SCOPE_SESSION_QUIT=1 "$APP" > "$roundtrip_log" 2>&1
@@ -551,6 +588,7 @@ PY
   # 沒有響，而所有其他斷言都靠明確 flush —— 全套照樣綠。
   expect_contains "會話：節流自己寫入（沒有呼叫 flush）" "$roundtrip_log" "PASS  不用指令：節流自己寫了一次"
   expect_contains "會話：自動寫入的內容是 5 個分頁" "$roundtrip_log" "PASS  磁碟上已經是 5 個分頁（靠自動寫入）"
+  expect_contains "會話：自動寫入也帶位置" "$roundtrip_log" "PASS  自動寫入也帶住位置"
   expect_contains "會話：往返結論" "$roundtrip_log" "結果：PASS"
 
   # 還原使用者的會話（上面那一段用過預設路徑）。
@@ -566,7 +604,10 @@ PY
   local restore_log="$OUT/session-restore.log"
   rm -f "$seed_log" "$restore_log" "$crash_db" "$crash_db-wal" "$crash_db-shm"
   kill_scope
-  SCOPE_SESSION_OFF=0 SCOPE_SESSION_PATH="$crash_db" SCOPE_SESSION_SEED=5 "$APP" > "$seed_log" 2>&1 &
+  # C6：第 3 個分頁用長頁，捲到 3000 才寫入 —— 這樣「重啟之後回到原位」
+  # 驗的是資料庫那一欄，不是記憶體裡的物件。
+  SCOPE_SESSION_OFF=0 SCOPE_SESSION_PATH="$crash_db" SCOPE_SESSION_SEED=5 \
+    SCOPE_SESSION_TALL=1 SCOPE_SESSION_SEED_SCROLL=3000 "$APP" > "$seed_log" 2>&1 &
   local seed_pid=$!
   local tries=0
   while [ "$tries" -lt 80 ] && ! grep -q "SEED-DONE" "$seed_log" 2>/dev/null; do
@@ -588,12 +629,16 @@ PY
         "$HOME/Library/Caches/app.scope.browser/SingletonCookie"
 
   SCOPE_SESSION_OFF=0 SCOPE_SESSION_PATH="$crash_db" SCOPE_SESSION_RESTORE=2 SCOPE_SESSION_EXPECT=5 \
-    SCOPE_SESSION_EXPECT_ACTIVE=2 SCOPE_SESSION_QUIT=1 "$APP" > "$restore_log" 2>&1
+    SCOPE_SESSION_EXPECT_ACTIVE=2 SCOPE_SESSION_EXPECT_SCROLL=3000 \
+    SCOPE_SESSION_QUIT=1 "$APP" > "$restore_log" 2>&1
   expect_contains "會話：crash 後 5 個分頁全部回來" "$restore_log" "PASS  分頁數 5（現在 5）"
   expect_contains "會話：active 位置正確" "$restore_log" "PASS  active 是第 2 個"
   expect_contains "會話：只有一個真引擎" "$restore_log" "PASS  只有 1 個分頁有真引擎（現在 1）"
   expect_contains "會話：其餘休眠" "$restore_log" "PASS  其餘 4 個休眠（現在 4）"
   expect_contains "會話：休眠分頁沒有偷開進程" "$restore_log" "PASS  renderer 少於分頁數"
+  expect_contains "會話：種子捲到 3000" "$seed_log" "PASS  種子：捲到 3000"
+  expect_contains "會話：重啟之後捲回 3000" "$restore_log" "PASS  恢復之後捲回 3000"
+  expect_contains "會話：位置真的寫進了資料庫" "$restore_log" "PASS  資料庫裡也記住了同一個位置"
   expect_contains "會話：切過去才載入" "$restore_log" "PASS  切到休眠分頁之後它才有引擎"
   expect_contains "會話：hydrate 之後仍然是 1 個新引擎" "$restore_log" "PASS  真引擎變成 2 個（現在 2）"
   expect_contains "會話：恢復結論" "$restore_log" "結果：PASS"
@@ -625,6 +670,81 @@ PY
     SCOPE_SESSION_QUIT=1 "$APP" > "$clean_log" 2>&1
   expect_contains "會話：正常退出之後仍然恢復 5 個" "$clean_log" "PASS  分頁數 5（現在 5）"
   expect_contains "會話：正常退出恢復結論" "$clean_log" "結果：PASS"
+
+  # C6：v1 → v2 的遷移。用**真的 v1 庫**（使用者的，或者 v1 當年的 DDL 造的）。
+  #
+  # 三件事一起驗，因為它們都會「看起來成功」：
+  #   1. 掃描之後版本是 2（不是「開得起來就算」）
+  #   2. 分頁數與網址完全沒變（`CREATE TABLE IF NOT EXISTS` 不會加欄位，
+  #      但一個寫壞的 ALTER 可以令整個 load 失敗 —— 那時分頁數是 0）
+  #   3. 舊行得到 scroll_y = 0（不是 NULL、也不是被夾住的什麼值）
+  local migrate_log="$OUT/session-migrate.log"
+  rm -f "$migrate_log"
+  kill_scope
+  SCOPE_SESSION_OFF=0 SCOPE_SESSION_PATH="$v1_db" SCOPE_SESSION_MIGRATE=2 \
+    SCOPE_SESSION_EXPECT="$v1_count" SCOPE_SESSION_QUIT=1 "$APP" > "$migrate_log" 2>&1
+  echo "    v1 來源：${v1_source}（${v1_count} 個分頁）" >> "$migrate_log"
+  expect_contains "會話：開啟之後版本是 2" "$migrate_log" "PASS  遷移之後 schema 是 2"
+  expect_contains "會話：遷移沒有錯誤" "$migrate_log" "PASS  開啟沒有錯誤"
+  expect_contains "會話：分頁數不變" "$migrate_log" "PASS  分頁數 ${v1_count}"
+  expect_contains "會話：舊行得到 scroll_y = 0" "$migrate_log" "PASS  v1 的每一行都得到 scroll_y = 0"
+  expect_contains "會話：遷移前留下備份" "$migrate_log" "PASS  遷移之前留下了 v1 備份"
+  expect_contains "會話：備份真的是 v1" "$migrate_log" "PASS  備份本身仍然是 v1"
+  expect_contains "會話：遷移結論" "$migrate_log" "結果：PASS"
+
+  # 由外殼核對（不經我們的程式碼）：版本與網址次序。
+  local migrated_version migrated_urls
+  migrated_version="$(sqlite3 "$v1_db" "select version from schema_version limit 1;" 2>/dev/null)"
+  migrated_urls="$(sqlite3 "$v1_db" "select url from session_tabs order by position;" 2>/dev/null | paste -sd'|' -)"
+  if [ "$migrated_version" = "2" ]; then
+    pass "會話：外殼讀到版本 2"
+  else
+    fail "會話：外殼讀到版本 ${migrated_version:-空}"
+  fi
+  if [ -n "$v1_urls" ] && [ "$v1_urls" = "$migrated_urls" ]; then
+    pass "會話：遷移之後網址與次序完全一樣"
+  else
+    fail "會話：遷移之後網址不同"
+    echo "    before: ${v1_urls}"
+    echo "    after:  ${migrated_urls}"
+  fi
+  if [ -f "${v1_db}.v1.bak" ]; then
+    pass "會話：備份檔案在磁碟上"
+  else
+    fail "會話：找不到 ${v1_db}.v1.bak"
+  fi
+
+  # C6：版本比 2 新 → 拒絕，當作沒有會話，而且**不改動**那個檔案。
+  local future_db="$session_dir/future.db"
+  local future_log="$OUT/session-future.log"
+  rm -f "$future_db" "$future_db-wal" "$future_db-shm" "$future_log"
+  sqlite3 "$future_db" <<'SQL'
+CREATE TABLE schema_version (version INTEGER NOT NULL);
+INSERT INTO schema_version (version) VALUES (99);
+CREATE TABLE session_tabs (
+    position  INTEGER PRIMARY KEY,
+    url       TEXT    NOT NULL,
+    title     TEXT    NOT NULL,
+    is_active INTEGER NOT NULL,
+    scroll_y  REAL    NOT NULL DEFAULT 0
+);
+INSERT INTO session_tabs VALUES (0, 'file:///tmp/scope-future.html', 'Future', 1, 0);
+CREATE TABLE session_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+SQL
+  kill_scope
+  SCOPE_SESSION_OFF=0 SCOPE_SESSION_PATH="$future_db" SCOPE_SESSION_TOOFUTURE=2 \
+    SCOPE_SESSION_QUIT=1 "$APP" > "$future_log" 2>&1
+  expect_contains "會話：版本太新會拒絕" "$future_log" "PASS  版本太新 → 拒絕開啟"
+  expect_contains "會話：拒絕之後開一個新分頁" "$future_log" "PASS  當作沒有會話：只有一個新分頁"
+  expect_contains "會話：拒絕時不改動檔案" "$future_log" "PASS  拒絕時沒有改動那個資料庫"
+  expect_contains "會話：拒絕結論" "$future_log" "結果：PASS"
+  local future_version
+  future_version="$(sqlite3 "$future_db" "select version from schema_version limit 1;" 2>/dev/null)"
+  if [ "$future_version" = "99" ]; then
+    pass "會話：外殼讀到版本仍然是 99"
+  else
+    fail "會話：版本被改成 ${future_version:-空}（應該留在 99）"
+  fi
 
   # --- 2n. 系統開啟網址（M1.5 C5）----------------------------------------
   #

@@ -40,7 +40,22 @@ public final class SessionStore: @unchecked Sendable {
     ///
     /// 改 schema 時**只加不減**：加一個 `migrate(from:)` 分支，不要把舊表
     /// 砍掉重建 —— 使用者的分頁清單是資料，不是快取。
-    public static let schemaVersion = 1
+    ///
+    /// | 版本 | 改動 |
+    /// |---|---|
+    /// | 1 | `session_tabs(position, url, title, is_active)` ＋ `session_meta` |
+    /// | 2 | M3 C6：`session_tabs.scroll_y REAL NOT NULL DEFAULT 0` |
+    public static let schemaVersion = 2
+
+    /// v1 的資料庫在遷移之前會被複製到這裡（不覆寫、不刪除）。
+    ///
+    /// **為甚麼是 `cp` 而不是計劃寫的 `mv`**：`mv` 之後如果遷移失敗，使用者
+    /// 連原本那個資料庫都沒有了 —— 而「開不起來」與「分頁全部消失」是兩個
+    /// 嚴重程度差很遠的結果。`cp` 在最壞情況下留下兩個檔案，其中一個仍然
+    /// 讀得回全部分頁。
+    public var backupURL: URL {
+        URL(fileURLWithPath: path + ".v1.bak")
+    }
 
     public let path: String
     private var handle: OpaquePointer?
@@ -57,6 +72,11 @@ public final class SessionStore: @unchecked Sendable {
         self.path = path
         let directory = URL(fileURLWithPath: path).deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+
+        // 備份要在**開啟之前**做：`migrate()` 會 ALTER TABLE，而 WAL 之下
+        // 那個改動可能還在 -wal 檔案裡 —— 遷移之後再 cp 會拿到一個「一半新
+        // 一半舊」的副本。這裡是唯一一個「確定還沒有寫入」的時刻。
+        try? backUpBeforeMigration()
 
         var db: OpaquePointer?
         let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
@@ -96,27 +116,34 @@ public final class SessionStore: @unchecked Sendable {
     /// WAL：一次寫入不需要重寫整個檔案，而且 crash 之後由 SQLite 自己回滾
     /// 未提交的交易。會話資料庫正好是「常常寫、每次寫一點」的形狀。
     private func migrate() throws {
+        // **先讀版本，之後才動任何東西。** `PRAGMA journal_mode = WAL` 本身
+        // 就會改檔案（header 的一個 byte），所以「讀版本」一定要排在它前面
+        // —— 否則一個「版本 99，拒絕開啟」的資料庫在我們拒絕之前已經被改過。
+        let found = try readSchemaVersion()
+        if let found, found > Self.schemaVersion {
+            throw StoreError.unsupportedSchema(found: found, expected: Self.schemaVersion)
+        }
+
         try execute("PRAGMA journal_mode = WAL;")
         // 外鍵暫時沒有，但先開著：history 與 downloads 之後會用到，
         // 而「之後才開」意味著已經存在的資料庫要重建一次。
         try execute("PRAGMA foreign_keys = ON;")
-
-        let hasVersionTable = try tableExists("schema_version")
-        if hasVersionTable, let found = try readSchemaVersion(), found > Self.schemaVersion {
-            throw StoreError.unsupportedSchema(found: found, expected: Self.schemaVersion)
-        }
 
         try execute("""
             CREATE TABLE IF NOT EXISTS schema_version (
                 version INTEGER NOT NULL
             );
             """)
+        // 新庫直接帶 `scroll_y`；v1 的舊庫由下面那條 ALTER 補上。
+        // `CREATE TABLE IF NOT EXISTS` 對已存在的表**不會**加欄位，這是
+        // 「加了欄位但舊使用者讀不到」的經典來源，所以兩條都要有。
         try execute("""
             CREATE TABLE IF NOT EXISTS session_tabs (
                 position  INTEGER PRIMARY KEY,
                 url       TEXT    NOT NULL,
                 title     TEXT    NOT NULL,
-                is_active INTEGER NOT NULL
+                is_active INTEGER NOT NULL,
+                scroll_y  REAL    NOT NULL DEFAULT 0
             );
             """)
         try execute("""
@@ -126,9 +153,66 @@ public final class SessionStore: @unchecked Sendable {
             );
             """)
 
-        if try readSchemaVersion() == nil {
+        if try !columnExists("scroll_y", in: "session_tabs") {
+            // v1 → v2。`DEFAULT 0` 令舊行自動得到「頂部」，而 `NOT NULL`
+            // 令「沒有位置」不會以 NULL 的形式漏進 Swift 那邊。
+            try execute("ALTER TABLE session_tabs ADD COLUMN scroll_y REAL NOT NULL DEFAULT 0;")
+            NSLog("[scope] 會話資料庫：v1 → v2（加了 scroll_y），舊分頁一律回到頂部")
+        }
+
+        if let found {
+            if found < Self.schemaVersion {
+                try execute("UPDATE schema_version SET version = \(Self.schemaVersion);")
+            }
+        } else {
             try execute("INSERT INTO schema_version (version) VALUES (\(Self.schemaVersion));")
         }
+    }
+
+    /// 遷移之前把資料庫複製一份。只在「確定是舊版本」時做，而且**不覆寫**
+    /// 已經存在的備份 —— 覆寫的話，第二次啟動就會用一個「已經是 v2」的副本
+    /// 蓋掉真正的 v1 原檔，那份備份就再也沒有意義了。
+    private func backUpBeforeMigration() throws {
+        let manager = FileManager.default
+        guard manager.fileExists(atPath: path) else { return }
+        guard let version = Self.onDiskVersion(path: path), version < Self.schemaVersion else { return }
+
+        let backup = backupURL
+        guard !manager.fileExists(atPath: backup.path) else {
+            NSLog("[scope] 會話資料庫：v%d → v%d，備份已存在（%@）",
+                  version, Self.schemaVersion, backup.lastPathComponent)
+            return
+        }
+        try manager.copyItem(at: URL(fileURLWithPath: path), to: backup)
+        // WAL 也一併複製：只複製主檔的話，最近一次寫入（可能在 -wal 裡）
+        // 會消失，而那個副本看起來仍然「開得起來、只是少了幾個分頁」。
+        for suffix in ["-wal", "-shm"] {
+            let source = path + suffix
+            guard manager.fileExists(atPath: source) else { continue }
+            try? manager.copyItem(at: URL(fileURLWithPath: source),
+                                  to: URL(fileURLWithPath: backup.path + suffix))
+        }
+        NSLog("[scope] 會話資料庫：v%d → v%d，遷移前已備份到 %@",
+              version, Self.schemaVersion, backup.lastPathComponent)
+    }
+
+    /// 不開啟資料庫（唯讀連線）讀版本。給「要不要備份」與測試用。
+    public static func onDiskVersion(path: String) -> Int? {
+        var db: OpaquePointer?
+        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX
+        guard sqlite3_open_v2(path, &db, flags, nil) == SQLITE_OK, let db else {
+            if let db { sqlite3_close_v2(db) }
+            return nil
+        }
+        defer { sqlite3_close_v2(db) }
+
+        var statement: OpaquePointer?
+        let sql = "SELECT version FROM schema_version LIMIT 1;"
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK,
+              let statement else { return nil }
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+        return Int(sqlite3_column_int64(statement, 0))
     }
 
     public func schemaVersionOnDisk() -> Int? {
@@ -147,6 +231,24 @@ public final class SessionStore: @unchecked Sendable {
         defer { sqlite3_finalize(statement) }
         guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
         return Int(sqlite3_column_int64(statement, 0))
+    }
+
+    /// 這一欄在不在。`PRAGMA table_info` 是唯一不靠猜的方法 ——
+    /// `CREATE TABLE IF NOT EXISTS` 不會告訴我們它有沒有加欄位。
+    private func columnExists(_ column: String, in table: String) throws -> Bool {
+        guard let handle else { throw StoreError.closed }
+        let sql = "PRAGMA table_info(\(table));"
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(handle, sql, -1, &statement, nil) == SQLITE_OK,
+              let statement else {
+            throw lastError(sql)
+        }
+        defer { sqlite3_finalize(statement) }
+        while sqlite3_step(statement) == SQLITE_ROW {
+            guard let raw = sqlite3_column_text(statement, 1) else { continue }
+            if String(cString: raw) == column { return true }
+        }
+        return false
     }
 
     private func tableExists(_ name: String) throws -> Bool {
@@ -173,7 +275,7 @@ public final class SessionStore: @unchecked Sendable {
     public func load() -> SessionSnapshot? {
         guard let handle else { return nil }
         var tabs: [SessionTab] = []
-        let sql = "SELECT url, title, is_active FROM session_tabs ORDER BY position;"
+        let sql = "SELECT url, title, is_active, scroll_y FROM session_tabs ORDER BY position;"
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(handle, sql, -1, &statement, nil) == SQLITE_OK,
               let statement else {
@@ -192,7 +294,9 @@ public final class SessionStore: @unchecked Sendable {
                 }
                 let title = sqlite3_column_text(statement, 1).map { String(cString: $0) } ?? ""
                 let isActive = sqlite3_column_int(statement, 2) != 0
-                tabs.append(SessionTab(url: url, title: title, isActive: isActive))
+                let scrollY = sqlite3_column_double(statement, 3)
+                tabs.append(SessionTab(url: url, title: title, isActive: isActive,
+                                       scrollY: SessionSnapshot.sanitizedScroll(scrollY)))
             } else if step == SQLITE_DONE {
                 break
             } else {
@@ -238,7 +342,8 @@ public final class SessionStore: @unchecked Sendable {
         try execute("BEGIN IMMEDIATE;")
         do {
             try execute("DELETE FROM session_tabs;")
-            let sql = "INSERT INTO session_tabs (position, url, title, is_active) VALUES (?, ?, ?, ?);"
+            let sql = "INSERT INTO session_tabs (position, url, title, is_active, scroll_y)"
+                + " VALUES (?, ?, ?, ?, ?);"
             var statement: OpaquePointer?
             guard sqlite3_prepare_v2(handle, sql, -1, &statement, nil) == SQLITE_OK,
                   let statement else {
@@ -253,6 +358,7 @@ public final class SessionStore: @unchecked Sendable {
                 sqlite3_bind_text(statement, 2, tab.url.absoluteString, -1, SQLITE_TRANSIENT)
                 sqlite3_bind_text(statement, 3, tab.title, -1, SQLITE_TRANSIENT)
                 sqlite3_bind_int(statement, 4, tab.isActive ? 1 : 0)
+                sqlite3_bind_double(statement, 5, SessionSnapshot.sanitizedScroll(tab.scrollY))
                 guard sqlite3_step(statement) == SQLITE_DONE else {
                     throw lastError(sql)
                 }

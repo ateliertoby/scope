@@ -52,6 +52,19 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     /// 視窗 —— 那時視窗上是**另一個**分頁。見 `FrameCache` 的檔頭。
     private let frames = FrameCache()
 
+    /// 每個分頁「現在的捲動位置」（M3 C6）。
+    ///
+    /// 兩個來源：頁面自己的節流回報（⌘Q 那一刻用得上，因為那時引擎已經
+    /// 關了）與離開前台時的強制讀取（要與截圖同一個瞬間）。
+    private let scrolls: ScrollRegistry
+
+    /// 會話恢復的 active 分頁：載入完成之後要捲回上次的位置。
+    ///
+    /// 與 `pendingWakes` 分開的理由：那一個是「從休眠醒來」，有時序、有
+    /// overlay 要收；這一個只是「剛載入完捲一下」。混在一起會令
+    /// `WakeTrace` 出現一個沒有 snapshot 的 `snapshotShown`。
+    private var pendingRestoreScroll: [UUID: Double] = [:]
+
     /// 每個分頁的活動時間（M3 C1 的 `TabActivity`）。時間來源只有 `Date()`，
     /// 而查詢時由呼叫者傳 `now` —— 這一段沒有任何時鐘狀態。
     private var activity: [UUID: TabActivity] = [:]
@@ -150,9 +163,14 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     init(mode: WindowMode = .primary) {
         let factory = SurfaceFactory()
         let store = TabStore(makeSurface: { factory.make() })
+        let scrolls = ScrollRegistry()
         let session = SessionCoordinator(path: Self.sessionPath(),
-                                         enabled: mode == .primary && Self.sessionEnabled) { [store] in
-            store.sessionSnapshot(cleanExit: false)
+                                         enabled: mode == .primary && Self.sessionEnabled) { [store, scrolls] in
+            // 休眠中的分頁位置住在 `HibernatedState`（`scrolls` 那時已經被
+            // `take` 走了），有引擎的才問 registry。
+            store.sessionSnapshot(cleanExit: false) { tab in
+                tab.hibernated?.scrollY ?? scrolls.value(for: tab.id)
+            }
         }
 
         let window = NSWindow(
@@ -178,6 +196,7 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         self.surfaceFactory = factory
         self.store = store
         self.session = session
+        self.scrolls = scrolls
         self.snapshots = SnapshotStore(directory: SnapshotStore.defaultDirectory())
 
         super.init(window: window)
@@ -225,6 +244,15 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     // MARK: - 接線
 
     private func wire() {
+        // 每一個新建立的引擎都要接上「頁面回報的捲動位置」。接在這裡而不是
+        // 三個建立點各自接：漏一個的症狀是「那些分頁 ⌘Q 之後回到頂部」，
+        // 而它完全看不出來（其他分頁是對的）。
+        surfaceFactory.decorate = { [weak self] surface in
+            (surface as? CEFSurface)?.scrollReportHandler = { [weak self] surface, raw in
+                self?.noteScrollReport(surface, raw: raw)
+            }
+        }
+
         store.onChange = { [weak self] in
             self?.storeDidChange()
         }
@@ -233,7 +261,9 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         store.onTabClosed = { [weak self] id in
             self?.snapshots.deleteAll(for: id)
             self?.frames.discard(for: id)
+            self?.scrolls.discard(for: id)
             self?.activity[id] = nil
+            self?.pendingRestoreScroll[id] = nil
             // 還原到一半被關掉：那一層 overlay 與 trace 一起收掉。
             self?.finishWake(id, outcome: .abandoned("分頁在還原途中被關閉"))
         }
@@ -241,10 +271,7 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         // 還原要等「主 frame 真的載入完」才套用捲動位置、收起 snapshot。
         // 這個時機只有 store 收得到（它是 surface 的 delegate）。
         store.onLoadFinished = { [weak self] id in
-            self?.wakeDidFinishLoading(id)
-            // 表單守衛的監聽器要在「使用者開始打字之前」裝上。掛在同一個
-            // 時機是唯一可靠的選擇 —— 見 `installFormWatch`。
-            self?.installFormWatch(for: id)
+            self?.pageDidFinishLoading(id)
         }
         store.onLoadFailed = { [weak self] id in
             self?.finishWake(id, outcome: .abandoned("載入失敗"))
@@ -1244,7 +1271,11 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     var debugSessionSchemaVersion: Int? { session.schemaVersionOnDisk }
     var debugSessionSaveCount: Int { session.saveCount }
     var debugSessionLastError: String? { session.lastError }
-    func debugSessionSnapshot() -> SessionSnapshot { store.sessionSnapshot(cleanExit: false) }
+    func debugSessionSnapshot() -> SessionSnapshot {
+        store.sessionSnapshot(cleanExit: false) { [scrolls] tab in
+            tab.hibernated?.scrollY ?? scrolls.value(for: tab.id)
+        }
+    }
     func debugFlushSession(cleanExit: Bool) { session.flush(cleanExit: cleanExit) }
     /// 現在有幾個分頁是休眠的（沒有 renderer）。
     var debugHibernatedCount: Int {
@@ -1482,12 +1513,27 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
             // 只有 active 那一個用真引擎。其餘是 `HibernatedSurface`：
             // 沒有 renderer、沒有網絡請求 —— 這是「不是五個 renderer」的
             // 唯一保證，光靠「遲一點才載入」做不到。
-            entry.isHibernated
-                ? HibernatedSurface(url: entry.url, title: entry.title)
-                : self.surfaceFactory.make()
+            guard entry.isHibernated else { return self.surfaceFactory.make() }
+            // 帶上上次的位置：這些分頁被切到時（`hydrate`）要用它捲回去。
+            // `0` 傳成 `nil` —— 那一格的意思是「不知道」，而 0 的意思是
+            // 「頂部」；啟動時兩者結果一樣，但狀態不可以混。
+            return HibernatedSurface(state: HibernatedState(
+                url: entry.url,
+                title: entry.title,
+                scrollY: entry.scrollY > 0 ? entry.scrollY : nil,
+                snapshotName: nil,
+                hibernatedAt: Date(),
+                reason: "會話恢復"
+            ))
         }
 
         if let active = store.activeTab, !(active.surface is any DormantSurface) {
+            // 位置要在**載入完成之後**才套用：頁面未載入時 `scrollTo` 沒有
+            // 高度可以捲（會夾在 0），而那個 0 會被後來的載入覆蓋掉。
+            if let entry = plan.first(where: { $0.isActive }), entry.scrollY > 0 {
+                pendingRestoreScroll[active.id] = entry.scrollY
+                NSLog("[scope] 會話恢復：待捲回 %.0f（載入完成之後）", entry.scrollY)
+            }
             active.surface.load(active.url)
         }
     }
@@ -1575,6 +1621,62 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: work)
     }
 
+    /// 主 frame 載入完成：裝監聽器、必要時捲回位置、必要時完成喚醒。
+    ///
+    /// 三個用途共用一個入口，因為它們都只有這一個時機可用（見各自註解）。
+    /// 次序：先裝監聽器（它們要搶在使用者動作之前），再處理位置。
+    private func pageDidFinishLoading(_ id: UUID) {
+        installFormWatch(for: id)
+        installScrollWatch(for: id)
+
+        // 會話恢復的 active 分頁：捲回上次離開時的位置。
+        if let target = pendingRestoreScroll.removeValue(forKey: id) {
+            guard target > 0,
+                  let surface = store.tabs.first(where: { $0.id == id })?.surface else { return }
+            applyScroll(target: target, on: surface, for: id) { actual in
+                NSLog("[scope] 會話恢復：捲回 %.0f，讀回 %@",
+                      target,
+                      actual.map { String(format: "%.0f", $0) } ?? "讀不到")
+            }
+            return
+        }
+
+        wakeDidFinishLoading(id)
+    }
+
+    /// 頁面回報了一次捲動位置（`console.log('SCOPE:0:…')`）。
+    ///
+    /// 要由 surface 找回分頁：回報是「這個頁面說的」，而我們要記在分頁上。
+    /// 線性搜尋（最多 100 個）在每秒最多三次的頻率下不值得一個索引。
+    private func noteScrollReport(_ surface: any ContentSurface, raw: String) {
+        guard let tab = store.tabs.first(where: { $0.surface === surface }) else { return }
+        scrolls.noteReport(raw, for: tab.id)
+    }
+
+    /// 頁面載入完成之後，把捲動監聽器裝上（M3 C6）。
+    ///
+    /// 與 `installFormWatch` 同一個時機與同一個重試理由（載入完成之後的
+    /// 第一個 `ExecuteJavaScript` 會被引擎丟掉）。監聽器只裝一次（JS 那邊
+    /// 有 `__scopeScrollWatch` 守衛），所以重試是安全的。
+    private func installScrollWatch(for id: UUID, attempt: Int = 0) {
+        guard attempt < 3,
+              let tab = store.tabs.first(where: { $0.id == id }),
+              let engine = tab.surface as? CEFSurface,
+              engine.isBrowserCreated else { return }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + (attempt == 0 ? 0.05 : 0.4)) { [weak self] in
+            guard let self,
+                  let tab = self.store.tabs.first(where: { $0.id == id }),
+                  let engine = tab.surface as? CEFSurface,
+                  engine.isBrowserCreated else { return }
+            engine.evaluateJavaScript(ScrollCapture.watchExpression, timeout: 1.0) { [weak self] raw in
+                // 有回覆就代表裝好了（`scroll:installed` 或 `scroll:already`）。
+                guard raw == nil else { return }
+                self?.installScrollWatch(for: id, attempt: attempt + 1)
+            }
+        }
+    }
+
     /// 頁面載入完成之後，把表單監聽器裝上（M3 C5）。
     ///
     /// 為甚麼要搶在「第一次掃描」之前：`unsubmittedForm` 靠 `input` 事件
@@ -1623,7 +1725,7 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     ///
     /// 讀回還有一個用途：頁面比目標短時 `scrollTo` 會靜靜地夾住。重試幾次
     /// 之後仍然對不上，就是真的對不上（不是時序問題），照樣放手。
-    private func applyScrollThenShow(_ id: UUID, attempt: Int = 0) {
+    private func applyScrollThenShow(_ id: UUID) {
         guard let wake = pendingWakes[id], let surface = wake.surface else {
             return finishWake(id, outcome: .shown)
         }
@@ -1631,26 +1733,51 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
             // 不知道原本在哪（或者本來就在頂部）：不動頁面。
             return finishWake(id, outcome: .shown)
         }
-
-        surface.evaluateJavaScript(ScrollCapture.script(toY: target), timeout: 0.4) { [weak self] _ in
-            surface.evaluateJavaScript(ScrollCapture.readExpression, timeout: 0.4) { [weak self] raw in
-                guard let self else { return }
-                let actual = ScrollCapture.parse(raw)
-
-                if ScrollCapture.isRestored(target: target, actual: actual) {
-                    return self.noteScrollAndShow(id, target: target, actual: actual)
-                }
-                if attempt < 4 {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                        self.applyScrollThenShow(id, attempt: attempt + 1)
-                    }
-                    return
-                }
-                NSLog("[scope] 還原：捲動對不上（目標 %.0f、讀回 %@、試了 %d 次）",
+        applyScroll(target: target, on: surface, for: id) { [weak self] actual in
+            guard let self else { return }
+            if !ScrollCapture.isRestored(target: target, actual: actual) {
+                NSLog("[scope] 還原：捲動對不上（目標 %.0f、讀回 %@）",
                       target,
-                      actual.map { String(format: "%.0f", $0) } ?? "讀不到",
-                      attempt + 1)
-                self.noteScrollAndShow(id, target: target, actual: actual)
+                      actual.map { String(format: "%.0f", $0) } ?? "讀不到")
+            }
+            self.noteScrollAndShow(id, target: target, actual: actual)
+        }
+    }
+
+    /// `scrollTo` → 讀回 → 不對就重試，最多 5 次。
+    ///
+    /// 抽取出來的理由不是「少幾行」：還原（C4）與會話恢復（C6）走的是**同一個**
+    /// 引擎行為，而那個行為有一個實測出來的怪癖 —— 在 `didFinishLoading`
+    /// 同一個回呼裡送 `ExecuteJavaScript`，第一下會被丟掉（回覆永不來）。
+    /// 兩處各寫一份的話，總有一份會忘記重試，而症狀是「偶爾回到頂部」。
+    ///
+    /// 完成時交回**讀到的值**（不是「有沒有送出去」）：`scrollTo` 沒有回傳值，
+    /// 而頁面比目標短時它會靜靜地夾住。
+    private func applyScroll(target: Double,
+                             on surface: any ContentSurface,
+                             for id: UUID,
+                             attempt: Int = 0,
+                             completion: @escaping @MainActor (Double?) -> Void) {
+        guard attempt < 5 else { return completion(nil) }
+        surface.evaluateJavaScript(ScrollCapture.script(toY: target), timeout: 0.4) { _ in
+            surface.evaluateJavaScript(ScrollCapture.readExpression, timeout: 0.4) { raw in
+                let actual = ScrollCapture.parse(raw)
+                if let actual, ScrollCapture.isRestored(target: target, actual: actual) {
+                    // **我們自己送出去的位置，由我們自己記下來。**
+                    //
+                    // 不能等頁面回報：`scroll` 監聽器是在「載入完成之後
+                    // 50ms」才裝上的，而這裡的 `scrollTo` 就在同一個回呼裡
+                    // 發出 —— 那一下不會被回報。實測（C6 的破壞實驗）：
+                    // 重啟之後畫面上位置是對的，但五秒後自動寫入把資料庫
+                    // 寫成 0，於是**下一次**重啟回到頂部，而中間那一次
+                    // 完全正常。這比「一開始就不還原」更難察覺。
+                    self.scrolls.noteReport(String(format: "%.2f", actual), for: id)
+                    return completion(actual)
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+                    self?.applyScroll(target: target, on: surface, for: id,
+                                      attempt: attempt + 1, completion: completion)
+                }
             }
         }
     }
@@ -1742,9 +1869,9 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     /// 非同步、可能逾時。讀不到就記 nil（不是 0）：`nil` 代表「不知道原本
     /// 在哪」，還原時就不會去動頁面。
     private func captureLeavingScroll(for id: UUID, surface: CEFSurface) {
-        let generation = frames.beginScrollCapture(for: id)
+        let generation = scrolls.beginCapture(for: id)
         surface.evaluateJavaScript(ScrollCapture.readExpression) { [weak self] raw in
-            self?.frames.completeScrollCapture(raw, generation: generation, for: id)
+            self?.scrolls.completeCapture(raw, generation: generation, for: id)
         }
     }
 
@@ -2081,7 +2208,7 @@ extension BrowserWindowController: HibernationWorker {
         let frame = frames.take(for: id)
         // 與截圖同一個瞬間讀到的位置（見 `captureLeavingScroll`）。
         // nil = 不知道：`HibernatedState` 的註解寫明它與 0 是兩件事。
-        let scrollY = frames.takeScroll(for: id)
+        let scrollY = scrolls.take(for: id)
         let name = frame.map { _ in SnapshotStore.name(tabID: id, now: started) }
         let base = HibernatedState(url: tab.url, title: tab.title, scrollY: scrollY,
                                    snapshotName: nil, hibernatedAt: started, reason: reason)
@@ -2374,6 +2501,19 @@ extension BrowserWindowController {
         store.tabs[index].surface.evaluateJavaScript(ScrollCapture.script(toY: y)) { _ in
             completion()
         }
+    }
+
+    /// 診斷用：用**產品那條路**捲到某個位置（含重試），交回讀到的值。
+    ///
+    /// 與 `debugScroll` 的分別：那一個只送一次 `scrollTo`，撞到「載入完成後
+    /// 第一個 `ExecuteJavaScript` 被丟掉」就會靜靜地停在 0 —— 而 0 與
+    /// 「捲了但頁面不夠長」在断言上看起來一樣。這一條走 `applyScroll`，
+    /// 所以診斷驗到的行為與使用者遇到的是同一條。
+    func debugApplyScroll(toY y: Double, at index: Int,
+                          completion: @escaping @MainActor (Double?) -> Void) {
+        guard store.tabs.indices.contains(index) else { return completion(nil) }
+        applyScroll(target: y, on: store.tabs[index].surface,
+                    for: store.tabs[index].id, completion: completion)
     }
 
     /// 診斷用：休眠分頁記住的捲動位置（`nil` = 不知道）。

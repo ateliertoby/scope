@@ -371,9 +371,23 @@ struct TabSurfaceReplacementTests {
         store.newTab(url: url("https://c.example"))
         store.activate(at: 1)
 
-        let snapshot = store.sessionSnapshot(cleanExit: false)
+        let snapshot = store.sessionSnapshot(cleanExit: false) { _ in nil }
         #expect(snapshot.tabs.count == 3)
         #expect(snapshot.tabs.map(\.isActive) == [false, true, false])
         #expect(snapshot.cleanExit == false)
+    }
+
+    @Test("會話快照：位置由呼叫者提供，nil 寫成 0（不是缺欄位）")
+    func snapshotCarriesScroll() {
+        let store = makeStore()
+        let a = store.newTab(url: url("https://a.example"))
+        store.newTab(url: url("https://b.example"))
+
+        let known: [UUID: Double] = [a.id: 1234.5]
+        let snapshot = store.sessionSnapshot(cleanExit: false) { known[$0.id] }
+        #expect(snapshot.tabs[0].scrollY == 1234.5)
+        // 第二個分頁「不知道」→ 0（頂部）。資料庫那一欄是 NOT NULL，
+        // 而 0 與「一個猜出來的位置」之中，0 是唯一不會誤導人的答案。
+        #expect(snapshot.tabs[1].scrollY == 0)
     }
 }

@@ -56,6 +56,41 @@ public enum ScrollCapture {
                       locale: Locale(identifier: "en_US_POSIX"), clamped)
     }
 
+    /// 頁面裡那個「持續回報位置」的監聽器（M3 C6）。
+    ///
+    /// 為甚麼要它：⌘Q 的次序是「先關 browser，才寫會話」（`ScopeApplication.terminate`
+    /// → `CEFEngine.closeAllBrowsers()` → `applicationWillTerminate`）。寫入那一刻
+    /// 引擎已經不在了，所以「問引擎現在在哪」在 ⌘Q 這一條路上**永遠問不到**。
+    /// 唯一可行的方法是它自己一直說，我們一直記。
+    ///
+    /// 節流：第一個 `scroll` 事件起一個 300ms 的計時器，期間不再排；
+    /// 連續捲動時每 300ms 回報一次，停手之後 300ms 內一定有一次最終回報。
+    /// 回報值沒變就不送 —— 一個靜止的頁面不應該每 300ms 說一次「我在 0」。
+    ///
+    /// 格式 `SCOPE:0:<value>`：token 0 是保留給「非請求的回報」（`probeJavaScript`
+    /// 的 token 由 1 起），payload 直接就是 `Math.round(y*100)/100`。
+    ///
+    /// **限制**：只有主 frame（`window`）的捲動。內層 `overflow:auto` 容器
+    /// 不在此限 —— 與 C4 的還原限制是同一個。
+    public static let watchExpression = """
+    (function(){
+      if (window.__scopeScrollWatch) { return 'scroll:already'; }
+      window.__scopeScrollWatch = 1;
+      var last = -1, timer = 0;
+      function report() {
+        var y = Math.round(window.scrollY * 100) / 100;
+        if (y === last) { return; }
+        last = y;
+        console.log('SCOPE:0:' + String(y));
+      }
+      window.addEventListener('scroll', function () {
+        if (timer) { return; }
+        timer = setTimeout(function () { timer = 0; report(); }, 300);
+      }, { passive: true });
+      return 'scroll:installed';
+    })()
+    """
+
     /// 「還原得對不對」的判準。`nil` = 不知道（讀不到），不是「對」。
     ///
     /// 2px 是計劃寫死的：小於一個行高，也小於一次滾輪刻度。

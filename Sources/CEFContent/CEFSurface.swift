@@ -45,6 +45,18 @@ public final class CEFSurface: NSObject, ContentSurface {
 
     private let browserView: ScopeBrowserView
 
+    /// 頁面自己回報的捲動位置（**原始字串**，未解析）。M3 C6。
+    ///
+    /// 為甚麼是原始字串而不是 `Double?`：解析那一把尺在 `Browser` 的
+    /// `ScrollCapture`（它要擋 `inf`、負數、引擎的三句人話），而
+    /// `CEFContent` 不依賴 `Browser`。讓它回傳一個已經「看起來像數字」的
+    /// 字串、由殼層解析，比在這裡複製一份判斷條件安全 —— 兩份判斷條件
+    /// 遲早會分叉。
+    ///
+    /// 第一個參數是 surface 自己：這樣殼層不必在建立時就知道分頁 id
+    /// （那時分頁還不存在），而是在回報到達時由 surface 找回分頁。
+    public var scrollReportHandler: (((any ContentSurface), String) -> Void)?
+
     /// 使用者眼中的網址。內部頁面（新分頁）也會映射回 `about:blank`，
     /// 不讓 `file:///…/newtab.html` 漏到 UI 上。
     private var logicalURL: URL?
@@ -81,6 +93,14 @@ public final class CEFSurface: NSObject, ContentSurface {
         super.init()
 
         browser.delegate = self
+        // 頁面的 scroll 監聽器會用 `console.log('SCOPE:0:…')` 回報位置。
+        // 轉發給殼層，不在這一層判斷數字合理不合理。
+        browser.scrollReportHandler = { [weak self] raw in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.scrollReportHandler?(self, raw)
+            }
+        }
         CEFSurfaceRegistry.add(self)
 
         NotificationCenter.default.addObserver(
