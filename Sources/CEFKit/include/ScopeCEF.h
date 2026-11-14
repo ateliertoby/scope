@@ -223,6 +223,46 @@ extern NSString *const ScopeContextMenuKeyImageURL;
 /// 沒有這個旗標就只能靠「renderer pid 消失了沒有」由外部推論。
 @property (nonatomic, readonly) BOOL didClose;
 
+/// 目前這一頁是不是 **POST 的結果**（`CefNavigationEntry::HasPostData`）。
+///
+/// 為甚麼要有它：這一頁的網址帶著一份表單內容，重新載入等於重送（或者 404）。
+/// 休眠的本質就是「關掉再重新載入」，所以這種頁面**不可以**休眠。
+///
+/// 只回「有／沒有」。「問不到」由呼叫者處理 —— `GetVisibleNavigationEntry`
+/// 在 `about:blank`、剛導航、browser 剛建立時是 null，那時回 NO，
+/// 而 shell 那一層會用「沒有答案」而不是「安全」來對待它（見
+/// `GuardAnswers`：`.unknown` 在決策上等於不休眠）。
+///
+/// 必須在 UI 執行緒呼叫。
+@property (nonatomic, readonly) BOOL hasPostDataNavigation;
+
+/// 現在有沒有「看得見的導航紀錄」可以問。
+///
+/// 為甚麼要多一個屬性：`hasPostDataNavigation` 在**問不到**的時候回 `NO`，
+/// 而 `NO` 與「問到了，而且不是 POST」在呼叫者眼中是同一個值 —— 那正是
+/// 「把不知道當成安全」。有了這一條，呼叫者可以三分：
+/// 問不到 → `.unknown`，問到而且有 POST → `.unsafe`，其餘 → `.safe`。
+@property (nonatomic, readonly) BOOL hasVisibleNavigationEntry;
+
+/// 有 JS 對話盒（`alert`／`confirm`／`prompt`）正開著。
+///
+/// 為甚麼由我們自己畫：CEF 的預設對話盒會 `runModal` **卡住主執行緒**
+/// （休眠掃描、心跳、逾時全部在那裡），而且它不通知我們「開了」或「關了」。
+/// 而「有 modal 開著」正是休眠的關鍵守衛 —— `CloseBrowser` 遇上 modal
+/// 會靜靜地不完成，於是那個分頁永遠不會休眠，每 30 秒重試一次。
+@property (nonatomic, readonly) BOOL hasOpenJSDialog;
+
+/// 這個 browser 出現過幾次 JS 對話盒（單調遞增）。
+///
+/// 診斷用：「守衛說有 modal」與「真的有一個 modal」不可以只靠同一個旗標
+/// 自證，所以另外記一個只會增加的次數。
+@property (nonatomic, readonly) NSInteger jsDialogCount;
+
+/// 按掉現在那一個 JS 對話盒（等於使用者按第一個按鈕）。
+///
+/// 診斷用。產品沒有這個入口 —— 使用者按按鈕。
+- (void)dismissOpenJSDialog;
+
 /// 診斷：`CefBrowserHost::WasHidden`。
 ///
 /// **產品程式碼沒有用它**（分頁切換目前靠 view 的隱藏）。M3 C0 要回答的問題是

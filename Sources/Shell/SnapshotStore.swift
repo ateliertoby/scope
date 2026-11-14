@@ -84,45 +84,57 @@ public final class SnapshotStore {
 
     // MARK: - 寫
 
-    /// 把一張圖寫成 PNG。回 `nil` 代表「這次沒有 snapshot」——
-    /// 呼叫者必須照樣休眠（D2），不可以因為冇圖就放棄。
-    @discardableResult
-    public func write(_ image: CGImage, tabID: UUID, now: Date = Date()) -> Record? {
+    /// 編碼的結果。**刻意 `Sendable`**：它唯一的用途就是由背景執行緒交回主執行緒
+    /// （編碼一次 50–300ms，放在主執行緒就是一次可見的停頓）。
+    public struct Encoded: Sendable, Equatable {
+        public let data: Data
+        public let width: Int
+        public let height: Int
+        public let downscales: Int
+    }
+
+    /// 把一張圖變成「符合預算的 PNG bytes」。
+    ///
+    /// **`nonisolated`**：`SnapshotStore` 是 `@MainActor`，但這一段只碰
+    /// `CGImage` 與 `Data`，沒有任何共享狀態。C3 的 coordinator 要它在
+    /// 背景佇列跑 —— 那是「單次休眠 < 100ms」這條預算的關鍵一半。
+    ///
+    /// 兩層上限的次序是有原因的：先夾寬度（與內容無關，只與視窗大小有關），
+    /// 再夾大小（PNG 的壓縮率與內容關係太大：C0 實測純色 0.07MB、
+    /// 文字頁 0.45MB、雜訊頁 8MB+）。用公式猜一個倍率一定會在某些頁面上猜錯。
+    public nonisolated static func encodePNG(_ image: CGImage,
+                                             maxBytes: Int,
+                                             maxWidth: Int) -> Encoded? {
         var working = image
         var downscales = 0
 
-        // 1) 寬度上限。先做這一步的理由：@2x 的視窗截圖是 2360px，
-        //    而在更寬的視窗（例如 1600pt）會到 3200px —— 那已經超出
-        //    `maxWidth`，與檔案大小無關。
-        if working.width > maxWidth, let resized = Self.resized(working, toWidth: maxWidth) {
+        if working.width > maxWidth, let resized = resized(working, toWidth: maxWidth) {
             working = resized
             downscales += 1
         }
 
-        guard var data = Self.pngData(working) else {
-            writeFailures += 1
-            NSLog("[scope] snapshot：PNG 編碼失敗（%dx%d）", working.width, working.height)
-            return nil
-        }
+        guard var data = pngData(working) else { return nil }
 
-        // 2) 大小上限。逐次減半，直到 3MB 以下或者已經細無可細。
-        //    為甚麼是「減半」而不是「按比例算一次」：PNG 的壓縮率與內容
-        //    關係太大（C0：純色 0.07MB、有文字的 0.45MB、雜訊 8MB+），
-        //    用公式猜一個倍率一定會在某些頁面上猜錯。
-        while data.count > maxBytes, working.width > 400, let resized = Self.resized(working, toWidth: working.width / 2) {
+        while data.count > maxBytes, working.width > 400,
+              let resized = resized(working, toWidth: working.width / 2) {
             working = resized
             downscales += 1
-            guard let again = Self.pngData(working) else {
-                writeFailures += 1
-                return nil
-            }
+            guard let again = pngData(working) else { return nil }
             data = again
         }
 
-        // 3) 落到磁碟。先寫到 `.tmp` 再改名：直接寫目標檔名的話，
-        //    寫到一半斷電會留下一個「看起來存在但讀不出來」的檔案 ——
-        //    而它會令 `prune` 的檔案數計算與實際可用的快照數量不一致。
-        let name = Self.name(tabID: tabID, now: now)
+        return Encoded(data: data, width: working.width,
+                       height: working.height, downscales: downscales)
+    }
+
+    /// 已經編碼好的 bytes 落到磁碟。
+    ///
+    /// 先寫 `.tmp` 再改名：直接寫目標檔名的話，寫到一半斷電會留下一個
+    /// 「看起來存在但讀不出來」的檔案 —— 而它會令 `prune` 的檔案數計算
+    /// 與實際可用的快照數量不一致。
+    public nonisolated static func writeEncoded(_ data: Data,
+                                                directory: URL,
+                                                name: String) -> Bool {
         let url = directory.appending(path: name)
         let temp = directory.appending(path: name + ".tmp")
         do {
@@ -134,10 +146,27 @@ public final class SnapshotStore {
                 try? FileManager.default.removeItem(at: url)
             }
             try FileManager.default.moveItem(at: temp, to: url)
+            return true
         } catch {
-            writeFailures += 1
             try? FileManager.default.removeItem(at: temp)
             NSLog("[scope] snapshot：寫入失敗（%@）", error.localizedDescription)
+            return false
+        }
+    }
+
+    /// 把一張圖寫成 PNG。回 `nil` 代表「這次沒有 snapshot」——
+    /// 呼叫者必須照樣休眠（D2），不可以因為冇圖就放棄。
+    @discardableResult
+    public func write(_ image: CGImage, tabID: UUID, now: Date = Date()) -> Record? {
+        guard let encoded = Self.encodePNG(image, maxBytes: maxBytes, maxWidth: maxWidth) else {
+            writeFailures += 1
+            NSLog("[scope] snapshot：PNG 編碼失敗（%dx%d）", image.width, image.height)
+            return nil
+        }
+
+        let name = Self.name(tabID: tabID, now: now)
+        guard Self.writeEncoded(encoded.data, directory: directory, name: name) else {
+            writeFailures += 1
             return nil
         }
 
@@ -145,9 +174,9 @@ public final class SnapshotStore {
         // 才生效，而診斷裡「寫 45 個之後剩 40 個」會變成偶爾紅。
         prune(now: now)
 
-        return Record(name: name, bytes: data.count,
-                      width: working.width, height: working.height,
-                      downscales: downscales)
+        return Record(name: name, bytes: encoded.data.count,
+                      width: encoded.width, height: encoded.height,
+                      downscales: encoded.downscales)
     }
 
     // MARK: - 讀
@@ -326,13 +355,13 @@ public final class SnapshotStore {
         return magic == [0x49, 0x45, 0x4E, 0x44]  // I E N D
     }
 
-    static func pngData(_ image: CGImage) -> Data? {
+    nonisolated static func pngData(_ image: CGImage) -> Data? {
         let rep = NSBitmapImageRep(cgImage: image)
         return rep.representation(using: .png, properties: [:])
     }
 
     /// 等比縮到指定寬度。用 sRGB 8-bit RGBA，與 PNG 的來源一致。
-    static func resized(_ image: CGImage, toWidth width: Int) -> CGImage? {
+    nonisolated static func resized(_ image: CGImage, toWidth width: Int) -> CGImage? {
         guard width > 0, image.width > 0 else { return nil }
         let height = max(1, Int((Double(image.height) * Double(width) / Double(image.width)).rounded()))
         guard let space = CGColorSpace(name: CGColorSpace.sRGB),

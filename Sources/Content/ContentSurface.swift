@@ -184,6 +184,22 @@ public protocol ContentSurface: AnyObject {
     /// 使用者會以為選取還在，按 ⌘C 卻拿到別的東西。
     func stopFinding()
 
+    /// 在**主 frame** 執行一段 JS，取回 `String(結果)`。
+    ///
+    /// 回 `nil` = 拿不到答案：頁面未就緒、JS 拋錯、逾時。**三種都要回 nil**，
+    /// 因為呼叫者要判斷的是「有沒有答案」，不是那句話怎麼寫。
+    ///
+    /// 這一條在 M3 之前叫 `debugProbe`，掛在 `CEFSurface` 上。休眠要用它讀
+    /// `window.scrollY`，而那是**產品路徑**（不是診斷），所以提升到協定：
+    /// 殼層只認得這個協定，不應該為了讀一個數字去 `as? CEFSurface`。
+    ///
+    /// 實作**必須有逾時**：這個呼叫用在兩條時間敏感的路徑上（分頁離開前台時
+    /// 讀捲動位置、還原之後套用捲動位置），一個永遠不回來的回呼會令那兩條
+    /// 路徑靜靜停住 —— 而症狀只是「偶爾有個分頁不還原」。
+    func evaluateJavaScript(_ expression: String,
+                            timeout: TimeInterval,
+                            completion: @escaping @MainActor (String?) -> Void)
+
     /// 取消一次下載。
     ///
     /// 只管「叫引擎停」，**不負責刪檔** —— 刪檔是決定路徑的那一方（store）
@@ -193,6 +209,24 @@ public protocol ContentSurface: AnyObject {
 }
 
 public extension ContentSurface {
+    /// 預設「答不出來」。沒有實作 JS 的 surface（stub、休眠卡片）回 nil 是
+    /// **安全**的：呼叫者把 nil 當成「不知道」，而不知道就不會去動頁面。
+    func evaluateJavaScript(_ expression: String,
+                            timeout: TimeInterval,
+                            completion: @escaping @MainActor (String?) -> Void) {
+        completion(nil)
+    }
+
+    /// 預設逾時。1.5 秒的來源：CEF 那一層自己的逾時是 2 秒，而呼叫者要
+    /// 比它早一步拿到「不知道」，否則「等引擎」與「放棄」會同時發生。
+    ///
+    /// 還原那一條路用**更短**的逾時（0.4s）：它會重試，而每一次重試都要
+    /// 在 5 秒的還原預算之內。
+    func evaluateJavaScript(_ expression: String,
+                            completion: @escaping @MainActor (String?) -> Void) {
+        evaluateJavaScript(expression, timeout: 1.5, completion: completion)
+    }
+
     func close() {}
     func focusContent() {}
     func find(_ text: String, forward: Bool, findNext: Bool) {}

@@ -239,7 +239,8 @@ final class ObservationFeed {
                             footprintBytes: $0.footprintBytes)
         }
         let identities = tabs.map {
-            TabIdentity(id: $0.id, browserID: $0.browserIdentifier, title: $0.title)
+            TabIdentity(id: $0.id, browserID: $0.browserIdentifier, title: $0.title,
+                        isHibernated: $0.isDormant)
         }
         let mapping = Observation.rendererPIDsByBrowser
         everMapped.formUnion(mapping.keys)

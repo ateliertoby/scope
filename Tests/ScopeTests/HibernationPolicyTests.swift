@@ -76,16 +76,32 @@ struct HibernationPolicyTests {
         #expect(guards.isAllSafe)
     }
 
-    @Test("多個守衛同時攔：理由是宣告次序上的第一個（不是隨機）")
+    @Test("多個守衛同時攔：明確的不安全優先於未知")
     func firstBlockerIsDeterministic() {
+        // C5 之後的規則：**先找明確不安全，再找未知**，兩輪各自依宣告次序。
+        // 這一條在 C5 之前是「一輪掃完、依宣告次序」—— 但那個規則會把
+        // 「有一個 alert 開著」講成「未知：playingMedia」（alert 阻塞了
+        // renderer，於是媒體那一條答不出來），令人去看錯的地方。
         var guards = GuardState.all(.safe)
         guards.set(.jsDialog, .unsafe)
         guards.set(.loading, .unknown)
-        // loading 在 jsDialog 之前 → 理由必須是 loading。
-        #expect(decide(guards, idleFor: 1000) == .keep(.guardBlocked(.loading, .unknown)))
+        #expect(decide(guards, idleFor: 1000) == .keep(.guardBlocked(.jsDialog, .unsafe)))
 
+        // 兩個都是不安全時，仍然是宣告次序（playingMedia 先於 activeDownload）。
+        var twoUnsafe = GuardState.all(.safe)
+        twoUnsafe.set(.activeDownload, .unsafe)
+        twoUnsafe.set(.playingMedia, .unsafe)
+        #expect(decide(twoUnsafe, idleFor: 1000)
+                == .keep(.guardBlocked(.playingMedia, .unsafe)))
+
+        // 全部未知時，第一個未知仍然是 playingMedia —— 未知那一輪也固定。
+        let allUnknown = GuardState.all(.unknown)
+        #expect(decide(allUnknown, idleFor: 1000)
+                == .keep(.guardBlocked(.playingMedia, .unknown)))
+
+        // 對照：只有未知、沒有不安全，仍然不動搖。
         var other = GuardState.all(.safe)
-        other.set(.jsDialog, .unsafe)
+        other.set(.jsDialog, .unknown)
         other.set(.playingMedia, .unknown)
         #expect(decide(other, idleFor: 1000) == .keep(.guardBlocked(.playingMedia, .unknown)))
     }

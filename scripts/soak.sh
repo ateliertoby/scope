@@ -22,6 +22,15 @@ set -uo pipefail
 # 開始（否則上一次跑剩的分頁會改變 renderer 數與啟動時間），而且測試分頁
 # 不應該寫進日常使用的會話。這裡完全關掉它（連資料庫都不開）。
 export SCOPE_SESSION_OFF=1
+# 同理：休眠預設關掉。soak 要跑「休眠循環」是 C8 的事（`SCOPE_SOAK_HIB=1`），
+# 而在此之前，若休眠偷偷生效，30 分鐘內的分頁會被關掉，renderer 曲線與
+# G5 的算術都會變成另一個故事。
+if [ "${SCOPE_SOAK_HIB:-0}" = "1" ]; then
+  export SCOPE_HIB_OFF=0
+  export SCOPE_HIB_AFTER="${SCOPE_HIB_AFTER:-60}"
+else
+  export SCOPE_HIB_OFF=1
+fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP="$ROOT/build/Scope.app/Contents/MacOS/Scope"

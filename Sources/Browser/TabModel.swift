@@ -18,6 +18,13 @@ public final class TabModel: Identifiable {
     /// `3/17`，而且切回去也回不來。
     public var find = FindState()
 
+    /// 休眠狀態。`nil` = 這個分頁現在有引擎（或者從來沒有休眠過）。
+    ///
+    /// **與 surface 分開存**：surface 是「畫面怎麼畫」，這個是「休眠這件事的
+    /// 資料」。兩者由 `TabStore.hibernate` 一起設定、由 `wake` 一起清掉 ——
+    /// 只設一邊的症狀是「畫面已經是引擎，但面板仍然寫休眠中」。
+    public var hibernated: HibernatedState?
+
     /// 內容層。**可換**：會話恢復時先給一個 `HibernatedSurface`（不佔 renderer），
     /// 分頁第一次被切到才換成真的引擎。
     ///
@@ -31,12 +38,14 @@ public final class TabModel: Identifiable {
         url: URL,
         title: String = "",
         isLoading: Bool = false,
+        hibernated: HibernatedState? = nil,
         surface: any ContentSurface
     ) {
         self.id = id
         self.url = url
         self.title = title.isEmpty ? Self.defaultTitle(for: url) : title
         self.isLoading = isLoading
+        self.hibernated = hibernated
         self.surface = surface
     }
 

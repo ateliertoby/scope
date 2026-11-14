@@ -176,4 +176,50 @@ struct ObservationModelTests {
         #expect(ranked.last?.state == .pending)
         #expect(ranked.last?.cpuPercent == nil)
     }
+
+    @Test("休眠的分頁是第四態，不是 pending 也不是 stale")
+    func hibernatedTabIsItsOwnState() {
+        // 休眠之後 browser 被關、pid 歸零。若不加第四態，歸因會把它判成
+        // pending（第一次見到）或者 stale（曾經有 pid）—— 兩者在面板上
+        // 都是「故障」，而休眠是正常狀態。這個分支要放在最前面才擋得住
+        // `previouslyMapped`。
+        let id = UUID()
+        let identity = TabIdentity(id: id, browserID: 0, title: "sleepy", isHibernated: true)
+        let report = ResourceAttribution.build(
+            tabs: [identity],
+            mapping: [:],
+            processes: [process(100)],
+            previouslyMapped: [0]
+        )
+
+        #expect(report.tabs[0].state == .hibernated)
+        #expect(report.tabs[0].footprintBytes == nil)
+        #expect(report.tabs[0].cpuPercent == nil)
+        #expect(report.tabs[0].processCount == 0)
+        // 那個 renderer 仍然要被算成「未歸屬」—— 它是 spare，不是這一頁的。
+        #expect(report.unattributed.rendererPIDs == [100])
+        #expect(report.isConsistent)
+    }
+
+    @Test("休眠分頁的面板行寫「休眠」，不是「—」")
+    func hibernatedRowShowsDormantLabel() throws {
+        // 走完整條路：歸因 → 面板資料 → 顯示字串。只斷言 `state` 不夠 ——
+        // 使用者見到的是那一個字，而「—」的意思是「應該量得到但量不到」。
+        let sleepy = TabIdentity(id: UUID(), browserID: 0, title: "sleepy", isHibernated: true)
+        let resources = ResourceAttribution.build(tabs: [sleepy], mapping: [:], processes: [])
+        let model = try #require(PanelModel.build(resources: resources, network: nil))
+        let row = try #require(model.rows.first)
+        #expect(row.state == .hibernated)
+        #expect(row.displayValue(for: .memory) == "休眠")
+        #expect(row.displayValue(for: .cpu) == "休眠")
+
+        // 對照：未量到（非休眠）仍然是「—」。兩者不可以共用一個符號。
+        let waiting = TabIdentity(id: UUID(), browserID: 0, title: "waiting")
+        let pending = ResourceAttribution.build(tabs: [waiting], mapping: [:], processes: [])
+        let pendingModel = try #require(PanelModel.build(resources: pending, network: nil))
+        let pendingRow = try #require(pendingModel.rows.first)
+        #expect(pendingRow.state == .pending)
+        #expect(pendingRow.displayValue(for: .memory) == "—")
+    }
+
 }

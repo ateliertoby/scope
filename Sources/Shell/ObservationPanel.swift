@@ -340,8 +340,15 @@ struct ObservationPanelContent: View {
             guard row.isOpen else { return }
             store.onSelectTab?(row.id)
         }
-        .help(row.isOpen ? "點一下看來源；雙擊切到這個分頁"
-                         : "這個分頁已關閉，只保留它的網路記帳")
+        .help(helpText(row))
+    }
+
+    private func helpText(_ row: PanelRow) -> String {
+        if row.state == .hibernated {
+            return "休眠中：沒有 renderer。切到這個分頁時才會重新載入"
+        }
+        return row.isOpen ? "點一下看來源；雙擊切到這個分頁"
+                          : "這個分頁已關閉，只保留它的網路記帳"
     }
 
     @ViewBuilder
@@ -357,6 +364,10 @@ struct ObservationPanelContent: View {
             Text("已停止")
                 .font(.system(size: 9))
                 .foregroundStyle(.orange)
+        case .hibernated:
+            Text("休眠中")
+                .font(.system(size: 9))
+                .foregroundStyle(.secondary)
         }
     }
 

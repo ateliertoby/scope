@@ -51,6 +51,19 @@ public final class CEFSurface: NSObject, ContentSurface {
     private var internalPageURL: URL?
     private var isClosed = false
 
+    /// 已經叫了 `load()` 但**第一個載入事件還沒到**（M3 C5）。
+    ///
+    /// 為甚麼需要它：新分頁的第一個 renderer 起動要幾百毫秒，在那之前
+    /// `didStartLoading` 還沒來，`TabModel.isLoading` 仍然是 false。而
+    /// 休眠守衛讀的是 `isLoading` —— 於是「已經排了導航、但還沒開始」的
+    /// 分頁看起來像一個閒置的空白頁，可以被休眠。C5 的慢頁測試實測到：
+    /// 分頁在導航真正開始之前就被休眠了，而它連一次請求都沒有送出。
+    private var pendingLoad = false
+
+    /// 上一次 `load()` 要求的網址。只用來分辨「載入完成的是我等的頁」還是
+    /// 「browser 建立時那個 about:blank」—— 見 `scopeBrowserDidFinishLoading`。
+    private var pendingURL: URL?
+
     // MARK: - 建立
 
     public override init() {
@@ -95,6 +108,8 @@ public final class CEFSurface: NSObject, ContentSurface {
 
     public func load(_ url: URL) {
         guard !isClosed else { return }
+        pendingLoad = true
+        pendingURL = url
 
         if url == Self.aboutBlank, let page = Self.newTabPageURL {
             internalPageURL = page
@@ -220,6 +235,23 @@ extension CEFSurface: ScopeBrowserViewDelegate {
 
     public nonisolated func scopeBrowserDidFinishLoading(_ view: ScopeBrowserView) {
         MainActor.assumeIsolated {
+            // 第一個載入走完了：之後 `isLoading` 就由引擎的事件決定。
+            //
+            // **要認得出是哪一個載入**：browser 建立時 CEF 會先載
+            // `about:blank` 並回報完成，而那個完成事件會在 `load(url)` 之後
+            // 才到 —— 第一版在這裡無條件清旗標，於是「已排導航」的狀態被
+            // 一個空白的載入完成擦掉了（C5 實測：慢頁在建立之後 0.3 秒
+            // 就變成「閒置」）。
+            //
+            // 判斷方式：原始頁面網址不是空白，就代表是我們等的那個頁
+            // （轉址、重新導向都仍然不是空白）。
+            let pageURL = view.pageURL ?? ""
+            let isBlank = pageURL.isEmpty || pageURL == "about:blank"
+            let wantedBlank = pendingURL?.absoluteString == "about:blank"
+            if wantedBlank || !isBlank {
+                pendingLoad = false
+                pendingURL = nil
+            }
             // 啟動時間線的終點用「第一個分頁載入完成」，不是「視窗出現」：
             // 使用者要的是「見到內容」，而空白視窗不算。`StartupTrace` 內部
             // 只認第一次，所以後續分頁或導航不會覆蓋這個數字。
@@ -251,6 +283,9 @@ extension CEFSurface: ScopeBrowserViewDelegate {
 
     public nonisolated func scopeBrowser(_ view: ScopeBrowserView, didFailLoadWithMessage message: String) {
         MainActor.assumeIsolated {
+            // 失敗也算「不再等待」：否則一個 404 之後分頁永遠不會休眠。
+            pendingLoad = false
+            pendingURL = nil
             delegate?.surfaceDidFail(self, error: SurfaceError(message: message))
         }
     }
@@ -440,6 +475,29 @@ extension CEFSurface {
     /// CEF 的 browser id。M2 歸因主鍵 —— renderer 的握手訊息帶的是同一個值。
     public var browserIdentifier: Int { browserView.browserIdentifier }
 
+    // MARK: - 休眠守衛（M3 C5）
+
+    /// 叫了 `load()` 但第一個載入事件還沒到。休眠守衛要把它當成「載入中」。
+    public var hasPendingLoad: Bool { pendingLoad && !isClosed }
+
+    /// 這一頁是不是 POST 的結果。**問不到**的時候（沒有導航紀錄）回 `nil`，
+    /// 不是 `false` —— 「不知道」與「不是 POST」要分得開，否則那個守衛
+    /// 會在每一個剛建立的分頁上靜靜地放行。
+    public var postDataNavigation: Bool? {
+        guard browserView.hasVisibleNavigationEntry else { return nil }
+        return browserView.hasPostDataNavigation
+    }
+
+    /// 有 JS 對話盒正開著。這一條沒有「問不到」：對話盒是我們自己畫的，
+    /// 開關的兩個時刻都在我們手上。
+    public var hasOpenJSDialog: Bool { browserView.hasOpenJSDialog }
+
+    /// 這個 browser 出現過幾次 JS 對話盒（單調遞增，診斷用）。
+    public var jsDialogCount: Int { browserView.jsDialogCount }
+
+    /// 診斷用：按掉現在那一個對話盒（等於使用者按第一個按鈕）。
+    public func debugDismissJSDialog() { browserView.dismissOpenJSDialog() }
+
     public func debugFetchText(_ completion: @escaping @MainActor (String) -> Void) {
         browserView.fetchText { text in
             MainActor.assumeIsolated {
@@ -466,6 +524,61 @@ extension CEFSurface {
                 completion(result)
             }
         }
+    }
+
+    /// `ContentSurface` 的正式版本：三種「答不出來」一律回 `nil`。
+    ///
+    /// 那三種是 ObjC 側的三個固定字串（`(頁面未就緒)`、`(逾時)`，以及
+    /// `__ERR__<message>` 前綴）—— 它們是**給人看的**，所以這裡逐個認，
+    /// 而不是靠「是不是數字」去猜（`__ERR__0 is not a function` 裡面有數字）。
+    ///
+    /// 另加一層**比 ObjC 更早**的守衛（預設 1.5 秒）：ObjC 那一層的 2 秒逾時
+    /// 是「有回覆」的逾時；若那條回覆路徑本身出問題（例如 browser 在回覆
+    /// 之前就被關掉），呼叫者會永遠等下去，而這條路徑是產品路徑。
+    ///
+    /// **實測（C4）**：在 `didFinishLoading` 的同一個回呼裡立刻送
+    /// `ExecuteJavaScript`，那一下會被引擎丟掉 —— 回覆永遠不來，於是只等到
+    /// 逾時。所以呼叫者要重試，而重試需要一個短的逾時。
+    public func evaluateJavaScript(_ expression: String,
+                                   timeout: TimeInterval,
+                                   completion: @escaping @MainActor (String?) -> Void) {
+        guard !isClosed else { return completion(nil) }
+
+        // 閉包只能觸發一次：`probeJavaScript` 的逾時與我們的守衛可能同時到。
+        final class Once: @unchecked Sendable {
+            var fired = false
+        }
+        let once = Once()
+
+        browserView.probeJavaScript(expression) { raw in
+            MainActor.assumeIsolated {
+                guard !once.fired else { return }
+                once.fired = true
+                completion(Self.interpretProbe(raw))
+            }
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, timeout)) {
+            MainActor.assumeIsolated {
+                guard !once.fired else { return }
+                once.fired = true
+                completion(nil)
+            }
+        }
+    }
+
+    /// 把引擎的回程字串變成「答案」或者「不知道」。
+    ///
+    /// 空字串也回 nil：`String(undefined)` 是 `"undefined"`（不是空），
+    /// 但 `String("")` 是 `""` —— 一個**空字串的捲動位置**不存在，
+    /// 而 nil 會令呼叫者不去動頁面（安全）。
+    nonisolated static func interpretProbe(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        guard !trimmed.hasPrefix("__ERR__"),
+              !trimmed.hasPrefix("(頁面未就緒)"),
+              !trimmed.hasPrefix("(逾時)") else { return nil }
+        return trimmed
     }
 
     /// 診斷用：CEF 自己那層 view。焦點是否真的交給它，是輸入能不能用的分界線。

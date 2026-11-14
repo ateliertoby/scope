@@ -39,6 +39,19 @@ public final class TabStore {
     @ObservationIgnored
     public var onTabClosed: ((UUID) -> Void)?
 
+    /// 某個分頁的主 frame **載入完成**（`surfaceDidFinishLoading`）。
+    ///
+    /// 為甚麼要這一條：還原（M3 C4）要等「頁面真的載入完」才套用捲動位置與
+    /// 收起 snapshot 那一層，而那個時機只有 store 收得到（它是 surface 的
+    /// delegate）。殼層若自己監聽，就要再做一次 surface → tab 的對應 ——
+    /// 那正是 C2 撞過的「先取 surface 再 activate」時序陷阱。
+    @ObservationIgnored
+    public var onLoadFinished: ((UUID) -> Void)?
+
+    /// 載入失敗（主 frame）。還原那條路要在這裡放手，而不是等 5 秒逾時。
+    @ObservationIgnored
+    public var onLoadFailed: ((UUID) -> Void)?
+
     @ObservationIgnored
     private var closed = ClosedTabStack()
 
@@ -143,6 +156,77 @@ public final class TabStore {
         let previous = tab.surface
         surface.delegate = self
         tab.surface = surface
+        previous.close()
+        return true
+    }
+
+    // MARK: - 休眠（M3 C3）
+
+    /// 有幾個分頁現在沒有引擎。
+    public var dormantCount: Int {
+        tabs.filter { $0.surface is any DormantSurface }.count
+    }
+
+    /// 把一個分頁交給休眠：記下狀態、換上沒有引擎的 surface、關掉舊引擎。
+    ///
+    /// 回 `false` 的三個原因各自有 log：
+    /// - 分頁不在了（使用者在掃描與動作之間關掉了它）
+    /// - 它已經是休眠的（重複動作）
+    /// - **它是 active**。這條是防禦性的：政策層（`HibernationPolicy`）已經
+    ///   不會挑 active，但 store 這一層若照做，`notify()` 會立刻觸發
+    ///   `hydrateActiveTabIfNeeded` 把它拆掉 —— 症狀是「休眠了又馬上醒」，
+    ///   在診斷裡看起來像隨機的。政策那一條由單元測試釘住。
+    @discardableResult
+    public func hibernate(id: UUID,
+                          state: HibernatedState,
+                          surface: any ContentSurface) -> Bool {
+        guard let tab = tabs.first(where: { $0.id == id }) else {
+            NSLog("[scope] 休眠：分頁已經不在了（%@）", String(id.uuidString.prefix(8)))
+            return false
+        }
+        guard !(tab.surface is any DormantSurface) else {
+            NSLog("[scope] 休眠：這個分頁已經在休眠（%@）", String(id.uuidString.prefix(8)))
+            return false
+        }
+        guard id != activeID else {
+            NSLog("[scope] 休眠：拒絕休眠前景分頁（%@）", String(id.uuidString.prefix(8)))
+            return false
+        }
+
+        let previous = tab.surface
+        surface.delegate = self
+        tab.surface = surface
+        tab.hibernated = state
+        tab.isLoading = false
+        // 高亮隨 renderer 一起消失。查詢字保留（下次 ⌘F 用），但 `n/m` 與
+        // 「第幾個」一定要清 —— 留著就是一個看起來很確定的錯答案。
+        // bar 也當成關掉：喚醒時頁面沒有高亮，bar 卻寫 `3/17`，使用者會以為
+        // 搜尋結果還在。
+        tab.find.close()
+        previous.close()
+        // 這裡要通知（與 `replaceSurface` 相反）：分頁列要換上「休眠」的標記，
+        // 面板要把這一列由「量不到」改成「休眠中」。
+        notify()
+        return true
+    }
+
+    /// 把休眠分頁換回真引擎。**不發通知** —— 理由與 `replaceSurface` 相同。
+    ///
+    /// `makeSurface` 收的是休眠狀態（C4 要用它做 `scrollTo` 與 snapshot 顯示）。
+    /// 回 `false` 代表分頁已經不在了。
+    @discardableResult
+    public func wake(id: UUID,
+                     makeSurface: (HibernatedState?) -> any ContentSurface) -> Bool {
+        guard let tab = tabs.first(where: { $0.id == id }) else { return false }
+        let state = tab.hibernated
+        let surface = makeSurface(state)
+        surface.delegate = self
+        let previous = tab.surface
+        tab.surface = surface
+        tab.hibernated = nil
+        // 休眠的 surface 沒有引擎，`close()` 是空的（預設實作），
+        // 但照樣叫 —— 日後若有「休眠時仍然佔住某些資源」的實作，這裡就是
+        // 唯一會漏掉的地方。
         previous.close()
         return true
     }
@@ -297,6 +381,9 @@ extension TabStore: ContentSurfaceDelegate {
         tab.isLoading = false
         sync(tab, from: surface)
         notify()
+        // 通知放在 `notify()` **之後**：殼層收到時 UI 已經是「載入完成」的
+        // 狀態，而它會在同一個回呼裡換走 surface 那一層。
+        onLoadFinished?(tab.id)
     }
 
     public func surfaceDidUpdateTitle(_ surface: any ContentSurface) {
@@ -315,6 +402,7 @@ extension TabStore: ContentSurfaceDelegate {
         guard let tab = tab(for: surface) else { return }
         tab.isLoading = false
         notify()
+        onLoadFailed?(tab.id)
     }
 
     /// 頁面要求開新分頁（`target="_blank"`、`window.open()`）或右鍵「在新分頁開啟」。

@@ -10,10 +10,17 @@ import AppKit
 /// 是「hydrate 失敗時不要留下一片空白」—— 一片空白與「載入中」在畫面上
 /// 無法區分，而兩者要查的地方完全不同。
 @MainActor
-public final class HibernatedSurface: NSView, ContentSurface {
+public final class HibernatedSurface: NSView, DormantSurface {
 
     public weak var delegate: (any ContentSurfaceDelegate)?
     public private(set) var currentURL: URL?
+
+    /// 休眠時記下的狀態。
+    ///
+    /// **可以係 nil**：會話恢復（C4）與「冇 snapshot 的降級路徑」都會用
+    /// `init(url:title:)` 建立它，那時沒有任何休眠狀態可言 —— 它不是「休眠了」，
+    /// 而是「啟動時就沒有載入」。
+    public let hibernatedState: HibernatedState?
 
     public var view: NSView { self }
     public var canGoBack: Bool { false }
@@ -25,13 +32,19 @@ public final class HibernatedSurface: NSView, ContentSurface {
     private let urlLabel = NSTextField(labelWithString: "")
     private let hintLabel = NSTextField(labelWithString: "休眠中 · 切換到這個分頁時才會載入")
 
-    public init(url: URL, title: String) {
+    public init(url: URL, title: String, state: HibernatedState? = nil) {
         self.currentURL = url
         self.storedTitle = title
+        self.hibernatedState = state
         super.init(frame: .zero)
         wantsLayer = true
         setUpSubviews()
         refreshLabels()
+    }
+
+    /// 由休眠狀態建立。C3 的 coordinator 走這一條（冇圖的降級路徑）。
+    public convenience init(state: HibernatedState) {
+        self.init(url: state.url, title: state.title, state: state)
     }
 
     public required init?(coder: NSCoder) {

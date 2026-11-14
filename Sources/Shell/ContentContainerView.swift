@@ -11,6 +11,18 @@ final class ContentContainerView: NSView {
 
     private var installed: [UUID: NSView] = [:]
 
+    /// 「還原中蓋在最上面」的那一層（M3 C4）。
+    ///
+    /// 為甚麼要有這一層：還原的次序是「先 snapshot、後引擎」（D7）。引擎的
+    /// view 一定要**真的掛在視窗裡**才會有第一幀（掛在容器外面它就是一個
+    /// 沒有視窗的 NSView，CEF 不會為它合成任何東西），但它在載入完成之前
+    /// 是一片白。所以引擎照樣掛進去，snapshot 的 view 疊在它上面；載入完成
+    /// 之後把 overlay 拿掉，使用者才見到換過去。
+    ///
+    /// 若只做「換 surface」而不做這一層，使用者見到的是 100–500ms 的白畫面
+    /// —— 那正是 D7 說「切回去比唔切回去更差」的那個情況。
+    private var overlays: [UUID: NSView] = [:]
+
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
@@ -22,6 +34,7 @@ final class ContentContainerView: NSView {
 
     func show(tab: TabModel) {
         let target = tab.surface.view
+        let overlay = overlays[tab.id]
 
         if installed[tab.id] !== target {
             // 同一個分頁換了 surface（會話恢復：休眠 → 真引擎）時，舊的 view
@@ -29,7 +42,8 @@ final class ContentContainerView: NSView {
             // 它不再參與 layout，但會蓋在新的 view 之上或之下，症狀是
             // 「頁面載入了，但畫面仍然顯示上一個東西」。這一條在 C4 之前
             // 不可能發生（surface 從來不換），所以之前沒有人發現。
-            if let previous = installed[tab.id], previous !== target {
+            // 舊的 view 若是 overlay，**不可以拆**：它正是現在要顯示的東西。
+            if let previous = installed[tab.id], previous !== target, previous !== overlay {
                 previous.removeFromSuperview()
             }
             installed[tab.id] = target
@@ -37,12 +51,72 @@ final class ContentContainerView: NSView {
             target.autoresizingMask = [.width, .height]
         }
 
+        if let overlay {
+            // 一定放在最上：`addSubview` 對已經在裡面的 view 等於「移到最上」，
+            // 但 `installed` 那一輪可能剛剛把引擎加上去（在它之上）。
+            addSubview(overlay, positioned: .above, relativeTo: nil)
+            overlay.autoresizingMask = [.width, .height]
+            overlay.frame = bounds
+            overlay.isHidden = false
+        }
+
         for (id, view) in installed where id != tab.id {
+            view.isHidden = true
+        }
+        for (id, view) in overlays where id != tab.id {
             view.isHidden = true
         }
 
         target.isHidden = false
         target.frame = bounds
+    }
+
+    /// 蓋上／收起「還原中」的那一層。`nil` = 收起。
+    ///
+    /// 收起時若 overlay 就是 `installed` 記著的那個 view，順便把它拆掉 ——
+    /// 否則 `sync` 要到下一次 store 通知才會清，而那段時間它仍然在視窗裡
+    /// （`isHidden` 是 false），看起來就像「還原沒有發生」。
+    func setOverlay(_ view: NSView?, for id: UUID) {
+        if let view {
+            overlays[id] = view
+            if view.superview !== self {
+                addSubview(view)
+            } else {
+                addSubview(view, positioned: .above, relativeTo: nil)
+            }
+            view.autoresizingMask = [.width, .height]
+            view.frame = bounds
+            view.isHidden = false
+        } else if let removed = overlays.removeValue(forKey: id) {
+            if installed[id] === removed {
+                removed.removeFromSuperview()
+                installed[id] = nil
+            }
+        }
+    }
+
+    /// 診斷用：現在有幾層 overlay（還原中）。
+    var overlayCount: Int { overlays.count }
+    var overlayIDs: [UUID] { Array(overlays.keys) }
+    func overlayView(for id: UUID) -> NSView? { overlays[id] }
+
+    /// 分頁換了 surface（休眠／喚醒）之後，把舊的 view 拆掉。
+    ///
+    /// **為甚麼不能只靠 `show(tab:)`**：那條路只在**前台**那一個分頁上跑，
+    /// 而休眠的對象一定是背景分頁 —— 它的舊 view（關掉的 CEF 視圖）會一直
+    /// 掛在容器裡，連同整個 surface 物件。休眠的目的正是把資源還回去，
+    /// 留著一個已關閉引擎的視圖與目標相反，而且它會令「休眠之後少了幾多 MB」
+    /// 這個數字偏低。
+    func sync(_ tabs: [TabModel]) {
+        let overlayViews = Set(overlays.values.map(ObjectIdentifier.init))
+        for tab in tabs {
+            guard let view = installed[tab.id], view !== tab.surface.view else { continue }
+            // overlay 那一層與 `surface.view` 不同（它就是舊的 snapshot），
+            // 但它正是我們要留在畫面上的東西。
+            guard !overlayViews.contains(ObjectIdentifier(view)) else { continue }
+            view.removeFromSuperview()
+            installed[tab.id] = nil
+        }
     }
 
     /// 移除已關閉 tab 的 view，避免記憶體累積。
@@ -51,10 +125,17 @@ final class ContentContainerView: NSView {
             installed[id]?.removeFromSuperview()
             installed[id] = nil
         }
+        for id in overlays.keys where !ids.contains(id) {
+            overlays[id]?.removeFromSuperview()
+            overlays[id] = nil
+        }
     }
 
     func hideAll() {
         for view in installed.values {
+            view.isHidden = true
+        }
+        for view in overlays.values {
             view.isHidden = true
         }
     }

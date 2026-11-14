@@ -46,6 +46,64 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     /// 真正寫入是 C3 的 coordinator。
     let snapshots: SnapshotStore
 
+    /// 每個分頁「離開前台那一刻」的畫面（M3 C3）。
+    ///
+    /// 為甚麼不是休眠那一刻才截：休眠的對象一定是背景分頁，而截圖截的是
+    /// 視窗 —— 那時視窗上是**另一個**分頁。見 `FrameCache` 的檔頭。
+    private let frames = FrameCache()
+
+    /// 每個分頁的活動時間（M3 C1 的 `TabActivity`）。時間來源只有 `Date()`，
+    /// 而查詢時由呼叫者傳 `now` —— 這一段沒有任何時鐘狀態。
+    private var activity: [UUID: TabActivity] = [:]
+
+    /// 上一次的 active 分頁。用來認出「剛剛離開前台的那一個」——
+    /// 截圖要趁它還掛在畫面上。
+    private var lastActiveID: UUID?
+
+    /// 正在還原（喚醒）的分頁（M3 C4）。
+    ///
+    /// **可以同時有多個**：快速連按 ⌘1 ⌘2 會令兩個分頁先後開始載入。
+    /// 這裡不做「取消第一個」—— 它已經建立了 renderer，取消只是把它留在
+    /// 背景，而下一次休眠會收拾它。
+    private var pendingWakes: [UUID: PendingWake] = [:]
+
+    /// 最近 40 次還原的時序。診斷與回歸讀它（`SCOPE_HIB_TEST=wake`）。
+    private(set) var wakeTraces: [WakeTrace] = []
+
+    private struct PendingWake {
+        var trace: WakeTrace
+        var surface: (any ContentSurface)?
+        /// 休眠時記下的捲動位置。nil = 不知道（不是 0）。
+        var scrollTarget: Double?
+        var timeout: DispatchWorkItem?
+    }
+
+    private enum WakeOutcome {
+        case shown
+        case abandoned(String)
+    }
+
+    /// 休眠排程（M3 C3）。**只有 primary 會啟動**：secondary 不讀寫會話，
+    /// 生命週期也不同（M3 §2「不做」）。
+    private(set) lazy var hibernation = HibernationCoordinator(worker: self)
+
+    /// 當引擎**答不出來**（或者診斷叫它閉嘴）時，四個引擎守衛用甚麼答案。
+    ///
+    /// 產品永遠是 `.unknown`，而 `.unknown` 等於「不休眠」—— 這是白名單。
+    var hibernationUnansweredVerdict: GuardVerdict = .unknown
+
+    /// 掃描時要不要採用引擎答的那四個守衛（C5）。
+    ///
+    /// 產品永遠是 `true`。C3／C4 的診斷會把它關掉，理由與「未實作」那時
+    /// 完全一樣：那些腳本要量的是**休眠機制**（快照、renderer、停頓、佇列），
+    /// 而它們用的是「完全乾淨」的頁面 —— C5 之後那些頁面會被真的守衛
+    /// 判定為安全，於是在門檻 0 秒的診斷設定下，分頁在量完之前就睡著了。
+    /// C3 第一版就是這樣紅的：三個分頁開完之後，兩個已經變成 snapshot。
+    ///
+    /// 關掉之後行為與 C3 那時一模一樣（四個守衛＝`hibernationUnansweredVerdict`），
+    /// 所以那些腳本繼續量同一件事。守衛本身由 `SCOPE_HIB_TEST=guards2` 驗。
+    var hibernationUsesEngineAnswers = true
+
     /// 命令面板。provider 每次開啟時重建命令，所以分頁清單永遠是最新的。
     ///
     /// `urlCommand` 是動態的：查詢隨時在變，所以它是一個閉包而不是清單的一部分。
@@ -142,6 +200,9 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         // 一次寫入幾毫秒，換來「第一次開的分頁不會因為未滿五秒就消失」。
         session.noteChange()
         startObservation()
+        if mode == .primary {
+            hibernation.start()
+        }
 
         // 視窗重新成為 key（由別的 app 切回來、命令面板關閉之後）要把焦點
         // 交還給頁面，否則打字會落在一個看不見的地方。
@@ -171,6 +232,22 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         // 各自清理的話，總有一天漏一個，而症狀只是「目錄慢慢變大」。
         store.onTabClosed = { [weak self] id in
             self?.snapshots.deleteAll(for: id)
+            self?.frames.discard(for: id)
+            self?.activity[id] = nil
+            // 還原到一半被關掉：那一層 overlay 與 trace 一起收掉。
+            self?.finishWake(id, outcome: .abandoned("分頁在還原途中被關閉"))
+        }
+
+        // 還原要等「主 frame 真的載入完」才套用捲動位置、收起 snapshot。
+        // 這個時機只有 store 收得到（它是 surface 的 delegate）。
+        store.onLoadFinished = { [weak self] id in
+            self?.wakeDidFinishLoading(id)
+            // 表單守衛的監聽器要在「使用者開始打字之前」裝上。掛在同一個
+            // 時機是唯一可靠的選擇 —— 見 `installFormWatch`。
+            self?.installFormWatch(for: id)
+        }
+        store.onLoadFailed = { [weak self] id in
+            self?.finishWake(id, outcome: .abandoned("載入失敗"))
         }
 
         tabStrip.onSelect = { [weak self] id in
@@ -370,8 +447,20 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         }
     }
 
-    private func storeDidChange() {        hydrateActiveTabIfNeeded()
+    private func storeDidChange() {
+        // **次序是規格，不是風格**：
+        //
+        // 1. 趁舊分頁仍然在畫面上截圖（`container.show` 之後就截到新的一頁）；
+        // 2. 才決定要不要把新的 active 由休眠喚醒（換 surface）；
+        // 3. 最後才重畫容器。
+        //
+        // 把 1 放到 2 之後，使用者切走再切回來會見到**上一個分頁**的快照 ——
+        // 一張看起來完全正常的錯圖，而所有「有冇圖」的斷言都會 PASS。
+        captureLeavingTabIfNeeded()
+        noteActivity()
+        hydrateActiveTabIfNeeded()
         tabStrip.reload(tabs: store.tabs, activeID: store.activeID)
+        container.sync(store.tabs)
         container.prune(keeping: Set(store.tabs.map(\.id)))
 
         if let active = store.activeTab {
@@ -401,6 +490,7 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         // 最後才記「有東西變了」：這一步只會排一個五秒後的寫入，
         // 但放在前面就會連「hydrate 失敗」這種沒有內容變化的路徑也寫一次。
         session.noteChange()
+        lastActiveID = store.activeID
     }
 
     @objc private func windowDidBecomeKey() {
@@ -1158,7 +1248,7 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     func debugFlushSession(cleanExit: Bool) { session.flush(cleanExit: cleanExit) }
     /// 現在有幾個分頁是休眠的（沒有 renderer）。
     var debugHibernatedCount: Int {
-        store.tabs.filter { $0.surface is HibernatedSurface }.count
+        store.dormantCount
     }
     /// 現在有幾個分頁掛著真引擎。
     var debugRealSurfaceCount: Int {
@@ -1397,23 +1487,291 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
                 : self.surfaceFactory.make()
         }
 
-        if let active = store.activeTab, !(active.surface is HibernatedSurface) {
+        if let active = store.activeTab, !(active.surface is any DormantSurface) {
             active.surface.load(active.url)
         }
     }
 
-    /// 被切到的休眠分頁在這裡換成真引擎。
+    /// 被切到的休眠分頁要在這裡變成真引擎 —— 但**不是同一輪 runloop**。
+    ///
+    /// D7 的次序是「先 snapshot、後引擎」，而這一輪唯一的工作就是
+    /// **確認 snapshot 仍然在畫面上**（它本來就在：分頁剛才才被切到前台）。
+    /// 建引擎排到下一輪：反過來做的話，使用者按下切換的那一刻 snapshot 就
+    /// 被換走，見到的是一片白 —— 而白畫面正是「切回去比唔切回去更差」的
+    /// 那個情況。
+    ///
+    /// 判斷用 `DormantSurface`（protocol）而不是 `is HibernatedSurface`：
+    /// C3 之後有兩種沒有引擎的 surface（有圖／冇圖），寫死其中一種就會出現
+    /// 「切到一個顯示 snapshot 的分頁，它永遠不會載入」—— 而畫面上看起來
+    /// 完全正常（那張圖就是那一頁）。
     ///
     /// 放在 `storeDidChange` 的最前面：那一個時間點「active 已經換了、
-    /// 但 container 還沒重畫」，所以換完 surface 之後同一個函式會用新的
-    /// view 完成佈局。換到後面才做，就會先顯示一次休眠畫面再閃成頁面。
+    /// 但 container 還沒重畫」，所以同一個函式之後會用對的 view 佈局。
     private func hydrateActiveTabIfNeeded() {
-        guard let tab = store.activeTab, tab.surface is HibernatedSurface else { return }
-        let surface = surfaceFactory.make()
-        guard store.replaceSurface(of: tab.id, with: surface) else { return }
-        NSLog("[scope] 載入休眠分頁：%@", tab.url.absoluteString)
-        surface.load(tab.url)
+        guard let tab = store.activeTab, tab.surface is any DormantSurface else { return }
+        // 已經有還原在飛：不要再開一個。`storeDidChange` 在還原期間會被叫
+        // 很多次（載入開始、標題更新），每一次都開一個的話就會有兩個引擎。
+        guard pendingWakes[tab.id] == nil else { return }
+
+        var trace = WakeTrace(tabID: tab.id, startedAt: Date())
+        trace.record(.snapshotShown, at: Date(), note: Self.dormantKind(of: tab.surface))
+        pendingWakes[tab.id] = PendingWake(trace: trace,
+                                           surface: nil,
+                                           scrollTarget: tab.hibernated?.scrollY,
+                                           timeout: nil)
+
+        // **先釘住這一層**。下一輪 `store.wake` 之後 `tab.surface` 會變成引擎，
+        // 而 `container.sync` 見到「掛著的 view ≠ surface.view」就會把
+        // snapshot 拆掉 —— 那正是白畫面那一幀的來源。
+        container.setOverlay(tab.surface.view, for: tab.id)
+
+        DispatchQueue.main.async { [weak self] in
+            self?.beginWake(of: tab.id)
+        }
     }
+
+    static func dormantKind(of surface: any ContentSurface) -> String {
+        if surface is SnapshotSurface { return "snapshot" }
+        return "card"
+    }
+
+    // MARK: - 還原（M3 C4）
+
+    private func beginWake(of id: UUID) {
+        guard var wake = pendingWakes[id] else { return }
+        // 使用者在這一輪之前已經切走：**不要為一個看不見的分頁建引擎**。
+        // 建了它會一直活著（直到下一次休眠），而使用者根本沒有要求它回來。
+        guard store.activeID == id,
+              let tab = store.tabs.first(where: { $0.id == id }),
+              tab.surface is any DormantSurface else {
+            finishWake(id, outcome: .abandoned("不再是前景或者已經不是休眠"))
+            return
+        }
+
+        let url = tab.url
+        let engine = surfaceFactory.make()
+        guard store.wake(id: id, makeSurface: { _ in engine }) else {
+            finishWake(id, outcome: .abandoned("store 拒絕喚醒"))
+            return
+        }
+        wake.surface = engine
+        wake.trace.record(.engineCreated, at: Date())
+        pendingWakes[id] = wake
+
+        // 引擎的 view 要**真的掛進視窗**才會有第一幀（snapshot 蓋在它上面，
+        // 所以使用者見到的仍然是圖，而引擎在下面安靜地載入）。
+        storeDidChange()
+
+        wake.trace.record(.loadStarted, at: Date())
+        pendingWakes[id] = wake
+        engine.load(url)
+
+        // 5 秒放手。一個永遠載入不完的頁不應該令那個分頁永遠停在「還原中」。
+        let work = DispatchWorkItem { [weak self] in
+            self?.finishWake(id, outcome: .abandoned("5 秒內沒有載入完成"))
+        }
+        wake.timeout = work
+        pendingWakes[id] = wake
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: work)
+    }
+
+    /// 頁面載入完成之後，把表單監聽器裝上（M3 C5）。
+    ///
+    /// 為甚麼要搶在「第一次掃描」之前：`unsubmittedForm` 靠 `input` 事件
+    /// 分辨「人打的」與「框架用 `el.value = x` 寫的」。監聽器若等到第一次
+    /// 掃描（最多 30 秒之後）才裝，那段時間之內打的字全部看不到 ——
+    /// 而那些字正是最需要保護的：剛打完、還沒送出。
+    ///
+    /// 為甚麼要排到下一輪才送：C4 實測，在 `didFinishLoading` 的同一個
+    /// 回呼裡送 `ExecuteJavaScript` 會被引擎丟掉（回覆永遠不來）。所以先
+    /// 延一格，失敗再試一次；兩次都不行就放棄（下一個頁面還有機會，而且
+    /// 那時 `unsubmittedForm` 會是 `.unknown` → 不休眠，方向是安全的）。
+    private func installFormWatch(for id: UUID, attempt: Int = 0) {
+        guard attempt < 3,
+              let tab = store.tabs.first(where: { $0.id == id }),
+              let engine = tab.surface as? CEFSurface,
+              engine.isBrowserCreated else { return }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + (attempt == 0 ? 0.05 : 0.4)) { [weak self] in
+            guard let self,
+                  let tab = self.store.tabs.first(where: { $0.id == id }),
+                  let engine = tab.surface as? CEFSurface,
+                  engine.isBrowserCreated else { return }
+            engine.evaluateJavaScript(GuardScripts.formExpression, timeout: 1.0) { [weak self] raw in
+                // 有回覆就代表監聽器裝好了（回覆是 `form:<n>`）。
+                guard raw == nil else { return }
+                self?.installFormWatch(for: id, attempt: attempt + 1)
+            }
+        }
+    }
+
+    /// 主 frame 載入完成（由 `TabStore.onLoadFinished` 轉來）。
+    private func wakeDidFinishLoading(_ id: UUID) {
+        guard var wake = pendingWakes[id], wake.trace.time(.loadFinished) == nil else { return }
+        wake.trace.record(.loadFinished, at: Date())
+        pendingWakes[id] = wake
+        applyScrollThenShow(id)
+    }
+
+    /// 先捲到休眠時的位置，讀回確認，然後才把 snapshot 收起。
+    ///
+    /// **要重試**：在 `didFinishLoading` 的同一個回呼裡立刻送
+    /// `ExecuteJavaScript`，那一下會被引擎丟掉（C4 實測：回覆永遠不來，
+    /// 只等到逾時；而下一次呼叫在同一個頁面上完全正常）。不重試的話，
+    /// 使用者見到的就是「還原之後回到頂部」，而所有斷言都會綠 ——
+    /// 因為「讀不到」與「剛好是 0」在一個疏忽之下是同一個結果。
+    ///
+    /// 讀回還有一個用途：頁面比目標短時 `scrollTo` 會靜靜地夾住。重試幾次
+    /// 之後仍然對不上，就是真的對不上（不是時序問題），照樣放手。
+    private func applyScrollThenShow(_ id: UUID, attempt: Int = 0) {
+        guard let wake = pendingWakes[id], let surface = wake.surface else {
+            return finishWake(id, outcome: .shown)
+        }
+        guard let target = wake.scrollTarget, target > 0 else {
+            // 不知道原本在哪（或者本來就在頂部）：不動頁面。
+            return finishWake(id, outcome: .shown)
+        }
+
+        surface.evaluateJavaScript(ScrollCapture.script(toY: target), timeout: 0.4) { [weak self] _ in
+            surface.evaluateJavaScript(ScrollCapture.readExpression, timeout: 0.4) { [weak self] raw in
+                guard let self else { return }
+                let actual = ScrollCapture.parse(raw)
+
+                if ScrollCapture.isRestored(target: target, actual: actual) {
+                    return self.noteScrollAndShow(id, target: target, actual: actual)
+                }
+                if attempt < 4 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                        self.applyScrollThenShow(id, attempt: attempt + 1)
+                    }
+                    return
+                }
+                NSLog("[scope] 還原：捲動對不上（目標 %.0f、讀回 %@、試了 %d 次）",
+                      target,
+                      actual.map { String(format: "%.0f", $0) } ?? "讀不到",
+                      attempt + 1)
+                self.noteScrollAndShow(id, target: target, actual: actual)
+            }
+        }
+    }
+
+    private func noteScrollAndShow(_ id: UUID, target: Double, actual: Double?) {
+        if var wake = pendingWakes[id] {
+            wake.trace.noteScroll(target: target, actual: actual)
+            // 「套用過」與「對得上」是兩件事：這裡記的是**我們真的送出去並
+            // 得到了答案**。對不對由 `scrollRestored` 判。
+            if actual != nil { wake.trace.record(.scrollApplied, at: Date()) }
+            pendingWakes[id] = wake
+        }
+        finishWake(id, outcome: .shown)
+    }
+
+    /// 收起 snapshot 那一層，記一份時序。**只會發生一次**（`pendingWakes`
+    /// 已經取走）—— 逾時之後遲到的 `didFinishLoading` 不會再改寫紀錄。
+    private func finishWake(_ id: UUID, outcome: WakeOutcome) {
+        guard var wake = pendingWakes.removeValue(forKey: id) else { return }
+        wake.timeout?.cancel()
+        wake.timeout = nil
+
+        switch outcome {
+        case .shown:
+            wake.trace.record(.engineShown, at: Date())
+        case .abandoned(let why):
+            wake.trace.record(.abandoned, at: Date(), note: why)
+        }
+
+        container.setOverlay(nil, for: id)
+        // 只有在前台才需要重畫：背景分頁的那一層等它被切到時 `show` 會處理。
+        if store.activeID == id { storeDidChange() }
+
+        wakeTraces.append(wake.trace)
+        if wakeTraces.count > 40 { wakeTraces.removeFirst(wakeTraces.count - 40) }
+
+        let ms = wake.trace.millisecondsToInteractive.map { String(format: "%.0f", $0) } ?? "—"
+        let scroll = wake.trace.scrollActual.map { String(format: "%.0f", $0) } ?? "—"
+        NSLog("[scope] 還原：%@（可互動 %@ms、次序 %@、捲動讀回 %@）",
+              String(id.uuidString.prefix(8)), ms,
+              wake.trace.eventNames.joined(separator: ">"), scroll)
+    }
+
+    // MARK: - 休眠的前置：活動時間與「離開那一刻的畫面」（C3）
+
+    /// 分頁離開前台的那一刻，把它的畫面截下來。
+    ///
+    /// 為甚麼在這裡而不是休眠那一刻：見 `FrameCache` 檔頭。這一段的成敗
+    /// 取決於**呼叫時機** —— 一定要在 `container.show(tab:)` 之前，
+    /// 那時舊分頁仍然掛在視窗上。
+    ///
+    /// 三個「不做」都有理由：
+    /// - 被關掉的分頁（已經不在 `store.tabs`）不截：它的 view 馬上就要拆。
+    /// - 已經隱藏的分頁不截：`CGWindowListCreateImage` 截的是視窗，
+    ///   隱藏的 view 不在上面，截到的會是**別的分頁**。
+    /// - 截不到就保留舊的一張：舊圖至少是同一個網站，比「冇圖」好，
+    ///   而且比「新圖但其實是隔壁分頁」好得多。
+    private func captureLeavingTabIfNeeded() {
+        guard let leaving = lastActiveID, leaving != store.activeID else { return }
+        guard let tab = store.tabs.first(where: { $0.id == leaving }),
+              let surface = tab.surface as? CEFSurface,
+              surface.isBrowserCreated else { return }
+
+        // 捲動位置與截圖無關，所以**排在截圖的守衛之前**：視窗被遮住時
+        // 截不到圖，但 `window.scrollY` 仍然讀得到，而那正是還原要用的值。
+        captureLeavingScroll(for: leaving, surface: surface)
+
+        guard let window, window.isVisible,
+              let content = surface.debugContentResponderView,
+              content.window === window,
+              !content.isHidden, !surface.view.isHidden,
+              content.bounds.width > 1, content.bounds.height > 1
+        else { return }
+
+        guard let image = SnapshotCapture.capture(window: window, content: content) else {
+            NSLog("[scope] 快照：離開 %@ 時截不到圖（保留舊的一張）",
+                  String(leaving.uuidString.prefix(8)))
+            return
+        }
+        frames.store(image, for: leaving)
+    }
+
+    /// 讀「離開前台那一刻」的捲動位置。
+    ///
+    /// **為甚麼不在休眠那一刻才讀**：休眠的對象一定是背景分頁，而那時距離
+    /// 使用者見到那一頁可能已經過了 15 分鐘。截圖是離開那一刻的，位置也要
+    /// 是同一個瞬間 —— 否則還原之後「畫面是當時那一頁，位置不是當時那個位置」。
+    ///
+    /// 非同步、可能逾時。讀不到就記 nil（不是 0）：`nil` 代表「不知道原本
+    /// 在哪」，還原時就不會去動頁面。
+    private func captureLeavingScroll(for id: UUID, surface: CEFSurface) {
+        let generation = frames.beginScrollCapture(for: id)
+        surface.evaluateJavaScript(ScrollCapture.readExpression) { [weak self] raw in
+            self?.frames.completeScrollCapture(raw, generation: generation, for: id)
+        }
+    }
+
+    /// 更新每個分頁的活動時間。
+    ///
+    /// **只有「切換分頁」才會動它**。載入完成、標題更新、下載進度都會觸發
+    /// `storeDidChange`，若那些也順手更新，一個每秒都在改標題的分頁（新聞站、
+    /// 計時器）會永遠「剛剛才動過」—— 於是它永遠不休眠，而且完全看不出原因。
+    private func noteActivity() {
+        let now = Date()
+        for tab in store.tabs where activity[tab.id] == nil {
+            // 新分頁與會話恢復：起點是「現在」。保守的選擇 —— 一個用 ⌘-click
+            // 在背景開出來、之後完全沒碰過的分頁也要等滿門檻，而不是立刻。
+            activity[tab.id] = TabActivity(at: now)
+        }
+        guard let activeID = store.activeID, activeID != lastActiveID else { return }
+        // 離開的那一個：它到**現在**為止都還在前台。
+        if let leaving = lastActiveID { activity[leaving]?.noteForeground(at: now) }
+        // 進來的那一個：計時由現在重新開始。
+        if activity[activeID] == nil {
+            activity[activeID] = TabActivity(at: now)
+        } else {
+            activity[activeID]?.noteForeground(at: now)
+        }
+        // 已經關掉的分頁不會再出現在 store.tabs 裡，由 `onTabClosed` 清。
+    }
+
 
     /// ⌘Q 之前寫最後一次，並標記為正常退出。
     ///
@@ -1433,6 +1791,16 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         let isActive: Bool
         /// CEF 的 browser id（M2 歸因主鍵）。未建立時 0。
         let browserIdentifier: Int
+        /// 沒有引擎（休眠中／啟動時未載入）。面板要用它顯示「休眠中」而不是
+        /// 「量不到」—— 後者在 M2 的語義裡是故障。
+        let isDormant: Bool
+        /// 「引擎眼中這個分頁正在忙」。＝ `isLoading` 或者**已叫了
+        /// `load()` 但第一個載入事件還沒到**（新分頁的 renderer 起動要
+        /// 幾百毫秒，那段時間 `isLoading` 仍然是 false）。
+        ///
+        /// 休眠守衛讀的是這一個，不是 `isLoading`。診斷若讀 `isLoading`
+        /// 就會得出「分頁沒有在載入，為甚麼沒有休眠」這種假問題。
+        let isBusyLoading: Bool
     }
 
     var debugTabs: [DebugTabInfo] {
@@ -1443,7 +1811,10 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
                          url: tab.url.absoluteString,
                          isLoading: tab.isLoading,
                          isActive: tab.id == store.activeID,
-                         browserIdentifier: (tab.surface as? CEFSurface)?.browserIdentifier ?? 0)
+                         browserIdentifier: (tab.surface as? CEFSurface)?.browserIdentifier ?? 0,
+                         isDormant: tab.surface is any DormantSurface,
+                         isBusyLoading: tab.isLoading
+                            || ((tab.surface as? CEFSurface)?.hasPendingLoad ?? false))
         }
     }
 
@@ -1556,4 +1927,584 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
 
     /// 強制走一次「排空 → 聚合 → 面板」的完整路徑（與 1Hz tick 相同）。
     func debugRefreshObservation() { observation.refreshNow() }
+}
+
+// MARK: - 休眠（M3 C3）
+
+extension BrowserWindowController: HibernationWorker {
+
+    /// 掃描時把「每一個分頁現在能不能睡」講清楚。
+    ///
+    /// **這一個函式是非同步的**（C5）：四個守衛的答案要問引擎，而問引擎
+    /// 一定是非同步的（`ExecuteJavaScript`、`console.log` 回程）。同步版本
+    /// 只能把它們留成 `.unknown` —— 那在 C3／C4 是對的（我們真的不知道），
+    /// 但一直那樣就等於「產品永遠不會休眠」。
+    ///
+    /// 次序刻意是「先算便宜的、再問貴的」：已經有同步守衛攔住的分頁根本不
+    /// 送去探測。那不只是省時間 —— 一個正在載入的分頁，問它 JS 只會拿到
+    /// 「頁面未就緒」，而那個 `.unknown` 會蓋掉 `loading` 這個真正的原因，
+    /// 令 log 與面板寫出誤導人的理由。
+    func hibernationCandidates(now: Date) async -> [HibernationCandidate] {
+        struct Row {
+            let tab: TabModel
+            let isActive: Bool
+            let idleFor: TimeInterval
+            let isLoading: Bool
+            let hasActiveDownload: Bool
+            let findBarOpenWithQuery: Bool
+            let needsProbe: Bool
+        }
+
+        let threshold = hibernation.settings.threshold
+        var rows: [Row] = []
+
+        for tab in store.tabs {
+            // 已經休眠的分頁不是候選：它沒有 renderer 可以省。
+            guard !(tab.surface is any DormantSurface) else { continue }
+            // **從來沒有在前台顯示過的分頁，CEF 還沒有建立 browser**。
+            // 它此刻的記憶體本來就是零，沒有東西可以省；而「休眠」它只會得到
+            // 一個永遠失敗的動作（實測：每 0.3 秒試一次，44 次掃描 27 次失敗）。
+            guard let engine = tab.surface as? CEFSurface, engine.isBrowserCreated else {
+                continue
+            }
+            // 還原中的分頁不可以休眠：它的 snapshot 那一層正蓋在引擎上面，
+            // 而把它休眠會令 `finishWake` 之後收起一層已經不存在的東西。
+            guard pendingWakes[tab.id] == nil else { continue }
+
+            let isActive = tab.id == store.activeID
+            // 沒有活動記錄 = 剛剛才建 = 0 秒。這一格刻意不是 `nil`：
+            // `HibernationPolicy` 收的是 `TimeInterval`，而 0 在這裡的
+            // 意思是「不夠久」，方向是安全的。
+            let idleFor = activity[tab.id]?.idleDuration(now: now) ?? 0
+            let hasActiveDownload = store.downloads.items.contains {
+                $0.tabID == tab.id && !$0.phase.isTerminal
+            }
+            let findBarOpenWithQuery = tab.find.isOpen && !tab.find.query.isEmpty
+
+            // 三種情況不必問 JS：在前台（永遠不會休眠）、不夠久（同上）、
+            // 或者已經有同步守衛攔住（問了也改變不了結果）。
+            // `isLoading` 要加上「已排導航但未開始」：新分頁的 renderer
+            // 起動要幾百毫秒，那段時間 `didStartLoading` 還沒到，而掃描
+            // 會把那個分頁當成閒置的空白頁（C5 實測：連一次請求都未送出
+            // 就被休眠了）。
+            let isLoading = tab.isLoading || engine.hasPendingLoad
+            let blocked = isActive || idleFor < max(0, threshold)
+                || isLoading || hasActiveDownload || findBarOpenWithQuery
+
+            rows.append(Row(tab: tab, isActive: isActive, idleFor: idleFor,
+                            isLoading: isLoading,
+                            hasActiveDownload: hasActiveDownload,
+                            findBarOpenWithQuery: findBarOpenWithQuery,
+                            needsProbe: !blocked))
+        }
+
+        let answers = await probeGuards(for: rows.filter(\.needsProbe).map {
+            GuardProbeTarget(id: $0.tab.id, surface: $0.tab.surface)
+        })
+
+        return rows.map { row in
+            // 沒有探測的分頁：四個引擎守衛是 `.unknown`，而它們已經被同步
+            // 守衛或門檻攔住 —— 所以 `.unknown` 不會改變結果。
+            let engineAnswers = answers[row.tab.id]
+            let guards = GuardAnswers.local(isLoading: row.isLoading,
+                                            hasActiveDownload: row.hasActiveDownload,
+                                            findBarOpenWithQuery: row.findBarOpenWithQuery,
+                                            engine: hibernationUsesEngineAnswers ? engineAnswers : nil,
+                                            unanswered: hibernationUnansweredVerdict)
+            return HibernationCandidate(id: row.tab.id,
+                                        isActive: row.isActive,
+                                        idleFor: row.idleFor,
+                                        guards: guards)
+        }
+    }
+
+    /// 問一輪守衛。**永遠會回**（`GuardProbeBatch` 有自己的整體逾時）。
+    private func probeGuards(for targets: [GuardProbeTarget]) async -> [UUID: EngineGuardAnswers] {
+        guard !targets.isEmpty else { return [:] }
+        return await withCheckedContinuation { continuation in
+            let batch = GuardProbeBatch(targets: targets) { answers in
+                continuation.resume(returning: answers)
+            }
+            // 這一行之前不可以有 `await`：`batch` 只活在這個 closure 裡，
+            // 而 `start()` 會把「誰要回報」交給每一個 JS 回呼。
+            batch.start()
+        }
+    }
+
+    /// 真的休眠一個分頁。
+    ///
+    /// 次序：取圖 → 背景寫檔 → 換 surface（順便 `close()` 舊引擎）→ 等
+    /// `OnBeforeClose`（最多 `closeTimeout`）。**任何一步失敗都要照樣休眠**，
+    /// 只有「分頁不在了」與「store 拒絕」才算失敗（D2）。
+    func hibernate(_ id: UUID,
+                   reason: String,
+                   completion: @escaping @MainActor (HibernationResult) -> Void) {
+        waitForFrameThenHibernate(id, reason: reason, completion: completion, attempt: 0)
+    }
+
+    /// 等「離開前台那一張圖」編碼完才動手。
+    ///
+    /// 最多等 4 × 50ms = 200ms。等不到就照樣休眠（D2：冇圖照樣休眠，用
+    /// 文字卡片）—— 不可以因為一張圖而卡住佇列，那是「為了好看的畫面
+    /// 而令記憶體回不去」。
+    private func waitForFrameThenHibernate(_ id: UUID,
+                                           reason: String,
+                                           completion: @escaping @MainActor (HibernationResult) -> Void,
+                                           attempt: Int) {
+        if frames.peek(for: id) == nil, frames.isEncoding(id), attempt < 4 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                self?.waitForFrameThenHibernate(id, reason: reason,
+                                                completion: completion, attempt: attempt + 1)
+            }
+            return
+        }
+        performHibernate(id, reason: reason, completion: completion)
+    }
+
+    private func performHibernate(_ id: UUID,
+                                  reason: String,
+                                  completion: @escaping @MainActor (HibernationResult) -> Void) {
+        guard let tab = store.tabs.first(where: { $0.id == id }) else {
+            completion(HibernationResult(id: id, snapshotName: nil, closeAcknowledged: false,
+                                         closeSeconds: 0, problem: "分頁已經不在了"))
+            return
+        }
+        guard let engine = tab.surface as? CEFSurface, engine.isBrowserCreated else {
+            completion(HibernationResult(id: id, snapshotName: nil, closeAcknowledged: false,
+                                         closeSeconds: 0, problem: "沒有可關的引擎"))
+            return
+        }
+
+        let started = Date()
+        // 取走（不是複製）：這張圖只會用一次，留在 map 裡就會令「休眠分頁的
+        // 額外記憶體」這條預算計漏。
+        let frame = frames.take(for: id)
+        // 與截圖同一個瞬間讀到的位置（見 `captureLeavingScroll`）。
+        // nil = 不知道：`HibernatedState` 的註解寫明它與 0 是兩件事。
+        let scrollY = frames.takeScroll(for: id)
+        let name = frame.map { _ in SnapshotStore.name(tabID: id, now: started) }
+        let base = HibernatedState(url: tab.url, title: tab.title, scrollY: scrollY,
+                                   snapshotName: nil, hibernatedAt: started, reason: reason)
+
+        writeSnapshot(frame, name: name) { [weak self] written in
+            guard let self else { return }
+            let state = base.withSnapshot(written)
+            let surface: any ContentSurface
+            if let written {
+                surface = SnapshotSurface(state: state, imageProvider: { [weak self] in
+                    self?.snapshots.read(named: written)
+                })
+            } else {
+                // D2 的降級路徑：冇圖照樣休眠，畫面用文字卡片。
+                surface = HibernatedSurface(state: state)
+            }
+
+            let closeStarted = Date()
+            guard self.store.hibernate(id: id, state: state, surface: surface) else {
+                completion(HibernationResult(id: id, snapshotName: written,
+                                             closeAcknowledged: false, closeSeconds: 0,
+                                             problem: "store 拒絕（前景分頁或者已經休眠）"))
+                return
+            }
+            self.waitForClose(engine, timeout: self.hibernation.settings.closeTimeout) { acknowledged in
+                completion(HibernationResult(id: id,
+                                             snapshotName: written,
+                                             closeAcknowledged: acknowledged,
+                                             closeSeconds: Date().timeIntervalSince(closeStarted),
+                                             problem: nil))
+            }
+        }
+    }
+
+    /// 把已經編碼好的 PNG 寫進快照目錄。**在背景佇列做**：一次寫入 + 目錄
+    /// 建立 + `prune` 的 stat 全部是同步 I/O，放在主執行緒就是一次可見的停頓。
+    private func writeSnapshot(_ frame: FrameCache.Frame?,
+                               name: String?,
+                               completion: @escaping @MainActor (String?) -> Void) {
+        guard let frame, let name else { return completion(nil) }
+
+        // GCD 的 block 是 `@Sendable`，而 `Data`／`URL` 本身是 Sendable；
+        // 要跨過去的是那個 main-actor 的回呼。包一層盒子。
+        final class Box: @unchecked Sendable {
+            let data: Data
+            let directory: URL
+            let name: String
+            let completion: @MainActor (String?) -> Void
+            init(data: Data, directory: URL, name: String,
+                 completion: @escaping @MainActor (String?) -> Void) {
+                self.data = data
+                self.directory = directory
+                self.name = name
+                self.completion = completion
+            }
+        }
+        let box = Box(data: frame.data, directory: snapshots.directory, name: name,
+                      completion: completion)
+        DispatchQueue.global(qos: .utility).async {
+            let ok = SnapshotStore.writeEncoded(box.data, directory: box.directory, name: box.name)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    if ok {
+                        // 清理要回到主執行緒：`SnapshotStore` 的計數是主執行緒的。
+                        // 目錄裡最多 40 個檔，一次 stat 全部 < 1ms。
+                        box.completion(box.name)
+                    } else {
+                        NSLog("[scope] 快照：寫入失敗，這個分頁用文字卡片（%@）",
+                              box.name)
+                        box.completion(nil)
+                    }
+                }
+            }
+        }
+    }
+
+    /// 等 CEF 回報 `OnBeforeClose`。
+    ///
+    /// **一定要輪詢，不可以等固定時間**：C0 實測同一個動作的完成時間由
+    /// 0.06s 到 10.06s（OOPIF 的子 frame renderer 慢三個數量級），
+    /// 而「等 0.2 秒就當它完成」會在慢的那一次量到「renderer 仍然在」。
+    ///
+    /// 逾時回 `false`，呼叫者照樣當休眠成功 —— 佇列不可以因為一個不回報的
+    /// browser 停下來。
+    private func waitForClose(_ surface: CEFSurface,
+                              timeout: TimeInterval,
+                              completion: @escaping @MainActor (Bool) -> Void) {
+        if surface.debugDidClose {
+            return completion(true)
+        }
+        final class Box: @unchecked Sendable {
+            let surface: CEFSurface
+            let deadline: Date
+            let completion: @MainActor (Bool) -> Void
+            var timer: Timer?
+            init(surface: CEFSurface, timeout: TimeInterval,
+                 completion: @escaping @MainActor (Bool) -> Void) {
+                self.surface = surface
+                self.deadline = Date().addingTimeInterval(timeout)
+                self.completion = completion
+            }
+        }
+        let box = Box(surface: surface, timeout: timeout, completion: completion)
+        let timer = Timer(timeInterval: 0.05, repeats: true) { _ in
+            MainActor.assumeIsolated {
+                if box.surface.debugDidClose {
+                    box.timer?.invalidate()
+                    box.timer = nil
+                    box.completion(true)
+                } else if Date() > box.deadline {
+                    box.timer?.invalidate()
+                    box.timer = nil
+                    box.completion(false)
+                }
+            }
+        }
+        // `.common`：休眠期間使用者可能開著選單（tracking mode），
+        // 預設 mode 的 timer 那時不會 fire —— 於是「3 秒逾時」變成「選單關掉
+        // 之後才計時」，而佇列會停在那裡。
+        RunLoop.main.add(timer, forMode: .common)
+        box.timer = timer
+    }
+}
+
+// MARK: - 休眠診斷介面（M3 C3）
+
+extension BrowserWindowController {
+
+    /// 現在有幾個分頁沒有引擎（有圖或冇圖的休眠）。
+    var debugDormantCount: Int { store.dormantCount }
+
+    /// 逐個分頁的休眠狀態（診斷的斷言讀這一份）。
+    struct DebugHibernationTab {
+        let id: UUID
+        let title: String
+        let url: String
+        let isActive: Bool
+        let surfaceKind: String
+        let state: HibernatedState?
+        /// 上一次離開前台時的畫面還有沒有在快取（未休眠的分頁才有意義）。
+        let frameBytes: Int
+        let rendererPIDs: [Int32]
+        let keepReason: KeepReason?
+    }
+
+    var debugHibernationTabs: [DebugHibernationTab] {
+        store.tabs.map { tab in
+            let kind: String
+            switch tab.surface {
+            case is SnapshotSurface: kind = "snapshot"
+            case is any DormantSurface: kind = "card"
+            case is CEFSurface: kind = "cef"
+            default: kind = "other"
+            }
+            let browserID = (tab.surface as? CEFSurface)?.browserIdentifier ?? 0
+            return DebugHibernationTab(
+                id: tab.id,
+                title: tab.title,
+                url: tab.url.absoluteString,
+                isActive: tab.id == store.activeID,
+                surfaceKind: kind,
+                state: tab.hibernated,
+                frameBytes: frames.peek(for: tab.id)?.data.count ?? 0,
+                rendererPIDs: browserID == 0 ? [] : (Observation.rendererPIDsByBrowser[browserID] ?? []),
+                keepReason: hibernation.lastKeeps[tab.id]
+            )
+        }
+    }
+
+    /// 容器裡掛著幾個 view。休眠分頁的舊 view 應該已經拆掉（`container.sync`），
+    /// 所以「2 個休眠 + 1 個前景」應該只有 1 個。
+    var debugInstalledViewCount: Int { container.installedCount }
+
+    var debugHibernationStats: (scans: Int, hibernated: Int, failed: Int,
+                               unresponsive: Int, maxConcurrent: Int,
+                               candidates: Int, busy: Bool) {
+        (hibernation.scanCount, hibernation.hibernateCount, hibernation.failedCount,
+         hibernation.unresponsiveCount, hibernation.maxConcurrent,
+         hibernation.lastCandidateCount, hibernation.isHibernating)
+    }
+
+    /// 診斷用：把「未實作的守衛」當作安全，令休眠動作那條路真的走得完。
+    ///
+    /// **只可以在 `SCOPE_HIB_TEST` 之下呼叫。** 產品路徑沒有人會叫它 ——
+    /// 這一行就是 C5 之前唯一的「假答案」入口，所以它留下 log。
+    func debugAssumeUnansweredGuardsSafe() {
+        hibernationUnansweredVerdict = .safe
+        // 連引擎的答案一起關掉：這條路要驗的是「休眠動作」，不是守衛。
+        hibernationUsesEngineAnswers = false
+        NSLog("[scope] 診斷：未實作的守衛當作安全（C5 之前的臨時設定，產品不會這樣跑）")
+    }
+
+    func debugScanHibernation() { hibernation.scanNow() }
+
+    /// 診斷用：丟掉某個分頁快取住的畫面（模擬「離開前台時截不到圖」）。
+    ///
+    /// 為甚麼要模擬而不是等它自然發生：真實的觸發條件是截圖失敗（視窗被遮住、
+    /// 內容區還沒有 view、剛好在 resize）。那些都不可靠，而 D2 要求「冇圖照樣
+    /// 休眠」那條路**必須**被走到 —— 否則它是一段永遠未測過的程式碼，
+    /// 而它唯一的症狀會是「某一天有人的分頁變成空白卡片」。
+    func debugDropFrame(for id: UUID) { frames.discard(for: id) }
+
+    func debugHibernationFramePixel(for id: UUID) -> (r: Int, g: Int, b: Int)? {
+        guard let frame = frames.peek(for: id) else { return nil }
+        return FrameCache.centerPixel(of: frame.data)
+    }
+
+    /// 診斷用：開一個**背景**分頁（⌘-click 那條路），用來驗「從來沒有在前台
+    /// 出現過的分頁，休眠時沒有 snapshot」。
+    func debugOpenTabInBackground(url: URL) {
+        let tab = store.newTab(url: url, select: false)
+        tab.surface.load(url)
+    }
+
+    /// 診斷用：假一個「進行中的下載」。走的是真的 `DownloadCenter.begin`
+    /// （與 CEF 回報時同一條路），所以守衛讀到的東西與真下載一模一樣。
+    @discardableResult
+    func debugBeginFakeDownload(tabID: UUID, id: UInt32 = 999) -> UInt32 {
+        store.downloads.ensureDirectory()
+        _ = store.downloads.begin(id: id, tabID: tabID, suggestedName: "hib-probe.bin")
+        return id
+    }
+
+    func debugEndFakeDownload(id: UInt32) {
+        guard let item = store.downloads.item(id: id) else { return }
+        store.downloads.update(id: id, receivedBytes: item.receivedBytes,
+                               totalBytes: item.totalBytes, speed: -1, phase: .cancelled)
+    }
+
+    /// 診斷用：指定分頁的守衛答案（不經掃描，直接問）。
+    func debugGuardState(for id: UUID) -> GuardState? {
+        guard let tab = store.tabs.first(where: { $0.id == id }) else { return nil }
+        let hasActiveDownload = store.downloads.items.contains {
+            $0.tabID == tab.id && !$0.phase.isTerminal
+        }
+        return GuardAnswers.local(isLoading: tab.isLoading,
+                                  hasActiveDownload: hasActiveDownload,
+                                  findBarOpenWithQuery: tab.find.isOpen && !tab.find.query.isEmpty,
+                                  unanswered: hibernationUnansweredVerdict)
+    }
+}
+
+extension BrowserWindowController {
+    /// 最後一次休眠的結果（C3 的診斷要讀「關閉回報幾秒」）。
+    var debugHibernationLastResult: HibernationResult? { hibernation.lastResult }
+}
+
+extension BrowserWindowController {
+    /// 診斷用：回復嚴格守衛（四個引擎守衛當未知 → 不會休眠任何分頁）。
+    /// 用來把「設定階段」與「量測階段」分開，見 `HibernationDiagnostics`。
+    func debugUseStrictGuards() {
+        hibernationUnansweredVerdict = .unknown
+        hibernationUsesEngineAnswers = false
+    }
+
+    /// 診斷用：用引擎真的答的四個守衛（C5 的 `guards2`）。
+    func debugUseEngineGuards() {
+        hibernationUsesEngineAnswers = true
+    }
+}
+
+// MARK: - 還原診斷介面（M3 C4）
+
+extension BrowserWindowController {
+
+    var debugWakeTraces: [WakeTrace] { wakeTraces }
+    var debugLastWakeTrace: WakeTrace? { wakeTraces.last }
+    var debugPendingWakeCount: Int { pendingWakes.count }
+
+    /// 診斷用：正在飛的那一次還原的時序（未終結）。驗「同一輪 runloop 之內
+    /// 只有 snapshot 那一幀」靠它。
+    func debugPendingWakeTrace(_ id: UUID) -> WakeTrace? { pendingWakes[id]?.trace }
+    var debugPendingWakeIDs: [UUID] { Array(pendingWakes.keys) }
+    var debugOverlayCount: Int { container.overlayCount }
+
+    /// 某個分頁是否仍然蓋著「還原中」那一層。
+    var debugOverlayIDs: [UUID] { container.overlayIDs }
+
+    /// 診斷用：讀某個分頁的 `window.scrollY`（走與產品同一條 JS 通道）。
+    func debugReadScrollY(at index: Int, completion: @escaping @MainActor (Double?) -> Void) {
+        guard store.tabs.indices.contains(index) else { return completion(nil) }
+        store.tabs[index].surface.evaluateJavaScript(ScrollCapture.readExpression) { raw in
+            completion(ScrollCapture.parse(raw))
+        }
+    }
+
+    /// 診斷用：把某個分頁捲到某個位置。這是**設定前提**，不是斷言。
+    func debugScroll(toY y: Double, at index: Int, completion: @escaping @MainActor () -> Void) {
+        guard store.tabs.indices.contains(index) else { return completion() }
+        store.tabs[index].surface.evaluateJavaScript(ScrollCapture.script(toY: y)) { _ in
+            completion()
+        }
+    }
+
+    /// 診斷用：休眠分頁記住的捲動位置（`nil` = 不知道）。
+    func debugHibernatedScrollY(at index: Int) -> Double? {
+        guard store.tabs.indices.contains(index) else { return nil }
+        return store.tabs[index].hibernated?.scrollY
+    }
+
+    /// 診斷用：指定分頁的上一頁／下一頁能力（D9 的結構性事實）。
+    func debugCanGoBack(at index: Int) -> Bool? {
+        guard store.tabs.indices.contains(index) else { return nil }
+        return store.tabs[index].surface.canGoBack
+    }
+
+    /// 診斷用：截一張整個視窗的圖（還原中那一層沒有 CEF 內容區可以裁）。
+    /// 只用來**觀察**「切換那一刻畫面上是甚麼」，不用來斷言顏色。
+    func debugWindowCentrePixel() -> (r: Int, g: Int, b: Int)? {
+        guard let window, window.windowNumber > 0,
+              let full = SnapshotCapture.windowImage(windowNumber: window.windowNumber)
+        else { return nil }
+        let rect = CGRect(x: full.width / 2, y: full.height / 2, width: 1, height: 1)
+        guard let centre = full.cropping(to: rect),
+              let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        var bytes = [UInt8](repeating: 0, count: 4)
+        let ok = bytes.withUnsafeMutableBytes { raw -> Bool in
+            guard let ctx = CGContext(data: raw.baseAddress, width: 1, height: 1,
+                                      bitsPerComponent: 8, bytesPerRow: 4, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            else { return false }
+            ctx.interpolationQuality = .none
+            ctx.draw(centre, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            return true
+        }
+        return ok ? (Int(bytes[0]), Int(bytes[1]), Int(bytes[2])) : nil
+    }
+
+    /// 診斷用：某個分頁現在是不是「引擎 view 掛著但被 overlay 蓋住」。
+    ///
+    /// 這是「先 snapshot、後引擎」在做甚麼的**直接觀察**：引擎已經在容器裡
+    /// （所以它會載入、會有第一幀），而使用者見到的仍然是那一層圖。
+    func debugIsEngineBehindOverlay(_ id: UUID) -> Bool {
+        guard let tab = store.tabs.first(where: { $0.id == id }) else { return false }
+        guard tab.surface is CEFSurface else { return false }
+        return container.overlayView(for: id) != nil
+    }
+}
+
+// MARK: - 守衛診斷介面（M3 C5）
+
+extension BrowserWindowController {
+
+    /// 診斷用：在指定分頁跑一段 JS，取回**原始**答案。
+    ///
+    /// 刻意用 `debugProbe`（原始字串）而不是 `evaluateJavaScript`（把
+    /// 引擎的三句人話換成 nil）：C5 第一版就是用了後者，於是
+    /// `String(expr)` 包不住的**多句表達式**（`a(); b()'` 那種寫法）
+    /// 全部變成 nil，而 nil 的語義是「逾時」—— 整條測試紅在一個與守衛
+    /// 無關的地方，而且看不出為甚麼。原始字串會直接寫 `__ERR__...`。
+    func debugEvaluate(at index: Int, expression: String,
+                       completion: @escaping @MainActor (String?) -> Void) {
+        guard store.tabs.indices.contains(index),
+              let surface = store.tabs[index].surface as? CEFSurface else {
+            return completion(nil)
+        }
+        surface.debugProbe(expression) { raw in
+            completion(raw)
+        }
+    }
+
+    /// 診斷用：把鍵盤焦點交給指定分頁的頁面內容。
+    func debugFocusContent(at index: Int) {
+        debugSurface(at: index)?.focusContent()
+    }
+
+    /// 診斷用：把文字**當成真的按鍵**送進頁面。
+    ///
+    /// 為甚麼不用 `el.value = "abc"` + 假造 `input` 事件：那正好驗不到
+    /// 「使用者的輸入」與「程式的輸入」的分別 —— 而 C5 的表單守衛正是靠
+    /// 這個分別運作的。假造事件會令守衛看起來能用，而真實打字卻可能不會
+    /// 觸發（例如輸入法、或者 CEF 把事件送進另一個 frame）。
+    ///
+    /// 事件經 `NSApp.postEvent` 放入隊列：只有那樣 `NSApp.currentEvent`
+    /// 才會是它（`FindDiagnostics` 的註解記過同一件事）。
+    func debugSendText(_ text: String, at index: Int) {
+        guard let window, store.tabs.indices.contains(index) else { return }
+        debugFocusContent(at: index)
+        for character in text {
+            let string = String(character)
+            guard let event = NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber,
+                context: nil,
+                characters: string,
+                charactersIgnoringModifiers: string,
+                isARepeat: false,
+                keyCode: 0
+            ) else { continue }
+            NSApp.postEvent(event, atStart: false)
+        }
+    }
+
+    /// 診斷用：按掉指定分頁的 JS 對話盒（等於使用者按第一個按鈕）。
+    func debugDismissJSDialog(at index: Int) {
+        debugSurface(at: index)?.debugDismissJSDialog()
+    }
+
+    /// 診斷用：指定分頁的 JS 對話盒狀態（開著／出現過幾次）。
+    func debugJSDialog(at index: Int) -> (open: Bool, count: Int) {
+        guard let surface = debugSurface(at: index) else { return (false, 0) }
+        return (surface.hasOpenJSDialog, surface.jsDialogCount)
+    }
+
+    /// 診斷用：某個分頁的四個引擎守衛答案（**即時探測一次**，不經掃描）。
+    ///
+    /// 掃描那一條路會把「已經被同步守衛攔住」的分頁跳過不探測；要有另一個
+    /// 入口直接問，否則「守衛說不安全」與「掃描根本沒有問」分不開。
+    func debugProbeEngineGuards(at index: Int,
+                                completion: @escaping @MainActor (EngineGuardAnswers) -> Void) {
+        guard store.tabs.indices.contains(index),
+              let surface = store.tabs[index].surface as? CEFSurface,
+              surface.isBrowserCreated else { return completion(.unavailable) }
+        let batch = GuardProbeBatch(targets: [GuardProbeTarget(id: store.tabs[index].id,
+                                                               surface: surface)]) { answers in
+            completion(answers.values.first ?? .unavailable)
+        }
+        batch.start()
+    }
+
+    /// 診斷用：一輪守衛探測有沒有整體逾時過（探針自己卡住的話會加一）。
+    var debugGuardProbeOverruns: Int { GuardProbeBatch.overruns }
 }

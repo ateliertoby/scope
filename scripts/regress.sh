@@ -30,6 +30,10 @@ mkdir -p "$OUT"
 # 的斷言會連鎖失敗（加 C4 之後一次紅了 10 條，而產品是對的）。
 # 2m 那一節自己用 SCOPE_SESSION_OFF=0 覆寫。
 export SCOPE_SESSION_OFF=1
+# 同理：休眠（M3 C3）預設關掉。其他節都會開一堆分頁再等，若休眠偷偷生效，
+# 「renderer 數」「分頁標題」這些斷言會隨機紅，而產品是對的。
+# 2q 那一節自己用 SCOPE_HIB_OFF=0 覆寫。
+export SCOPE_HIB_OFF=1
 
 PASS=0
 FAIL=0
@@ -797,6 +801,139 @@ PY
   expect_contains "快照：關分頁會刪自己的快照" "$snap_log" "PASS  關分頁：被關那個的快照已刪"
   expect_contains "快照：不誤刪別人的快照" "$snap_log" "PASS  關分頁：另一個分頁的快照沒有被誤刪"
   expect_contains "快照：診斷結論" "$snap_log" "結果：PASS（21 條）"
+
+  # ----------------------------------------------------------------- M3 C3 ---
+  #
+  # 休眠動作。這一節全部是「只有真機答得出」的問題：
+  #   1. 兩個分頁休眠之後 renderer 真的走了嗎（集合不相交，不是數量下降 ——
+  #      CEF 會留一個 spare，數量比不出死的是不是同一個）
+  #   2. 主執行緒有沒有卡住（50ms 心跳的最大間隔，同時斷言心跳真的跑了）
+  #   3. 佇列是不是一次只有一個
+  #   4. 快照截到的是**離開那一刻那一頁**（紅頁 vs 藍頁兩個顏色）
+  #
+  # 第 4 條是這一節最容易被當成「有圖就好」的一條：休眠的對象是背景分頁，
+  # 而截圖截的是視窗 —— 在休眠那一刻才截，會截到前台那一頁。
+  # `hibernate-test.sh` 起兩個本地伺服器（不同 port ＝ 不同來源），否則
+  # 同源的 file:// 分頁會共用一個 renderer，「下降 ≥ 2」量不到。
+  local hib_log="$OUT/hibernate.log"
+  rm -f "$hib_log"
+  kill_scope
+  if "$ROOT/scripts/hibernate-test.sh" > "$hib_log" 2>&1; then
+    pass "休眠：診斷全部通過"
+  else
+    fail "休眠：hibernate-test.sh 失敗（見 ${hib_log}）"
+    grep -E "FAIL " "$hib_log" | head -8 | sed 's/^/    /'
+  fi
+  expect_contains "休眠：快照是離開那一刻的那一頁（紅）" "$hib_log" \
+    "PASS  快照：紅頁離開前台時截到紅色"
+  expect_contains "休眠：快照是離開那一刻的那一頁（藍）" "$hib_log" \
+    "PASS  快照：藍頁離開前台時截到藍色"
+  expect_contains "休眠：find bar 開著不休眠" "$hib_log" \
+    "PASS  守衛：find bar 開著的分頁沒有被休眠"
+  expect_contains "休眠：find bar 的理由" "$hib_log" \
+    "PASS  守衛：理由就是 findBar"
+  expect_contains "休眠：find bar 關掉之後休眠（對照）" "$hib_log" \
+    "PASS  守衛對照：find bar 關掉之後，藍頁休眠了"
+  expect_contains "休眠：下載中不休眠" "$hib_log" \
+    "PASS  守衛：下載中的分頁沒有被休眠"
+  expect_contains "休眠：下載結束之後休眠（對照）" "$hib_log" \
+    "PASS  守衛對照：下載結束之後，背景分頁休眠了"
+  expect_contains "休眠：冇快照照樣休眠（降級）" "$hib_log" \
+    "PASS  降級：冇快照的分頁仍然休眠，用文字卡片"
+  expect_contains "休眠：三個分頁三個 renderer（前提）" "$hib_log" \
+    "PASS  預算：3 個分頁有 3 個不同的 renderer"
+  expect_contains "休眠：那兩個分頁的 renderer 全部消失" "$hib_log" \
+    "PASS  預算：休眠那兩個分頁的 renderer 全部消失"
+  expect_contains "休眠：renderer 數下降 ≥ 2" "$hib_log" \
+    "PASS  預算：renderer 數下降 ≥ 2"
+  expect_contains "休眠：footprint 下降 > 32MB" "$hib_log" \
+    "PASS  預算：總 footprint 下降 > 32MB"
+  expect_contains "休眠：主執行緒停頓 < 100ms" "$hib_log" \
+    "PASS  停頓：單次休眠主執行緒最大停頓 < 100ms"
+  expect_contains "休眠：一次只有一個" "$hib_log" \
+    "PASS  佇列：同時最多一個"
+  expect_contains "休眠：OnBeforeClose 3 秒內回來" "$hib_log" \
+    "PASS  關閉：OnBeforeClose 在 3 秒內回來"
+  expect_contains "休眠：快照 PNG 真的在磁碟上" "$hib_log" \
+    "PASS  快照：Hib B 的 PNG 在磁碟上"
+  expect_contains "休眠：診斷結論" "$hib_log" "結果：PASS"
+
+  # ----------------------------------------------------------------- M3 C4 ---
+  #
+  # 還原。這一節驗的是「切回去之後，見到的是甚麼、在哪個位置」：
+  #   1. 切換那一刻畫面上是 snapshot（而引擎在它下面建立）—— 次序，不是感覺
+  #   2. 捲動位置回到原位（用 DOM 讀回，不是「我們有叫過 scrollTo」）
+  #   3. 還原之後沒有上一頁（D9 的結構性事實，鎖住它）
+  #   4. 10 次的中位數與最大值（預算 300ms／500ms）
+  #
+  # 第 1 條要在**同一輪 runloop**斷言：等一秒再驗就變成「驗一個可能已經
+  # 換過去的狀態」。第 2 條的重點是讀回 —— `scrollTo` 沒有回傳值，
+  # 「送出去了」與「捲到了」是兩件事（C4 實測：第一下會被引擎丟掉）。
+  expect_contains "還原：休眠時記住了捲動位置" "$hib_log" \
+    "PASS  還原：休眠時記住了捲動位置"
+  expect_contains "還原：snapshot 在切換的同一輪已掛上" "$hib_log" \
+    "PASS  還原 #1：snapshot 那一層在切換的同一輪 runloop 已掛上"
+  expect_contains "還原：那一刻引擎還未建" "$hib_log" \
+    "PASS  還原 #1：那一刻只有「見到 snapshot」，引擎還未建"
+  expect_contains "還原：那一層是有圖的 snapshot" "$hib_log" \
+    "PASS  還原 #10：那一層是 **有圖** 的 snapshot"
+  expect_contains "還原：完成之後收起 snapshot" "$hib_log" \
+    "PASS  還原 #10：完成之後 snapshot 那一層收起了"
+  expect_contains "還原：次序正確" "$hib_log" \
+    "PASS  還原 #10：次序正確（snapshotShown>engineCreated>loadStarted>loadFinished>scrollApplied>engineShown）"
+  expect_contains "還原：捲動回到 3000" "$hib_log" \
+    "PASS  還原 #10：捲動回到 3000"
+  expect_contains "還原：沒有上一頁（D9）" "$hib_log" \
+    "PASS  還原 #10：沒有上一頁 —— D9 的結構性事實"
+  expect_contains "還原：10 次樣本" "$hib_log" \
+    "PASS  還原：10 次樣本（現在 10）"
+  expect_contains "還原：中位數 < 300ms" "$hib_log" \
+    "PASS  還原：中位數 < 300ms"
+  expect_contains "還原：最大 < 500ms" "$hib_log" \
+    "PASS  還原：最大 < 500ms"
+  expect_contains "還原：診斷結論" "$hib_log" "結果：PASS"
+
+  # ----------------------------------------------------------------- M3 C5 ---
+  #
+  # 七個守衛。每一條都有兩半：**原因就是它**（`keepReason == 它`）與
+  # **它放手之後真的會休眠**。只有前半的話，一個「永遠不休眠」的實作會全綠；
+  # 只有後半的話，一個「永遠休眠」的實作也會全綠。
+  #
+  # 這一組全部在 `scripts/hibernate-test.sh` 的第三輪（`guards2`）—— 它要
+  # POST、要 12 秒的慢頁、要一個真的在播的影片，任何一項與前兩輪混在一起
+  # 都會互相干擾。
+  for guard_case in \
+    "有影片在播|playingMedia|影片暫停之後" \
+    "表單打了字未提交|unsubmittedForm|清空之後" \
+    "下載中|activeDownload|下載結束之後" \
+    "find bar 開著|findBar|find bar 關掉之後" \
+    "頁面仍在載入|loading|慢頁載入完成之後" \
+    "POST 結果頁|postResultPage|改用 GET 之後" \
+    "JS 對話盒開著|jsDialog|對話盒按掉之後"
+  do
+    local label="${guard_case%%|*}"
+    local rest="${guard_case#*|}"
+    local guard_name="${rest%%|*}"
+    local control="${rest#*|}"
+    expect_contains "守衛(${guard_name})：${label} 擋住" "$hib_log" \
+      "PASS  守衛：${label} —— 理由就是 ${guard_name}"
+    expect_contains "守衛(${guard_name})：對照「${control}」會休眠" "$hib_log" \
+      "PASS  守衛對照：${control} → 背景分頁休眠了"
+  done
+  # 前提：每一段的「我以為的狀態」都要真的成立，否則上面 14 條可以在
+  # 一個完全不同的情況下通過。
+  expect_contains "守衛：影片真的在播（前提）" "$hib_log" \
+    "PASS  前提：canvas 串流真的在播"
+  expect_contains "守衛：表單監聽器在載入時裝上（前提）" "$hib_log" \
+    "PASS  前提：表單監聽器已經裝上"
+  expect_contains "守衛：真的打到字（前提）" "$hib_log" \
+    "PASS  前提：真的打到字"
+  expect_contains "守衛：POST 結果頁真的是 POST（前提）" "$hib_log" \
+    "PASS  前提：這一頁真的是 POST 的結果"
+  expect_contains "守衛：對話盒真的彈出來（前提）" "$hib_log" \
+    "PASS  前提：alert 的對話盒真的彈出來了"
+  expect_contains "守衛：探測沒有卡住" "$hib_log" \
+    "PASS  守衛：探測沒有整體逾時過"
 }
 
 

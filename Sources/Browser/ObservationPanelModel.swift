@@ -100,15 +100,24 @@ extension PanelRow {
                              byteFormatter: (UInt64) -> String = formatByteCount) -> String {
         switch mode {
         case .cpu:
-            guard let cpu = cpuPercent else { return "—" }
+            guard let cpu = cpuPercent else { return missingValue }
             return String(format: "%.1f%%", cpu)
         case .memory:
-            guard let bytes = footprintBytes else { return "—" }
+            guard let bytes = footprintBytes else { return missingValue }
             return byteFormatter(bytes)
         case .network:
-            guard let bytes = networkBytes else { return "—" }
+            guard let bytes = networkBytes else { return missingValue }
             return byteFormatter(bytes)
         }
+    }
+
+    /// 量不到時顯示甚麼。
+    ///
+    /// 休眠分頁寫「休眠」而不是 `—`：`—` 在面板上的意思是「應該量得到但
+    /// 量不到」（握手未完成、renderer 死了），而休眠是**预期之内**。
+    /// 兩者用同一個符號，之後查泄漏時會見到一堆假故障。
+    private var missingValue: String {
+        state == .hibernated ? "休眠" : "—"
     }
 
     /// 次要資訊（跟著排序模式換）。

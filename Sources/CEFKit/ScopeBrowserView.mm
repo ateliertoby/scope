@@ -11,6 +11,7 @@
 #include "include/cef_download_handler.h"
 #include "include/cef_find_handler.h"
 #include "include/cef_focus_handler.h"
+#include "include/cef_jsdialog_handler.h"
 #include "include/cef_life_span_handler.h"
 #include "include/cef_load_handler.h"
 #include "include/cef_process_message.h"
@@ -159,6 +160,15 @@ void HandshakeLog(NSString *line) {
 - (void)scheduleViewTeardown;
 /// `console.log('SCOPE:<token>:<payload>')` 的回程。
 - (void)cefProbeResult:(NSString *)message;
+/// 頁面彈出 JS 對話盒（`OnJSDialog`）。由我們自己畫，理由見實作。
+- (void)cefShowJSDialogOfType:(NSInteger)type
+                      message:(NSString *)message
+                  defaultText:(NSString *)defaultText
+                     callback:(CefRefPtr<CefJSDialogCallback>)callback;
+/// 導航把對話盒取消了（`OnResetDialogState`）。
+- (void)cefResetJSDialogState;
+/// 關掉了對話盒（使用者按了按鈕，或者 `endSheet` 被呼叫）。
+- (void)cefFinishJSDialogWithSuccess:(BOOL)success input:(NSString *)input;
 /// CEF 要求焦點（`OnSetFocus`）。由 client 呼叫。
 - (void)cefRequestsFocus;
 /// 右鍵選單（`OnBeforeContextMenu`）。由 client 呼叫。
@@ -317,7 +327,8 @@ class ScopeClient : public CefClient,
                     public CefRequestHandler,
                     public CefContextMenuHandler,
                     public CefFindHandler,
-                    public CefDownloadHandler {
+                    public CefDownloadHandler,
+                    public CefJSDialogHandler {
  public:
   explicit ScopeClient(ScopeBrowserView *view) : view_(view) {}
 
@@ -329,6 +340,7 @@ class ScopeClient : public CefClient,
   CefRefPtr<CefContextMenuHandler> GetContextMenuHandler() override { return this; }
   CefRefPtr<CefFindHandler> GetFindHandler() override { return this; }
   CefRefPtr<CefDownloadHandler> GetDownloadHandler() override { return this; }
+  CefRefPtr<CefJSDialogHandler> GetJSDialogHandler() override { return this; }
 
   // --- CefClient ---
 
@@ -779,6 +791,60 @@ class ScopeClient : public CefClient,
                        callback:callback];
   }
 
+  // --- CefJSDialogHandler ---
+
+  /// 頁面彈出 `alert`／`confirm`／`prompt`。
+  ///
+  /// **回 true（自己畫）而不是 false（用 CEF 預設）**，理由有三個，都不是風格問題：
+  ///
+  /// 1. 預設實作由 CEF 自己 `runModal`，它會**卡住主執行緒**直到使用者按下按鈕。
+  ///    而休眠掃描、心跳、逾時全部在主執行緒上 —— 一個沒人理會的 `alert`
+  ///    （廣告、無限迴圈）會令整個 app 停住，而不是只停住那一個分頁。
+  /// 2. 預設實作**不會通知我們任何事**：沒有「開了」也沒有「關了」。
+  ///    而「有 modal 開著」正是休眠的守衛之一，而 `CloseBrowser` 遇上 modal
+  ///    會靜靜地不完成 —— 於是那個分頁永遠不會休眠，每 30 秒重試一次。
+  /// 3. 自己要畫，才有辦法在診斷裡「按掉它」。預設對話盒在 CEF 的進程裡，
+  ///    我們連它的 NSWindow 都拿不到。
+  ///
+  /// modeless 而不是 modal：sheet 掛在視窗上，主執行緒照樣跑。代價是
+  /// 分頁的 JS 仍然被阻塞（那是 `alert()` 的語義，不是我們的選擇）。
+  bool OnJSDialog(CefRefPtr<CefBrowser> browser,
+                  const CefString &origin_url,
+                  JSDialogType dialog_type,
+                  const CefString &message_text,
+                  const CefString &default_prompt_text,
+                  CefRefPtr<CefJSDialogCallback> callback,
+                  bool &suppress_message) override {
+    CEF_REQUIRE_UI_THREAD();
+    suppress_message = false;
+    [view_ cefShowJSDialogOfType:(NSInteger)dialog_type
+                         message:NSStringFromCef(message_text)
+                     defaultText:NSStringFromCef(default_prompt_text)
+                        callback:callback];
+    return true;
+  }
+
+  /// `onbeforeunload`（使用者關分頁／離開有未提交內容的頁）。
+  ///
+  /// **維持 CEF 預設**（回 false）。理由：休眠走 `CloseBrowser(true)`
+  /// （force_close），這條路徑根本不會被觸發；而關分頁時那一問是使用者
+  /// 真的要做決定的事，交給系統的對話盒處理最穩。它走不到我們這裡，
+  /// 所以它不是休眠守衛的一部分。
+  bool OnBeforeUnloadDialog(CefRefPtr<CefBrowser> browser,
+                            const CefString &message_text,
+                            bool is_reload,
+                            CefRefPtr<CefJSDialogCallback> callback) override {
+    CEF_REQUIRE_UI_THREAD();
+    return false;
+  }
+
+  void OnResetDialogState(CefRefPtr<CefBrowser> browser) override {
+    CEF_REQUIRE_UI_THREAD();
+    // 導航會取消任何 pending 的對話盒。不接手 callback 的話，頁面會永遠
+    // 等一個不會來的答案（`alert()` 之後的程式碼永不執行）。
+    [view_ cefResetJSDialogState];
+  }
+
   // 由 view 讀取。CEF 的文件要求關閉之後清空所有引用，見 OnBeforeClose。
   CefRefPtr<CefBrowser> browser_;
 
@@ -818,6 +884,18 @@ class ScopeClient : public CefClient,
   /// 診斷查詢的回程：`console.log('SCOPE:<token>:<payload>')`。
   NSInteger _probeToken;
   NSMutableDictionary<NSNumber *, void (^)(NSString *)> *_probeCallbacks;
+
+  /// 正開著的 JS 對話盒（M3 C5）。
+  ///
+  /// 為甚麼要自己保管這個 callback：CEF 的預設對話盒是它自己畫的，畫完、
+  /// 使用者按了之後 callback 由它呼叫 —— 我們**收不到任何通知**。
+  /// 而「有沒有一個 modal 開著」正是休眠最關鍵的守衛之一（`CloseBrowser`
+  /// 遇上 modal 會卡住）。自己畫才有明確的「開了」與「關了」兩個時刻。
+  CefRefPtr<CefJSDialogCallback> _jsDialogCallback;
+  NSWindow *_jsDialogSheet;
+  BOOL _jsDialogOpen;
+  /// 這個 browser 出現過幾次對話盒（單調遞增，診斷用）。
+  NSInteger _jsDialogCount;
 }
 
 - (instancetype)initWithFrame:(NSRect)frameRect {
@@ -830,6 +908,7 @@ class ScopeClient : public CefClient,
     self.wantsLayer = YES;
     self.autoresizesSubviews = YES;
     _probeCallbacks = [NSMutableDictionary dictionary];
+    _jsDialogCount = 0;
   }
   return self;
 }
@@ -878,6 +957,29 @@ class ScopeClient : public CefClient,
 - (BOOL)canGoForward {
   CefRefPtr<CefBrowser> browser = [self browser];
   return browser != nullptr && browser->CanGoForward();
+}
+
+- (BOOL)hasVisibleNavigationEntry {
+  CefRefPtr<CefBrowser> browser = [self browser];
+  if (browser == nullptr) {
+    return NO;
+  }
+  return browser->GetHost()->GetVisibleNavigationEntry() != nullptr;
+}
+
+- (BOOL)hasPostDataNavigation {
+  CefRefPtr<CefBrowser> browser = [self browser];
+  if (browser == nullptr) {
+    return NO;
+  }
+  // 只有 UI 執行緒可以問（文件明言）。`GetVisibleNavigationEntry` 可能是
+  // null（about:blank、剛導航、browser 剛建立），那種情況回 NO —— 未知
+  // 由 Swift 那一層決定要當成甚麼，這一層只講「有／沒有」。
+  CefRefPtr<CefNavigationEntry> entry = browser->GetHost()->GetVisibleNavigationEntry();
+  if (entry == nullptr) {
+    return NO;
+  }
+  return entry->HasPostData() ? YES : NO;
 }
 
 - (CefRefPtr<CefBrowser>)browser {
@@ -1287,6 +1389,9 @@ class ScopeClient : public CefClient,
 
 - (void)cefDidCloseBrowser {
   SCOPETRACE("cefDidCloseBrowser");
+  // 有對話盒開著就一併收掉：browser 已經不在了，那個 sheet 按下去之後
+  // 會對一個已釋放的 browser 執行 callback。
+  [self cefResetJSDialogState];
   // ARC：整個方法期間保住 self，否則 delegate 回呼裡放手最後一個引用時，
   // 會在執行中的方法裡把自己 dealloc 掉。
   ScopeBrowserView *keepAlive = self;
@@ -1374,6 +1479,130 @@ class ScopeClient : public CefClient,
     return NO;
   }
   return [self.delegate scopeBrowser:self openURLInNewTab:url foreground:foreground];
+}
+
+// MARK: - JS 對話盒（M3 C5）
+
+- (BOOL)hasOpenJSDialog {
+  return _jsDialogOpen;
+}
+
+- (NSInteger)jsDialogCount {
+  return _jsDialogCount;
+}
+
+- (void)cefShowJSDialogOfType:(NSInteger)type
+                      message:(NSString *)message
+                  defaultText:(NSString *)defaultText
+                     callback:(CefRefPtr<CefJSDialogCallback>)callback {
+  if (callback == nullptr) {
+    return;
+  }
+  ++_jsDialogCount;
+
+  // 已經有一個開著（同一個 browser 的 JS 已被阻塞，正常不會發生）：
+  // 直接當「使用者按了取消」，不要把第二個 sheet 疊上去 —— 疊上去之後
+  // `dismissOpenJSDialog` 只收得走最上面那一個，而下層那個會永遠留在畫面。
+  if (_jsDialogOpen) {
+    SCOPETRACE("JS 對話盒：已經有一個開著，直接回取消");
+    callback->Continue(false, CefString(""));
+    return;
+  }
+
+  NSWindow *window = self.window;
+  if (window == nil) {
+    // 沒有視窗就畫不出來。**不可以靜靜地不回應** —— 那會令頁面的 JS
+    // 永遠停在 alert() 那一行，而症狀只是「這一頁不會動」。
+    SCOPETRACE("JS 對話盒：沒有視窗可以掛 sheet，直接回取消");
+    callback->Continue(false, CefString(""));
+    return;
+  }
+
+  _jsDialogCallback = callback;
+  _jsDialogOpen = YES;
+
+  NSAlert *alert = [[NSAlert alloc] init];
+  alert.alertStyle = NSAlertStyleInformational;
+  alert.messageText = message.length > 0 ? message : @"這個頁面顯示了一個對話盒";
+
+  NSTextField *input = nil;
+  switch (type) {
+    case JSDIALOGTYPE_CONFIRM:
+      alert.informativeText = @"頁面正在等你按「確定」或「取消」。";
+      [alert addButtonWithTitle:@"確定"];
+      [alert addButtonWithTitle:@"取消"];
+      break;
+    case JSDIALOGTYPE_PROMPT:
+      alert.informativeText = @"頁面正在等你輸入。";
+      [alert addButtonWithTitle:@"確定"];
+      [alert addButtonWithTitle:@"取消"];
+      input = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 260, 24)];
+      input.stringValue = defaultText ?: @"";
+      alert.accessoryView = input;
+      break;
+    default:
+      alert.informativeText = @"頁面正在等你按「好」。";
+      [alert addButtonWithTitle:@"好"];
+      break;
+  }
+
+  __weak ScopeBrowserView *weakSelf = self;
+  [alert beginSheetModalForWindow:window completionHandler:^(NSModalResponse response) {
+    ScopeBrowserView *strongSelf = weakSelf;
+    if (strongSelf == nil) {
+      return;
+    }
+    [strongSelf cefFinishJSDialogWithSuccess:(response == NSAlertFirstButtonReturn)
+                                       input:input.stringValue ?: @""];
+  }];
+  _jsDialogSheet = alert.window;
+  SCOPETRACE("JS 對話盒：開啟 type=%ld 訊息長度=%lu", (long)type,
+             (unsigned long)message.length);
+}
+
+/// 由 completion handler 呼叫 —— **唯一**會執行 `CefJSDialogCallback` 的地方。
+///
+/// 為甚麼只留在這裡：`dismissOpenJSDialog` 是「按第一個按鈕」，它走
+/// `endSheet`，而 `endSheet` 會令 completion handler 跑。若兩邊都執行
+/// callback，CEF 會收到兩次 `Continue`（第二次是 undefined behaviour）。
+- (void)cefFinishJSDialogWithSuccess:(BOOL)success input:(NSString *)input {
+  if (!_jsDialogOpen) {
+    return;
+  }
+  _jsDialogOpen = NO;
+  _jsDialogSheet = nil;
+  CefRefPtr<CefJSDialogCallback> callback = _jsDialogCallback;
+  _jsDialogCallback = nullptr;
+  if (callback == nullptr) {
+    return;
+  }
+  const std::string text = (input ?: @"").UTF8String ?: "";
+  SCOPETRACE("JS 對話盒：關閉 success=%d 輸入長度=%zu", success ? 1 : 0, text.size());
+  callback->Continue(success ? true : false, CefString(text));
+}
+
+- (void)cefResetJSDialogState {
+  if (!_jsDialogOpen) {
+    return;
+  }
+  // 導航把對話盒取消了。callback 由 CEF 丟棄，所以**不**執行它；
+  // 先把狀態清掉，completion handler 之後跑進來就會見到 `_jsDialogOpen == NO`。
+  SCOPETRACE("JS 對話盒：導航取消了它");
+  _jsDialogCallback = nullptr;
+  _jsDialogOpen = NO;
+  NSWindow *sheet = _jsDialogSheet;
+  _jsDialogSheet = nil;
+  if (sheet != nil) {
+    [sheet.sheetParent endSheet:sheet returnCode:NSModalResponseCancel];
+  }
+}
+
+- (void)dismissOpenJSDialog {
+  NSWindow *sheet = _jsDialogSheet;
+  if (sheet == nil || sheet.sheetParent == nil) {
+    return;
+  }
+  [sheet.sheetParent endSheet:sheet returnCode:NSModalResponseOK];
 }
 
 // MARK: - 診斷

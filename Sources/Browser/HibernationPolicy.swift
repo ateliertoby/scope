@@ -86,12 +86,25 @@ public struct GuardState: Sendable, Equatable {
         firstBlocker == nil
     }
 
-    /// 第一個攔下來的守衛（依 `HibernationGuard` 的宣告次序）。
-    /// `nil` = 七個都明確安全。
+    /// 第一個攔下來的守衛。`nil` = 七個都明確安全。
+    ///
+    /// **兩輪：先找「明確不安全」，再找「未知」。** 兩輪各自依
+    /// `HibernationGuard` 的宣告次序，所以結果仍然是固定的。
+    ///
+    /// 為甚麼不直接用宣告次序一輪掃完（C5 之前是那樣）：有些守衛答不出來
+    /// 是**因為**另一個守衛的狀態。最明顯的一例是 JS 對話盒 —— `alert()`
+    /// 會阻塞 renderer，於是「有沒有影片在播」與「有沒有未提交表單」兩條
+    /// 都逾時變成未知，而它們排在 `jsDialog` 之前。一輪掃完的話，log 會寫
+    /// 「未知：playingMedia」，而真正的原因是「有一個 alert 開著」——
+    /// 那會令查問題的人去看錯的地方。
+    ///
+    /// 決策不受影響（未知與不安全都是不休眠），只有「理由」變準。
     public var firstBlocker: (HibernationGuard, GuardVerdict)? {
-        for guardName in HibernationGuard.allCases {
-            let verdict = verdict(for: guardName)
-            if verdict != .safe { return (guardName, verdict) }
+        for guardName in HibernationGuard.allCases where verdict(for: guardName) == .unsafe {
+            return (guardName, .unsafe)
+        }
+        for guardName in HibernationGuard.allCases where verdict(for: guardName) == .unknown {
+            return (guardName, .unknown)
         }
         return nil
     }

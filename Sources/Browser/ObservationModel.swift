@@ -13,6 +13,13 @@ public enum MeasurementState: String, Sendable, Equatable {
     case ok
     /// 曾經有 pid，但現在一個都不在了（renderer 被換掉或死了）。
     case stale
+    /// 這個分頁休眠了 —— **沒有 renderer 是預期之內**，不是故障。
+    ///
+    /// 為甚麼一定要有第四態：休眠之後 browser 被關掉、pid 歸零，用 `pending`
+    /// 表示會令面板寫「等待」（握手未完成），用 `stale` 會寫「已停止」
+    /// （renderer 死了）。兩者都是**故障**的語義，而休眠是正常狀態 ——
+    /// 混在一起之後，查泄漏時會見到一堆假故障，而那些假故障會蓋住真的。
+    case hibernated
 }
 
 /// 一個進程在某一刻的資源用量。
@@ -38,11 +45,16 @@ public struct TabIdentity: Sendable, Equatable {
     public let id: UUID
     public let browserID: Int
     public let title: String
+    /// 這個分頁現在沒有引擎（休眠中／啟動時未載入）。
+    /// 由殼層明確標記，**不由歸因層猜** —— 「browserID == 0」也可以是
+    /// 「握手未完成」，兩者要分得開。
+    public let isHibernated: Bool
 
-    public init(id: UUID, browserID: Int, title: String) {
+    public init(id: UUID, browserID: Int, title: String, isHibernated: Bool = false) {
         self.id = id
         self.browserID = browserID
         self.title = title
+        self.isHibernated = isHibernated
     }
 }
 
@@ -142,7 +154,11 @@ public enum ResourceAttribution {
             let alive = declared.filter { byPID[$0] != nil }
 
             let state: MeasurementState
-            if declared.isEmpty {
+            if tab.isHibernated {
+                // 休眠：沒有進程是**正確答案**。這一個分支要放在最前面，
+                // 否則下面的 `previouslyMapped` 會把它判成 `stale`。
+                state = .hibernated
+            } else if declared.isEmpty {
                 // 「從來沒有」與「曾經有、之後消失」一定要分開：
                 // 前者是握手未完成（等就好），後者是 renderer 死了（要處理）。
                 // 映射表中的 pid 會被定期清掉，所以不能只靠「有沒有 pid」判斷。
