@@ -28,6 +28,10 @@ export SCOPE_SESSION_OFF=1
 if [ "${SCOPE_SOAK_HIB:-0}" = "1" ]; then
   export SCOPE_HIB_OFF=0
   export SCOPE_HIB_AFTER="${SCOPE_HIB_AFTER:-60}"
+  # 休眠會寫快照 PNG。soak 是量測，不應該把九張圖留在使用者的
+  # Application Support 裡（那些圖沒有人會看，而且會令下一次啟動的
+  # 「快照清理」多一件事要做）。
+  export SCOPE_HIB_DIR="${SCOPE_HIB_DIR:-/tmp/scope-soak/snapshots}"
 else
   export SCOPE_HIB_OFF=1
 fi

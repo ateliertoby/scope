@@ -171,6 +171,20 @@ private final class SoakRun {
     private var lastHelperCount = 0
     private var lastMainFootprint: UInt64 = 0
 
+    /// 這次 soak 有沒有開休眠（`SCOPE_SOAK_HIB=1`）。
+    ///
+    /// 開了之後**三件事都不一樣**：footprint 會大幅震盪（九個分頁醒著與
+    /// 睡著相差一整個 renderer 農場）、「網站載入 10/10」只在開始那一刻
+    /// 有意義、而「記憶體有沒有泄漏」要用峰值對比早期窗口的最高一格，
+    /// 而不是用最後一格。三件都寫在 `sample()` 與 `finish()` 裡。
+    private let hibernationMode: Bool
+    /// 早期窗口內的最高一格（休眠模式的基線）。
+    private var baselineWindowMax: UInt64 = 0
+    /// 取過幾次「前台不是引擎」的樣本（休眠誤判的第一條獨立證據）。
+    private var activeNotEngineSamples = 0
+    /// 連續幾次見到「前台不是引擎」。
+    private var activeNotEngineStreak = 0
+
     private var crashReportsBefore = 0
     private var openStartedAt = Date()
     private var baselineElapsed: Double = 0
@@ -190,6 +204,7 @@ private final class SoakRun {
         self.cycle = environment["SCOPE_SOAK_CYCLE"].flatMap(Double.init) ?? 25
         self.sampleInterval = environment["SCOPE_SOAK_SAMPLE"].flatMap(Double.init) ?? 15
         self.loadTimeout = environment["SCOPE_SOAK_TIMEOUT"].flatMap(Double.init) ?? 90
+        self.hibernationMode = environment["SCOPE_SOAK_HIB"] == "1"
     }
 
     // MARK: 入口
@@ -209,6 +224,11 @@ private final class SoakRun {
             // 這一行看似多餘，但一份沒有寫明條件的 soak 報告，兩天後
             // 完全無法與另一份比較 —— 而 C5 的全部結論都建立在可比性上。
             "觀測層：\(environment["SCOPE_OBS_OFF"] != nil ? "關（SCOPE_OBS_OFF=1）" : "開")",
+            "休眠：" + (hibernationMode
+                       ? "開（SCOPE_SOAK_HIB=1，門檻 "
+                         + String(format: "%.0fs", environment["SCOPE_HIB_AFTER"].flatMap(Double.init) ?? 60)
+                         + "）"
+                       : "關（SCOPE_HIB_OFF=1）"),
             "",
         ])
 
@@ -423,6 +443,38 @@ private final class SoakRun {
             baselineElapsed = elapsed
         }
 
+        // 休眠模式：同一個早期窗口，但取**最高**一格。
+        //
+        // 為甚麼不是單一格：開了休眠之後 footprint 每幾十秒就大幅震盪
+        // （九個分頁睡著 → 醒一個 → 再睡回去），隨手取一格得到的是「剛好
+        // 那一刻有幾個 renderer」。峰值對比的對象也必須是同類的「最多
+        // renderer」狀態，即早期窗口內的最高一格。
+        if hibernationMode, elapsed <= min(300, minutes * 60 / 6) {
+            if footprint > baselineWindowMax {
+                baselineWindowMax = footprint
+                baselineElapsed = elapsed
+            }
+        }
+
+        let hibernated = controller.debugHibernatedCount
+        let engines = controller.debugRealSurfaceCount
+        // 「前台不是引擎」：休眠誤判的第一條獨立證據。
+        //
+        // **要排除正在還原那一刻。** 還原的第一幀是 snapshot 那一層，那時
+        // 前台分頁「不是引擎」是**正確**的（C4 的設計就是這樣），而一次還原
+        // 只要 40–200ms。所以：正在飛的就跳過，而且要連續兩次取樣都見到
+        // 才算一次 —— 一次 15 秒的取樣剛好撞進兩次還原的中間，機率極低。
+        if hibernationMode {
+            let active = controller.debugTabs.first(where: \.isActive)
+            let waking = active.map { controller.debugPendingWakeIDs.contains($0.id) } ?? false
+            if !waking, controller.debugActiveCEFSurface?.isBrowserCreated != true {
+                activeNotEngineStreak += 1
+                if activeNotEngineStreak >= 2 { activeNotEngineSamples += 1 }
+            } else {
+                activeNotEngineStreak = 0
+            }
+        }
+
         // `wall` 太短就不要算百分比：結束取樣與上一個樣本可能只差 20ms，
         // 除以極小的分母會得出「124% CPU」這種看起來像 bug 的數字（實測見過）。
         let cpuPercent = wall > 0.5 ? Double(cpuDelta) / 1e9 / wall * 100 : 0
@@ -435,6 +487,9 @@ private final class SoakRun {
         // 而 `%@` 的寬度修飾在不同平台上行為不一致。直接插值最穩。
         let line = "t=" + String(format: "%5.0fs", elapsed)
             + " 分頁=\(String(format: "%2d", controller.tabCount))"
+            + (hibernationMode
+               ? " 休眠=\(String(format: "%2d", hibernated)) 引擎=\(String(format: "%2d", engines))"
+               : "")
             + " renderer=\(String(format: "%2d", renderers))"
             + " helper=\(String(format: "%2d", processes.count))"
             + " 總mem=\(formatBytes(footprint))"
@@ -483,12 +538,31 @@ private final class SoakRun {
         let loadedSites = siteStatus.filter(\.loaded).count
 
         let growth: Double
-        if baselineFootprint > 0 {
+        if hibernationMode {
+            // 休眠模式：峰值對早期窗口最高一格。最後一格是「剛好幾個
+            // renderer 醒著」，它與「有沒有泄漏」無關（見 `sample()`）。
+            growth = baselineWindowMax > 0
+                ? (Double(peakFootprint) - Double(baselineWindowMax))
+                    / Double(baselineWindowMax) * 100
+                : 0
+        } else if baselineFootprint > 0 {
             growth = (Double(lastFootprint) - Double(baselineFootprint))
                 / Double(baselineFootprint) * 100
         } else {
             growth = 0
         }
+
+        let hib = controller?.debugHibernationStats
+        let wake = controller?.debugWakeOutcomes
+        let activeHibernations = controller?.debugActiveHibernationCount ?? 0
+        let dormantTabs = controller?.debugHibernatedStates ?? []
+        let tabs = controller?.debugTabs ?? []
+        // 「分頁仍然在原本的網址」：休眠不會改網址，醒來會重新導航到同一個。
+        // 任何一個分頁跑去了 about:blank，就是「使用者失去了那一頁」。
+        let strayURLs = tabs.filter { tab in
+            tab.url.isEmpty || tab.url == "about:blank"
+        }.count
+        let missingSnapshots = dormantTabs.filter { $0.snapshot == nil }.count
 
         var lines = [
             "",
@@ -500,7 +574,7 @@ private final class SoakRun {
             "記憶體 起始 \(formatBytes(firstFootprint)) → 結束 \(formatBytes(lastFootprint))"
                 + "（峰值 \(formatBytes(peakFootprint))，"
                 + String(format: "%.0fs 基線 ", baselineElapsed)
-                + "\(formatBytes(baselineFootprint))"
+                + (hibernationMode ? "\(formatBytes(baselineWindowMax))" : "\(formatBytes(baselineFootprint))")
                 + String(format: "，變化 %+.1f%%）", growth),
             "主進程 footprint \(formatBytes(lastMainFootprint))",
             "renderer 非正常結束 \(terminations) 次",
@@ -508,6 +582,18 @@ private final class SoakRun {
             "新 crash report \(newCrashes) 份",
             "網站載入 \(loadedSites)/\(siteStatus.count)",
         ]
+
+        if hibernationMode, let hib, let wake {
+            lines.append("休眠 掃描 \(hib.scans) 次、休眠 \(hib.hibernated) 次、失敗 \(hib.failed) 次、"
+                         + "無回應 \(hib.unresponsive) 次、同時最多 \(hib.maxConcurrent) 個")
+            lines.append("還原 成功 \(wake.shown) 次、放手 \(wake.abandoned) 次"
+                         + (wake.lastReason.map { "（最後原因：\($0)）" } ?? ""))
+            lines.append("結束時 休眠 \(controller?.debugHibernatedCount ?? 0) 個、"
+                         + "引擎 \(controller?.debugRealSurfaceCount ?? 0) 個")
+            lines.append("前台分頁被休眠 \(activeHibernations) 次；"
+                         + "取樣見到「前台不是引擎」\(activeNotEngineSamples) 次")
+            lines.append("網址跑掉的分頁 \(strayURLs) 個；休眠分頁冇快照 \(missingSnapshots) 個")
+        }
 
         // CPU 分佈。這一段是 C5 的「觀測層有沒有拖慢」的證據來源：
         // 同一個 soak、同一個網站清單，只差 `SCOPE_OBS_OFF` 一個開關。
@@ -567,6 +653,34 @@ private final class SoakRun {
         }
         if loadedSites < 7 {
             failures.append("只有 \(loadedSites)/10 個網站載入成功")
+        }
+
+        // 休眠模式的四條。**第一條是空集合對照**：如果整場 soak 一次休眠
+        // 都沒有發生，「誤休眠 0 次」就只是「什麼都沒有發生」，而兩者在
+        // 一個只看後者的斷言裡長得一模一樣（C6 的第 5 條發現）。
+        if hibernationMode {
+            if (hib?.hibernated ?? 0) < 10 {
+                failures.append("休眠循環沒有真的發生（\(hib?.hibernated ?? 0) 次，期望 ≥ 10）")
+            }
+            if activeHibernations > 0 {
+                failures.append("前台分頁被休眠 \(activeHibernations) 次")
+            }
+            if activeNotEngineSamples > 0 {
+                failures.append("取樣見到「前台不是引擎」\(activeNotEngineSamples) 次")
+            }
+            if (wake?.abandoned ?? 0) > 0 {
+                failures.append("還原放手 \(wake?.abandoned ?? 0) 次"
+                                + (wake?.lastReason.map { "（\($0)）" } ?? ""))
+            }
+            if strayURLs > 0 {
+                failures.append("\(strayURLs) 個分頁跑去了空白頁")
+            }
+            if missingSnapshots > 0 {
+                failures.append("\(missingSnapshots) 個休眠分頁冇快照")
+            }
+            if controller?.debugActiveCEFSurface?.isBrowserCreated != true {
+                failures.append("結束時前台分頁不是引擎")
+            }
         }
 
         lines.append("")

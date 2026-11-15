@@ -252,7 +252,7 @@ echo "休眠診斷：work=$WORK port1=$PORT1 port2=$PORT2"
 
 EXPECT_guards=18
 EXPECT_budget=21
-EXPECT_wake=109
+EXPECT_wake=111
 EXPECT_guards2=38
 
 stage_label() {

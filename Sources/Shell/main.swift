@@ -108,6 +108,9 @@ func boot() {
     // 診斷用：SCOPE_HIB_TEST=guards|budget|all —— M3 C3：休眠動作。
     HibernationDiagnostics.scheduleIfRequested()
 
+    // 診斷用：SCOPE_G5_TEST=1 —— M3 C8：G5 的量測（十個真站、九個休眠、三相位）。
+    G5Diagnostics.scheduleIfRequested()
+
     // 診斷用：SCOPE_PIDMAP_AFTER=N —— 印出「分頁 → renderer pid」對應表。
     // 沒有它，對照 Chrome 時只能靠記憶體大小猜哪個 pid 是哪個站。
     PidMapDiagnostics.scheduleIfRequested()

@@ -90,6 +90,23 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     /// 會飽和 —— 診斷要問「這一次有沒有新的」，一定要用這個單調遞增的數字。
     private(set) var wakeTraceTotal = 0
 
+    /// 還原的**結果**，成功與放手分開算（C8 的 soak 要報「還原放手 0 次」）。
+    ///
+    /// 為甚麼不直接用 `wakeTraceTotal`：那是「完成」的次數，兩種結果都算。
+    /// 一個「三次還原全部放手」的 soak 與「三次全部成功」在它眼中一模一樣，
+    /// 而前者正是「休眠吃掉了使用者的東西」那個最壞情況。
+    private(set) var wakeShownCount = 0
+    private(set) var wakeAbandonedCount = 0
+    private(set) var lastWakeAbandonReason: String?
+
+    /// 前台分頁被休眠幾次。
+    ///
+    /// 政策第一條是「在前台永不休眠」，所以產品裡這一格**永遠是 0**。它存在
+    /// 的理由正是不相信那一條：soak 要一個獨立於政策的計數，如果哪天
+    /// `isActive` 判斷錯了（例如切換中的一瞬間），這一格會動。同一個事實也
+    /// 由 soak 每 15 秒取樣一次「前台是不是引擎」交叉驗證。
+    private(set) var activeHibernationCount = 0
+
     private struct PendingWake {
         var trace: WakeTrace
         var surface: (any ContentSurface)?
@@ -1846,8 +1863,11 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
 
         switch outcome {
         case .shown:
+            wakeShownCount += 1
             wake.trace.record(.engineShown, at: Date())
         case .abandoned(let why):
+            wakeAbandonedCount += 1
+            lastWakeAbandonReason = why
             wake.trace.record(.abandoned, at: Date(), note: why)
         }
 
@@ -2248,6 +2268,14 @@ extension BrowserWindowController: HibernationWorker {
         }
 
         let started = Date()
+
+        // 前台分頁永遠不應該走到這裡。不 assert（那會令一個已經很壞的情況
+        // 變成 crash），但一定要留下證據 —— 這個計數是 soak 的斷言對象。
+        if store.activeID == id {
+            activeHibernationCount += 1
+            NSLog("[scope] 休眠：**前台**分頁 %@ 被休眠（政策第一條應該攔住）",
+                  String(id.uuidString.prefix(8)))
+        }
         // 取走（不是複製）：這張圖只會用一次，留在 map 裡就會令「休眠分頁的
         // 額外記憶體」這條預算計漏。
         let frame = frames.take(for: id)
@@ -2426,6 +2454,8 @@ extension BrowserWindowController {
     /// 容器裡掛著幾個 view。休眠分頁的舊 view 應該已經拆掉（`container.sync`），
     /// 所以「2 個休眠 + 1 個前景」應該只有 1 個。
     var debugInstalledViewCount: Int { container.installedCount }
+    /// 容器實際掛著幾個 view（含 `installed`／`overlays` 都不再引用的孤兒）。
+    var debugContainerSubviewCount: Int { container.subviewCount }
 
     var debugHibernationStats: (scans: Int, hibernated: Int, failed: Int,
                                unresponsive: Int, maxConcurrent: Int,
@@ -2523,6 +2553,28 @@ extension BrowserWindowController {
     var debugLastWakeTrace: WakeTrace? { wakeTraces.last }
     var debugWakeTraceTotal: Int { wakeTraceTotal }
     var debugPendingWakeCount: Int { pendingWakes.count }
+
+    /// 還原的結果（C8 的 soak 判「還原放手 0 次」）。
+    var debugWakeOutcomes: (shown: Int, abandoned: Int, lastReason: String?) {
+        (wakeShownCount, wakeAbandonedCount, lastWakeAbandonReason)
+    }
+
+    /// 前台分頁被休眠的次數（產品永遠是 0）。
+    var debugActiveHibernationCount: Int { activeHibernationCount }
+
+    /// 每一個休眠分頁的狀態。G5 與 soak 用它驗三件事：網址仍然在、快照還在、
+    /// 捲動位置有被記下來（`nil` 與 0 不同）。
+    var debugHibernatedStates: [(id: UUID, url: String, title: String,
+                                 snapshot: String?, scrollY: Double?)] {
+        store.tabs.compactMap { tab in
+            guard let state = tab.hibernated else { return nil }
+            return (id: tab.id, url: state.url.absoluteString, title: state.title,
+                    snapshot: state.snapshotName, scrollY: state.scrollY)
+        }
+    }
+
+    /// 快照目錄（G5 要加總磁碟上的 PNG）。
+    var debugSnapshotDirectory: URL { snapshots.directory }
 
     /// 診斷用：正在飛的那一次還原的時序（未終結）。驗「同一輪 runloop 之內
     /// 只有 snapshot 那一幀」靠它。

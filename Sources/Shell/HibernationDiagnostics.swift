@@ -61,6 +61,18 @@ enum HibernationDiagnostics {
     private static var heartbeat: Heartbeat?
     /// 10 次還原的「可互動」毫秒數（C4）。
     private static var wakeSamples: [Double] = []
+    /// 10 次還原之前的主進程 footprint 與容器 subview 數（C8 加的）。
+    ///
+    /// 為甚麼要量這兩個：C8 的 30 分鐘 soak 見到主進程由 139.7MB 升到
+    /// 838.4MB，而 soak 的判定（峰值對基線）**照樣 PASS** —— 因為峰值在
+    /// 開頭，之後的增長被「還沒有休眠」的高基線蓋住。10 次還原就足以
+    /// 分辨「每次還原漏幾多」：真兇是每次還原之後 snapshot 那一層沒有被
+    /// 拆走，連同它解碼了的圖（14MB）。
+    /// 還原循環幾次。預設 10（回歸固定用它）；`SCOPE_WAKE_CYCLES` 可以加大，
+    /// 用來分辨「線性增長（漏）」與「遞減（配置器沒有還給 OS）」。
+    private static var wakeCycles = 10
+    private static var wakeFootprintBefore: UInt64 = 0
+    private static var wakeSubviewsBefore = 0
 
     static func scheduleIfRequested() {
         guard let value = ProcessInfo.processInfo.environment["SCOPE_HIB_TEST"] else { return }
@@ -79,6 +91,12 @@ enum HibernationDiagnostics {
         }
         let delay = ProcessInfo.processInfo.environment["SCOPE_HIB_TEST_AFTER"]
             .flatMap(Double.init) ?? 2.5
+        // `SCOPE_WAKE_CYCLES`：還原循環幾次。回歸固定 10；加大用來分辨
+        // 「線性增長（漏）」與「遞減（配置器沒有還給 OS）」。
+        if let cycles = ProcessInfo.processInfo.environment["SCOPE_WAKE_CYCLES"]
+            .flatMap(Int.init), cycles > 0 {
+            wakeCycles = cycles
+        }
         print("== M3 休眠診斷：\(mode.rawValue)（\(mode.label)）==")
         Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { _ in
             MainActor.assumeIsolated { start() }
@@ -585,7 +603,18 @@ enum HibernationDiagnostics {
 
     private static func wakeIteration(_ n: Int, tallID: UUID, done: @escaping () -> Void) {
         guard let c = controller else { return done() }
-        guard n <= 10 else { return reportWake(done: done) }
+        guard n <= wakeCycles else { return reportWake(done: done) }
+
+        // 基準放在**第二個還原之前**（＝第一個還原完成之後）。
+        //
+        // 為甚麼不是第一個之前：第一個還原會把長頁的引擎建起來（還要建它
+        // 的 compositor 與 frame 樹），那一段是**一次過**的成本 —— 實測
+        // +125MB，而第二至第三十次之後總共只再多 3.6MB。放在第一個之前，
+        // 這一條斷言量的就是「開引擎幾多錢」，而不是「每次還原漏幾多」。
+        if n == 2 {
+            wakeFootprintBefore = ProcessSampler.ownFootprint().footprint
+            wakeSubviewsBefore = c.debugContainerSubviewCount
+        }
 
         // 開始之前不可以有別的還原在飛：否則 overlay 那一層是別人的，
         // 「同一輪 runloop 已掛上」這一條會數到 2。
@@ -645,6 +674,11 @@ enum HibernationDiagnostics {
                     // 切回紅頁，令長頁再休眠一次，準備下一次樣本。
                     c.debugActivate(index: 1)
                     poll(timeout: 12, until: { c.debugDormantCount >= 1 }, then: { _ in
+                        let own = ProcessSampler.ownFootprint().footprint
+                        NSLog("[scope] 還原 #%d 之後：主進程 %.1fMB（較開始 %+.1fMB、每個 view %d）",
+                              n, Double(own) / 1_048_576,
+                              (Double(own) - Double(wakeFootprintBefore)) / 1_048_576,
+                              c.debugContainerSubviewCount)
                         wakeIteration(n + 1, tallID: tallID, done: done)
                     })
                 }
@@ -654,7 +688,30 @@ enum HibernationDiagnostics {
 
     private static func reportWake(done: @escaping () -> Void) {
         let samples = wakeSamples.sorted()
-        check(samples.count == 10, "還原：10 次樣本（現在 \(samples.count)）")
+        check(samples.count == wakeCycles, "還原：\(wakeCycles) 次樣本（現在 \(samples.count)）")
+
+        // 十次還原之後，主進程與容器有沒有留下東西。
+        //
+        // 門檻 40MB ＝ 每次 4MB。一次還原的正常成本是「一個引擎」（它在
+        // renderer 進程，不在主進程）與一層 overlay（幾 MB 的視圖）；而
+        // 一張解碼後的 snapshot 是 14MB。所以 4MB／次 足以分開
+        // 「正常」與「每次漏一張圖」。
+        if let c = controller {
+            let now = ProcessSampler.ownFootprint().footprint
+            let delta = Int64(now) - Int64(wakeFootprintBefore)
+            let measured = max(1, wakeCycles - 1)
+            let perWake = Double(delta) / Double(measured) / 1_048_576
+            print(String(format: "[hib] 還原 %d 次（量第 2 至第 %d 次）：主進程 %+.1fMB"
+                         + "（每次 %+.2fMB）、容器 view %d → %d",
+                         wakeCycles, wakeCycles, Double(delta) / 1_048_576, perWake,
+                         wakeSubviewsBefore, c.debugContainerSubviewCount))
+            check(delta < 40 * 1_048_576,
+                  String(format: "還原：第 2 至第 \(wakeCycles) 次之間主進程增加 < 40MB（實測 %+.1fMB）",
+                         Double(delta) / 1_048_576))
+            check(c.debugContainerSubviewCount <= wakeSubviewsBefore,
+                  "還原：容器沒有累積孤兒 view（\(wakeSubviewsBefore) → \(c.debugContainerSubviewCount)）")
+        }
+
         guard let first = samples.first, let last = samples.last, samples.count >= 5 else {
             return done()
         }

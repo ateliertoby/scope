@@ -88,10 +88,23 @@ final class ContentContainerView: NSView {
             view.frame = bounds
             view.isHidden = false
         } else if let removed = overlays.removeValue(forKey: id) {
-            if installed[id] === removed {
-                removed.removeFromSuperview()
-                installed[id] = nil
-            }
+            // **一定要拆離容器。**
+            //
+            // 之前只在 `installed[id] === removed` 才拆，理由是「不是
+            // `installed` 的那一個不是我們掛上去的，`sync` 會處理」。但
+            // `sync` 只看 `installed`，而還原期間 `installed[id]` 已經被
+            // `show` 換成**引擎** —— 於是那一層永遠留在容器裡：一個孤兒
+            // view，連同它解碼了的那張 14MB 圖。
+            //
+            // 實測（C8，`SCOPE_HIB_TEST=wake`）：十次還原之後主進程
+            // **+450.4MB**（每次 +45MB）、容器 view 1 → 21。30 分鐘的
+            // 休眠循環 soak 主進程由 139.7MB 升到 838.4MB，而 soak 的
+            // 判定（峰值對基線）照樣 PASS —— 它看不到這件事。
+            //
+            // 若 `installed` 記著的正是這一個，也要清掉，否則 `show` 會
+            // 以為它仍然掛著而不重新加。
+            if installed[id] === removed { installed[id] = nil }
+            removed.removeFromSuperview()
         }
     }
 
@@ -142,4 +155,12 @@ final class ContentContainerView: NSView {
 
     /// 診斷用：目前已掛載的 surface 數量。
     var installedCount: Int { installed.count }
+
+    /// 診斷用：容器**實際**掛著幾個 view。
+    ///
+    /// 與 `installedCount + overlayCount` 的分別就是「孤兒」：掛在容器裡、
+    /// 但 `installed` 與 `overlays` 都不再引用它的 view。C8 的 30 分鐘 soak
+    /// 靠主進程記憶體（30 分鐘 +700MB）發現了這個，這一格是把它變成
+    /// 一條斷言的工具 —— 記憶體漲了但沒有計數器，就只能猜。
+    var subviewCount: Int { subviews.count }
 }

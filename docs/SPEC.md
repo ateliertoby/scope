@@ -175,10 +175,43 @@ OSR 會令 web content 完全由我們合成。代價：
 
 ### 5.5 Tab 休眠
 
-- 觸發：背景 tab 超過 `N` 分鐘（預設 15），且冇 playing media、冇 form 未提交、冇 active download、冇 pinned。
-- 動作：截 snapshot PNG（儲存實際像素尺寸，Retina @2x）→ `CefBrowserHost::CloseBrowser(force)` → 記錄 `{url, title, scrollY, historyIndex, formState?}`。
-- 還原：顯示 snapshot → 重建 `CefBrowser` → 導航到記錄的 history index → 恢復 scroll（`window.scrollTo` via `ExecuteJavaScript`）。
-- 驗收（G5）：10 個 hibernated tab 額外記憶體 < 30MB；還原到可互動 < 300ms（本地快取）。
+- 觸發：背景 tab 超過 `N` 分鐘（預設 15），而且七個守衛全部**明確安全**：
+
+  | 守衛 | 條件 |
+  |---|---|
+  | `playingMedia` | 有 `<video>`／`<audio>` 在播（未靜音、未暫停、`readyState > 2`） |
+  | `unsubmittedForm` | 有使用者打過字而未提交的欄位。判斷用載入完成時裝上的 capture 階段 `input` 監聽，**不是**比 `defaultValue` —— 後者會把 React 預填的搜尋框（Google、YouTube）永遠當成「有未提交內容」 |
+  | `activeDownload` | 這個 tab 有未結束的下載 |
+  | `findBar` | find bar 開著而且有 query |
+  | `loading` | 仍在載入（含「叫了 `load()` 但第一個載入事件未到」—— 新 tab 的 renderer 起動要幾百毫秒，那段時間 `isLoading` 仍然是 false） |
+  | `postResultPage` | 當前 history entry 是 POST 的結果（`HasPostData()`） |
+  | `jsDialog` | 有 `alert`／`confirm` 開著（`CloseBrowser` 會卡住） |
+
+  - 守衛是**三態**（安全／不安全／未知），不是 `Bool`。未知與不安全在決策上等價（都不休眠），但理由分開記：「未知」是我們自己的問題（JS 逾時、狀態未收到），值得修；「不安全」是使用者的狀態，不該修。忘了問的守衛一律當未知 —— 白名單方向。
+  - 一次只休眠一個（D3），掃描 30 秒一次；同時在飛的上限是 1，回歸有斷言鎖住。
+  - `firstBlocker` 回報理由時分兩輪：先找「明確不安全」，再找「未知」。原因是有些守衛答不出來是**因為**另一個守衛的狀態（`alert()` 會阻塞 renderer，於是 media／form 兩條都逾時），一輪掃完會把 log 寫成「未知：playingMedia」，令人去看錯的地方。
+
+- 動作：**在離開前台那一刻**截 snapshot（`CGWindowListCreateImage` 截的是視窗；在休眠那一刻才截，會截到前台那一頁）→ 寫 PNG（上限 2400px 寬、3MB，超過降 @1x；最多留 40 張、7 天）→ `CefBrowserHost::CloseBrowser(force)` → 記錄 `{url, title, scrollY, snapshotName}`。
+  - 休眠中的 tab **只持有檔名，不持有解碼後的 bitmap**（D10）。一張 1180×760 @2x 解碼是 14MB，九張就是 126MB，而它們 99% 的時間沒有人看。
+  - 拿不到畫面時**照樣休眠**，用文字卡片（D2）。截不到圖不是「佔住一個 renderer」的理由。
+  - 記錄裡沒有 `historyIndex`、沒有 `formState`：前者 CEF 重建不了（見下），後者我們選擇不做（一個「幫你填回表單」的功能，錯一次比不填更糟）。
+
+- 還原：同一輪 runloop 先掛上 snapshot 那一層（避免白閃）→ 下一輪建引擎 → 載入 → 捲回上次的位置 → 收起那一層。
+  - 實測（本地快取頁，10 次）：可互動中位數 **43ms／最大 221ms**（M3 C4，暖機狀態）、
+    再測 **39ms／最大 74ms**（M3 C8，同一個台、同十次循環）；snapshot 第一幀在
+    同一輪 runloop 內可見。
+  - 捲動位置在「離開前台」與「休眠」兩個時機各讀一次；還原之後由**我們自己讀回** `window.scrollY` 記帳，不靠頁面的 scroll 事件（監聽器在載入後 50ms 才裝上，讀回的第一次 `scrollTo` 不會被它看到）。
+  - **history 不會重建**（CEF 沒有 API）：還原之後 `canGoBack == false`。這是結構性事實，已用斷言鎖住，不當 bug 修。
+
+- 驗收（G5）：10 個 hibernated tab 額外記憶體 < 30MB；還原到可互動 < 300ms（本地快取）。實測見 §8.6 第六次。
+
+- 已知限制（誠實列，不是待辦清單）：
+  - 跨來源 iframe 裡的播放器（YouTube 嵌入、Vimeo）對 `playingMedia` **不可見** —— 它問的是主 frame 的 DOM。
+  - WebAudio 播放不算 media（沒有 `<audio>` 元素）。
+  - `contenteditable` 只在有焦點時才算「未提交內容」。
+  - 只讀主 frame 的 `window.scrollY`：Gmail／Twitter 那種「內部容器自己捲」的頁面，位置會回到 0。
+  - 捲動的最後 300ms 之內按 ⌘Q，那段位置會失（頁面回報是 300ms 節流的）。
+  - `scroll_y` 的 0 分不出「在頂部」與「不知道」；`HibernatedState.scrollY` 的 `nil` 才代表不知道。
 
 ### 5.6 內容攔截（blocklist）
 
@@ -348,9 +381,14 @@ struct LongTaskSample {
 
 - 寫入：**合併式節流** 5 秒（第一次變更排一個五秒後的寫入，之後的變更只更新內容），另加 ⌘Q 的同步寫入。
   - 原本寫「每次變更 debounce」，M1.5 C4 改。理由：純 debounce 在連續操作（切分頁、打字半小時）之下永遠不會寫，crash 之後失去的是**整段**會話；合併式節流最壞每五秒寫一次，任何時候 crash 最多失去五秒。
+  - **捲動也算「變更」**（M3 C7 加）。原本只有分頁層面的變更（開關、切換、標題）才會排寫入，於是「在同一個分頁捲了半小時然後 crash」會失掉整段位置 —— 與回到頂部同一個感覺。捲動回報本身是 300ms 節流的，所以最多每 5 秒一次寫入。
 - 恢復策略：crash 與正常退出都恢復全部分頁。`clean_exit` 有記錄，但**未**用來改變行為 —— 它是日後「上次沒有正常結束，要恢復嗎？」提示的依據；存了而不用的欄位要在這裡說清楚，否則下一個人會以為它已經有效。
 - **只載入 active tab，其餘 hibernated**（`HibernatedSurface`，不建立 renderer）。實測：5 個分頁恢復之後只有 2 個 renderer（1 個真的 + 1 個 CEF 的 spare），切到一個休眠分頁之後變 3 個。
-- 資料庫：`~/Library/Application Support/Scope/Default/session.db`。schema v1：`schema_version`（版本）、`session_tabs`（position / url / title / is_active）、`session_meta`（clean_exit / saved_at）。
+- 資料庫：`~/Library/Application Support/Scope/Default/session.db`。**schema v2**（M3 C6）：`schema_version`（版本）、`session_tabs`（position / url / title / is_active / **scroll_y**）、`session_meta`（clean_exit / saved_at）。
+  - `scroll_y REAL NOT NULL DEFAULT 0`：0 是合法值（在頂部），所以「舊資料列」與「在頂部」在資料庫裡分不出 —— 這是刻意的取捨，`HibernatedState.scrollY` 的 `nil` 才代表「不知道」。壞值（負數、NaN、`inf`）一律歸 **0** 而不是夾到範圍內：一個夾出來的值會令使用者回到一個他從來沒有到過的位置。
+  - **遷移**：先讀版本、再 `PRAGMA table_info(session_tabs)` 判斷欄位是否存在，缺才 `ALTER TABLE ADD COLUMN`（`CREATE TABLE IF NOT EXISTS` 不會加欄位）。版本號比程式新（例如 99）→ **拒絕開啟並保留檔案原狀**，不是「盡量讀」。
+  - 遷移前 `cp` 一份 `<path>.v1.bak`（連 `-wal`／`-shm`），**在開檔之前**複製（開了之後 WAL 可能已經被改寫），而且**不覆寫**已存在的備份。備份檔目前沒有 UI 提示 —— 使用者不會知道它存在。
+  - 實測：真實的 5 分頁 v1 資料庫 → 遷移之後網址與次序不變、`scroll_y` 全 0；再開一次不會重複遷移。
 - 寫入是**單一交易**（`BEGIN IMMEDIATE` → DELETE → INSERT → COMMIT）；失敗回滾，寧願保留舊會話，也不會留下一份刪了一半的清單。
 - **不存 window frame**：SPEC 原本列了 `window_frame` 欄位，C4 取消。`setFrameAutosaveName` 已經是這件事的正確答案（它處理多螢幕、換解像度、離開螢幕之後的回收），再加一個來源只會令兩者打架。
 - 診斷檯與量測腳本一律 `SCOPE_SESSION_OFF=1`：不讀也不寫使用者的會話。否則每一節診斷都會「恢復」上一節留下的分頁。
@@ -475,6 +513,59 @@ struct LongTaskSample {
 >
 > 詳見 `docs/reports/2026-11-10-chrome-compare.md`。**這一條未達成，沒有調參數
 > 讓它變成 18%。**
+
+> **2026-11-15 更正（M3 §0.1）：休眠**不會**令上面的 55.4% 變好。**
+>
+> `docs/plans/M2.md` §13 曾經把「對背景 tab 施壓（trim PartitionAlloc arena）」
+> 列為 55.4% 的解方之一，並指向「M3 的休眠」。那句話是錯的，M3 開工前就更正了
+> （`docs/plans/M3.md` §0.1），這裡補上，因為 §8.6 是數字的地方。
+>
+> 理由：55.4% 是「5 個 tab 全部活著」時逐個 renderer 的比較。M3 的休眠只處理
+> **背景** tab，所以 (1) 那個對照要重做時，4 個背景 tab 已經沒有 renderer 可量；
+> (2) 使用者真正在看的第 5 個 tab，記憶體**一個 byte 都不會變**；(3) 所以前景
+> 那一個的 55.4% 仍然是 55.4%。要壓低它只有兩條路，都不屬於 M3：降低每個
+> renderer 的固定成本（build 層：`__DATA_CONST` 共享、CEF 打包方式），或者把
+> 「固定基線」與「內容記憶體」分開報告（度量方法）。
+
+> **2026-11-15 第六次實測（M3 C8）：休眠的帳要與「去過九個站」的帳分開。**
+>
+> 十個真實網站（與 soak 同一份清單），每個相位靜置 10 分鐘、取樣 5 次取中位數：
+>
+> | 相位 | 內容 | 總 footprint | renderer |
+> |---|---|---:|--:|
+> | A | 只有 1 個分頁，**未去過**其餘九個 | 257.7MB | 2 |
+> | B | 1 active ＋ 9 hibernated | 334.8MB | 2 |
+> | C | 把那九個關掉之後 | 334.2MB | 2 |
+>
+> - **G5 判定（`B − C`）：+0.6MB，每個休眠分頁 0.07MB → PASS**（門檻 30MB／3MB）。
+> - `B − A = +77.1MB`，但這 77MB **不是**休眠的成本：主進程 +35.6MB、
+>   `Scope Helper`（網絡服務等，三個）×3 +40.6MB、renderer **+0**。它花在
+>   「去過九個真實網站」本身（共享快取、TLS session、主進程簿記），把那九個
+>   分頁關掉之後它仍然在。計劃 §4 原本的算式就是 `B − A`；照它判，這一輪會得到
+>   一條「休眠只關了畫面」的 FAIL，而真相是九個休眠分頁總共 0.6MB。
+> - 快照：9 張共 **5.3MB** 磁碟。如果九張都解碼留在記憶體會是 **112.8MB**，
+>   實測額外只有它的 **0.5%** —— D10（只存檔名）真的生效，不是文件上的聲明。
+> - renderer：1 個分頁時 2 個（含 CEF 的 spare），10 個分頁（9 個休眠）仍然
+>   2 個。這是「引擎真的走了」的獨立證據，與上面那個總數無關。
+> - C 相位的 10 分鐘內漂移 **−2.0MB**（穩定、略回落），所以「`B−C` 因為 C 較晚
+>   量而低估」的誤差上限小於 1MB。
+> - 量法與判定抽成純函數 `G5Budget`（16 條單元測試：30–60MB、漂移令最壞情況
+>   超標、負差值、五個前提失敗分支）；跑法 `./scripts/g5-test.sh`（三相位、
+>   每相位靜置 10 分鐘，約 35 分鐘）。
+>
+> **同一次實測還有 30 分鐘的 soak（十個真站、休眠循環：門檻 60 秒、每 45 秒
+> 輪換）：**
+>
+> - 46 次休眠、38 次還原、**放手 0**、**前台分頁被休眠 0**（取樣 122 次也
+>   沒有見過一次「前台不是引擎」）、0 崩潰／0 主執行緒卡頓／0 新 crash、
+>   網址跑掉 0、休眠分頁冇快照 0。記憶體峰值 1.96GB → 結束 538.8MB。
+> - **主進程的趨勢才是這次的重點。** 修好「還原之後 overlay 那一層沒有拆」
+>   之前：139.7 → 709.9MB，**線性**（十次還原 = +450MB，每次 +45MB）。
+>   修好之後：144 → 166–176MB，**持平**（每次 +0.20MB）。
+> - 而 soak 原本的判定（峰值對 5 分鐘基線）對這件事**完全看不見** —— 它的
+>   峰值在開頭（十個站全活著），於是「+0.0%」。看見線性洩漏的是**趨勢**，
+>   不是同一條算式的門檻。
+
 
 
 
@@ -607,7 +698,7 @@ struct LongTaskSample {
 | **M1 接上 CEF** ✅ 2026-11-01 | 官方 CEF binary、windowed、導航、上下頁、omnibox | 連續瀏覽 10 個真實網站 30 分鐘無 crash；⌘L／⌘T／⌘W 全部正常；中文輸入法在輸入框正常（候選字窗位置正確） |
 | **M1.5 T1 收尾** ✅ 2026-11-09 | C1 動作通道（`OnBeforePopup` + 右鍵）、C2 find bar、C3 下載、C4 會話恢復、C5 預設瀏覽器、C6 拖放、C7 Services／Share | 回歸由 74 → **170** 條全綠；每個新斷言都做過「改壞會紅」；30 分鐘 soak 無泄漏；啟動中位數 **571–626ms**（預算 900）；T1 的 13 個 checkbox 全部 `[x]`（tab 拖出按選項 A，代價寫在 §8.8） |
 | **M2 觀測 v1** ⚠ 2026-11-05（功能完成；**Chrome 對照未達成**） | L1 面板、per-tab CPU／RSS／網路、匯出報告 | 在 3 次點擊內指出「邊個 tab 食最多 CPU 同邊個 origin 主導」；對一個真實的重網站，歸因結果與 Chrome Task Manager 差距 < 20% |
-| **M3 休眠 + 會話** | §5.5、§8.2 | G5 達成；重啟後 tab 全部恢復，只有 active 載入 |
+| **M3 休眠 + 會話** ✅ 2026-11-15 | §5.5、§8.2 | G5 達成：9 個休眠分頁的額外記憶體 **0.6MB**（每個 0.07MB，門檻 30MB／3MB，見 §8.6 第六次）；還原到可互動中位數 **39ms**（10 次，本地頁）；重啟後 tab 全部恢復、只有 active 載入，`scroll_y` 一併恢復；守衛誤判 **0 次**（七組對照 ＋ 30 分鐘含休眠循環 soak：46 次休眠、38 次還原、放手 0、前台分頁被休眠 0）；30 分鐘 soak 0 崩潰／0 主執行緒卡頓／0 新 crash。期間修好一個每次還原 +45MB 的記憶體洩漏。**已知限制**（跨來源 iframe 播放器、WebAudio、`contenteditable`、只讀主 frame 捲動、最後 300ms 的位置）列在 §5.5 末段 |
 | **M4 符號** | 自 build + `Debug-component`、trace → source line | 在 profile 中由一個 > 200ms 的 layout 追到 `third_party/blink/renderer/` 具體檔案行號 |
 | **M5 分發**（僅產品路線） | 簽名、公證、更新 | 在乾淨機器上雙擊可開；自動更新可從 N-1 升到 N |
 
