@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wadhsons · 訂單工作台</title>
+<link rel="stylesheet" href="/app.css">
+<link rel="stylesheet" href="/overlay.css">
+</head>
+<body>
+
+<div class="app" data-ui="整個 App 外框" data-comp="AppShell">
+  <aside class="sidebar" data-ui="側邊欄" data-comp="Sidebar">
+    <div class="brand" data-ui="品牌標誌" data-comp="Brand">
+      <span class="dot"></span><span>Wadhsons</span>
+    </div>
+    <nav class="nav" data-ui="主導覽" data-comp="Nav">
+      <a class="nav-item is-active" data-ui="導覽：訂單" data-comp="NavItem">訂單</a>
+      <a class="nav-item" data-ui="導覽：出貨" data-comp="NavItem">出貨</a>
+      <a class="nav-item" data-ui="導覽：庫存" data-comp="NavItem">庫存</a>
+      <a class="nav-item" data-ui="導覽：客戶" data-comp="NavItem">客戶</a>
+    </nav>
+    <div class="side-foot" data-ui="側欄帳戶" data-comp="AccountBox">TP · toby.pang</div>
+  </aside>
+
+  <main class="main" data-ui="主內容區" data-comp="Workspace">
+    <header class="topbar" data-ui="頂欄" data-comp="Topbar">
+      <h1 class="page-title" data-ui="頁面標題" data-comp="PageTitle">訂單工作台</h1>
+      <div class="search" data-ui="搜尋框" data-comp="SearchBox">搜尋訂單編號 / 客戶…</div>
+      <button class="btn btn-primary" data-ui="主要按鈕：新增訂單" data-comp="Button">新增訂單</button>
+    </header>
+
+    <section class="stats" data-ui="統計列" data-comp="StatRow">
+      <article class="stat" data-ui="統計卡：今日訂單" data-comp="StatCard">
+        <p class="stat-label">今日訂單</p>
+        <p class="stat-value">128</p>
+        <p class="stat-delta up">+12 vs 昨日</p>
+      </article>
+      <article class="stat" data-ui="統計卡：待出貨" data-comp="StatCard">
+        <p class="stat-label">待出貨</p>
+        <p class="stat-value">23</p>
+        <p class="stat-delta">其中 4 張急單</p>
+      </article>
+      <article class="stat" data-ui="統計卡：營業額" data-comp="StatCard">
+        <p class="stat-label">營業額</p>
+        <p class="stat-value">$86,420</p>
+        <p class="stat-delta up">+6.4%</p>
+      </article>
+    </section>
+
+    <section class="panel" data-ui="訂單列表容器" data-comp="OrdersPanel">
+      <div class="panel-head" data-ui="列表標題列" data-comp="PanelHead">
+        <h2 class="panel-title" data-ui="列表標題" data-comp="PanelTitle">待出貨訂單</h2>
+        <div class="chips" data-ui="篩選列" data-comp="FilterChips">
+          <button class="chip is-on" data-ui="篩選：全部" data-comp="Chip">全部</button>
+          <button class="chip" data-ui="篩選：急單" data-comp="Chip">急單</button>
+          <button class="chip" data-ui="篩選：待付款" data-comp="Chip">待付款</button>
+        </div>
+      </div>
+
+      <table class="table" data-ui="訂單表格" data-comp="OrdersTable">
+        <thead>
+          <tr>
+            <th class="col-id" data-ui="欄頭：訂單編號" data-comp="Th">訂單編號</th>
+            <th data-ui="欄頭：客戶" data-comp="Th">客戶</th>
+            <th data-ui="欄頭：金額" data-comp="Th">金額</th>
+            <th data-ui="欄頭：狀態" data-comp="Th">狀態</th>
+            <th data-ui="欄頭：落單時間" data-comp="Th">落單時間</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr data-ui="訂單列：WG1072" data-comp="OrderRow">
+            <td class="mono">WG1072</td>
+            <td>Ganesh Trading</td>
+            <td class="mono">$4,280</td>
+            <td><span class="badge badge-urgent" data-ui="狀態標籤：急單" data-comp="Badge">急單</span></td>
+            <td class="muted">今日 09:12</td>
+          </tr>
+          <tr data-ui="訂單列：WG1071" data-comp="OrderRow">
+            <td class="mono">WG1071</td>
+            <td>Hoi Cheung Ltd</td>
+            <td class="mono">$12,900</td>
+            <td><span class="badge badge-wait" data-ui="狀態標籤：待付款" data-comp="Badge">待付款</span></td>
+            <td class="muted">今日 08:47</td>
+          </tr>
+          <tr data-ui="訂單列：WG1070" data-comp="OrderRow">
+            <td class="mono">WG1070</td>
+            <td>Sunrise Paper</td>
+            <td class="mono">$760</td>
+            <td><span class="badge badge-ok" data-ui="狀態標籤：已付款" data-comp="Badge">已付款</span></td>
+            <td class="muted">昨日 17:30</td>
+          </tr>
+          <tr data-ui="訂單列：WG1069" data-comp="OrderRow">
+            <td class="mono">WG1069</td>
+            <td>Kowloon Supply</td>
+            <td class="mono">$2,140</td>
+            <td><span class="badge badge-ok" data-ui="狀態標籤：已付款" data-comp="Badge">已付款</span></td>
+            <td class="muted">昨日 15:02</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <div class="panel-foot" data-ui="列表底部" data-comp="PanelFoot">
+        <span class="muted">顯示 4 / 23 張</span>
+        <button class="btn btn-ghost" data-ui="次要按鈕：載入更多" data-comp="Button">載入更多</button>
+      </div>
+    </section>
+  </main>
+</div>
+
+<script src="/overlay.js"></script>
+</body>
+</html>

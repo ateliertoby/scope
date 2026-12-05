@@ -4,9 +4,14 @@ build/
 cef/
 DerivedData/
 .workbuddy/
+.zoe/
 .DS_Store
 *.xcuserstate
 vendor/
 
 # 診斷時 CEF 寫出來的 console dump（不是原始碼）
 console.log
+
+# tools/ui-pin-vite 執行期產物
+tools/ui-pin-vite/node_modules/
+tools/ui-pin-vite/.ui/
