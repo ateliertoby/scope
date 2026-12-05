@@ -1,6 +1,6 @@
 # M4 — Agent Co-View & Daily-Driver Baseline
 
-> 狀態：**進行中（2026-12-06）**
+> 狀態：**已完成（2026-12-06）** — M1 (`3f06d99`)、M2 (`75afa92`)、M3 (`fa1008f`) 全數落地，477 單元測試全過，`build/Scope.app` 已打包。
 > 前置：M3 完成（404 單元測試／268 回歸／G5 0.6MB 休眠／還原 39ms）
 > 取代：原 [M4.md](M4.md)（140GB 自 build Chromium 符號計劃暫停）
 
