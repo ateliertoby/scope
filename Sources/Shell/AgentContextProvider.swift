@@ -20,17 +20,21 @@ final class AgentContextProvider {
     private let observation: () -> ObservationFeed?
     private let window: () -> NSWindow?
     private let content: () -> NSView?
+    /// M4 M3：批註（全 app 共用一個）。
+    let pins: PinCoordinator
 
     init(store: TabStore,
          scrolls: ScrollRegistry,
          observation: @escaping () -> ObservationFeed?,
          window: @escaping () -> NSWindow?,
-         content: @escaping () -> NSView?) {
+         content: @escaping () -> NSView?,
+         pins: PinCoordinator = .shared) {
         self.store = store
         self.scrolls = scrolls
         self.observation = observation
         self.window = window
         self.content = content
+        self.pins = pins
     }
 
     // MARK: - 收集
@@ -46,6 +50,10 @@ final class AgentContextProvider {
     func navigationStarted(_ id: UUID) {
         consoles.clear(for: id)
         observation()?.clearFailedRequests(for: id)
+        // 舊頁面的批註 overlay 隨導航消失，它的 nonce 也一併作廢。
+        if let surface = store.tabs.first(where: { $0.id == id })?.surface {
+            pins.navigationStarted(surface)
+        }
     }
 
     func tabClosed(_ id: UUID) {
@@ -108,6 +116,21 @@ final class AgentContextProvider {
             case .encodingFailed: return "png encoding failed"
             }
         }
+    }
+
+    // MARK: - 批註（M4 M3）
+
+    func pinList(status: PinStatus?, url: String?) -> BridgePinsPayload {
+        BridgePinsPayload(pins: pins.list(status: status, url: url))
+    }
+
+    func pinShotPNG(id: String) -> Data? {
+        pins.screenshotData(for: id)
+    }
+
+    /// 這是 bridge 唯一會寫的動作：只改 pin 的 `status`／`note`，然後重繪開著的頁面標記。
+    func updatePin(id: String, patch: BridgePinPatch) throws -> PinEntry? {
+        try pins.updatePin(id: id, status: patch.status, note: patch.note)
     }
 
     /// 內容區的真實像素（`SnapshotCapture`，不需要螢幕錄製權限）。

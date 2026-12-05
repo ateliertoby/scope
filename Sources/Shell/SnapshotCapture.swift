@@ -77,4 +77,50 @@ public enum SnapshotCapture {
         }
         return full.cropping(to: clamped)
     }
+
+    // MARK: - 局部裁切（M4 M3 批註截圖）
+
+    /// 頁面的 CSS rect → 內容區截圖裡的像素 rect。
+    ///
+    /// - `cssRect`：CSS px，原點在視窗（viewport）左上 —— 就是 `getBoundingClientRect()`。
+    /// - `viewportSize`：頁面自己說的 `innerWidth × innerHeight`。
+    /// - `imageSize`：`capture(window:content:)` 拍到的像素大小。
+    ///
+    /// 倍率用 `imageSize ÷ viewportSize` 算，不用 `backingScaleFactor`：這樣頁面
+    /// 縮放（⌘+，CSS px ≠ point）與 Retina 一併算對。四邊各多留 `padding` CSS px
+    /// 當上下文，夾在圖內。輸入不合理（非有限、非正）或夾完是空的 → nil。
+    nonisolated public static func cropRect(cssRect: CGRect, viewportSize: CGSize, imageSize: CGSize,
+                                            padding: CGFloat = 24) -> CGRect? {
+        let values = [cssRect.origin.x, cssRect.origin.y, cssRect.width, cssRect.height,
+                      viewportSize.width, viewportSize.height, imageSize.width, imageSize.height, padding]
+        guard values.allSatisfy(\.isFinite),
+              viewportSize.width > 0, viewportSize.height > 0,
+              imageSize.width >= 1, imageSize.height >= 1,
+              cssRect.width > 0, cssRect.height > 0
+        else { return nil }
+
+        let scaleX = imageSize.width / viewportSize.width
+        let scaleY = imageSize.height / viewportSize.height
+        let pad = max(0, padding)
+        let expanded = cssRect.standardized.insetBy(dx: -pad, dy: -pad)
+        let pixel = CGRect(x: expanded.minX * scaleX,
+                           y: expanded.minY * scaleY,
+                           width: expanded.width * scaleX,
+                           height: expanded.height * scaleY).integral
+        let clamped = pixel.intersection(CGRect(origin: .zero, size: imageSize))
+        guard !clamped.isNull, clamped.width >= 1, clamped.height >= 1 else { return nil }
+        return clamped
+    }
+
+    /// 內容區截圖裁出 `cssRect`（加 `padding`）那一塊。`content` 應該是**頁面本身**的
+    /// view（`surface.view`），這樣圖的左上角就是 CSS 的 (0,0)。
+    public static func captureCrop(window: NSWindow, content: NSView, cssRect: CGRect,
+                                   viewportSize: CGSize, padding: CGFloat = 24) -> CGImage? {
+        guard let image = capture(window: window, content: content),
+              let rect = cropRect(cssRect: cssRect, viewportSize: viewportSize,
+                                  imageSize: CGSize(width: image.width, height: image.height),
+                                  padding: padding)
+        else { return nil }
+        return image.cropping(to: rect)
+    }
 }

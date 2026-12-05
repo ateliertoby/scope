@@ -346,6 +346,13 @@ typedef NS_ENUM(NSInteger, ScopeConsoleLevel) {
 @property (nonatomic, copy, nullable) void (^consoleMessageHandler)
     (NSInteger level, NSString *message, NSString *source, NSInteger line);
 
+#pragma mark 批註模式（M4 M3）
+
+/// 注入的批註 overlay 用 `console.log('SCOPE:PIN:<json>')` 送出的 payload（`PIN:` 之後的部分）。
+/// 不驗內容（頁面可以自己寫 console）；解析與「現在是不是批註模式」在 Swift 那一層判斷。
+/// 在 UI 執行緒（＝主執行緒）呼叫。
+@property (nonatomic, copy, nullable) void (^pinEventHandler)(NSString *payload);
+
 #pragma mark 診斷（不需要螢幕截圖權限）
 
 /// 在頁面的主 frame 執行一段 **JS 表達式**，把 `String(結果)` 交回。

@@ -1699,6 +1699,14 @@ class ScopeClient : public CefClient,
     return;
   }
   NSString *rest = [message substringFromIndex:firstColon.location + 1];
+  // M4 M3：`SCOPE:PIN:<json>`。一定要在 integerValue 之前認：
+  // `@"PIN".integerValue == 0`，會撞上 token 0（捲動回報）。
+  if ([rest hasPrefix:@"PIN:"]) {
+    if (self.pinEventHandler != nil) {
+      self.pinEventHandler([rest substringFromIndex:4]);
+    }
+    return;
+  }
   NSRange secondColon = [rest rangeOfString:@":"];
   if (secondColon.location == NSNotFound) {
     return;

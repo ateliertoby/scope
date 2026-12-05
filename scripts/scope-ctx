@@ -7,6 +7,10 @@
   scope-ctx errors [--json]                    console 警告／錯誤 + 失敗的網路請求
   scope-ctx screenshot [out.png]               內容區截圖（預設 /tmp/scope-active.png）
   scope-ctx health                             bridge 是否在線
+  scope-ctx pins [--all] [--url URL] [--json]  批註（預設只列 open；⌥⇧I 在頁面上指／框）
+  scope-ctx pin-done <id> [note]               標成 done，note 寫你改咗乜
+  scope-ctx pin-wontfix <id> [note]            標成 wontfix
+  scope-ctx pin-shot <id> [out.png]            批註的真實像素截圖（預設 /tmp/scope-pin-<id>.png）
 
 環境變數：
   SCOPE_BRIDGE_PORT        預設 19222
@@ -18,13 +22,16 @@
 import argparse
 import json
 import os
+import re
 import stat
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
 DEFAULT_PORT = 19222
 DEFAULT_SCREENSHOT = "/tmp/scope-active.png"
+PIN_ID = re.compile(r"^p[0-9]{3,11}$")
 
 
 class CtxError(Exception):
@@ -75,13 +82,18 @@ class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, f"unexpected redirect ({msg})", headers, fp)
 
 
-def request(path, expect_json=True):
+def request(path, expect_json=True, method="GET", body=None):
     p = port()
     url = f"http://127.0.0.1:{p}{path}"
-    req = urllib.request.Request(url, headers={
+    headers = {
         "Authorization": f"Bearer {read_token()}",
         "User-Agent": "scope-ctx",
-    })
+    }
+    data = None
+    if body is not None:
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
     # 不走任何代理也不跟隨跳轉：避免 token 被送到別處。
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirectHandler())
     try:
@@ -228,9 +240,9 @@ def cmd_errors(args):
                   f"({ms:.0f}ms)")
 
 
-def cmd_screenshot(args):
-    out = os.path.abspath(os.path.expanduser(args.out or DEFAULT_SCREENSHOT))
-    body, content_type = request("/active/screenshot", expect_json=False)
+def save_png(path, out):
+    out = os.path.abspath(os.path.expanduser(out))
+    body, content_type = request(path, expect_json=False)
     if not content_type.startswith("image/png"):
         raise CtxError(f"unexpected content type: {content_type or '(none)'}")
     # O_NOFOLLOW：預設路徑在共用的 /tmp，不跟隨別人預先放好的 symlink。
@@ -241,6 +253,87 @@ def cmd_screenshot(args):
     with os.fdopen(fd, "wb") as handle:
         handle.write(body)
     print(out)
+
+
+def cmd_screenshot(args):
+    save_png("/active/screenshot", args.out or DEFAULT_SCREENSHOT)
+
+
+# --- 批註（M4 M3）---
+
+def pin_id(raw):
+    if not PIN_ID.match(raw or ""):
+        raise CtxError(f"invalid pin id {one_line(raw, 40)!r} (expected like p001)")
+    return raw
+
+
+def pin_where(pin):
+    """最短的定位：file:line（有 data-src）否則 selector。"""
+    if pin.get("kind") == "region":
+        anchor = pin.get("anchor") or {}
+        source, line, comp = anchor.get("file"), anchor.get("line"), anchor.get("comp")
+        selector = anchor.get("selector") or pin.get("selector")
+    else:
+        source, line, comp = pin.get("file"), pin.get("line"), pin.get("comp")
+        selector = pin.get("selector")
+    if source:
+        ref = f"{source}:{line}" if line else source
+        return f"{comp} {ref}" if comp else ref
+    return selector or pin.get("page") or "?"
+
+
+def cmd_pins(args):
+    query = {"status": "all" if args.all else "open"}
+    if args.url:
+        query["url"] = args.url
+    data = request("/pins?" + urllib.parse.urlencode(query))
+    if args.json:
+        return dump(data)
+    pins = data.get("pins") or []
+    if not pins:
+        print("(no pins)" if args.all else "(no open pins)")
+        return
+    for pin in pins:
+        kind = "region" if pin.get("kind") == "region" else "elem"
+        tags = []
+        if pin.get("shot"):
+            tags.append("shot")
+        if pin.get("total", 1) and pin.get("total", 1) > 1:
+            tags.append(f"{(pin.get('occ') or 0) + 1}/{pin['total']}")
+        tag = f" [{', '.join(tags)}]" if tags else ""
+        print(f"{one_line(pin.get('id', '?'), 12)} {one_line(pin.get('status', '?'), 8):<7} {kind:<6} "
+              f"{one_line(pin_where(pin), 120)}{tag}")
+        print(f"    「{one_line(pin.get('text', ''), 200)}」")
+        if pin.get("rowText"):
+            print(f"    row: {one_line(pin['rowText'], 160)}")
+        print(f"    {one_line(pin.get('url', ''), 200)}")
+        if pin.get("note"):
+            print(f"    note: {one_line(pin['note'], 200)}")
+
+
+def patch_pin(args, status):
+    body = {"status": status}
+    if args.note:
+        body["note"] = " ".join(args.note)
+    data = request(f"/pins/{pin_id(args.id)}", method="PATCH", body=body)
+    if args.json:
+        return dump(data)
+    pin = data.get("pin") or {}
+    note = f" → {one_line(pin['note'], 200)}" if pin.get("note") else ""
+    print(f"{one_line(pin.get('id', args.id), 12)} {one_line(pin.get('status', status), 8)}{note}")
+
+
+def cmd_pin_done(args):
+    patch_pin(args, "done")
+
+
+def cmd_pin_wontfix(args):
+    patch_pin(args, "wontfix")
+
+
+def cmd_pin_shot(args):
+    ident = pin_id(args.id)
+    save_png(f"/pins/{ident}/shot", args.out or f"/tmp/scope-pin-{ident}.png")
 
 
 def main(argv=None):
@@ -268,6 +361,25 @@ def main(argv=None):
     p = sub.add_parser("screenshot", help="save a PNG of the active tab")
     p.add_argument("out", nargs="?", help=f"output path (default {DEFAULT_SCREENSHOT})")
     p.set_defaults(func=cmd_screenshot)
+
+    p = sub.add_parser("pins", help="list UI pins (open by default)")
+    p.add_argument("--all", action="store_true", help="include done and wontfix")
+    p.add_argument("--url", help="only pins whose URL starts with this")
+    p.add_argument("--json", action="store_true", help="raw JSON")
+    p.set_defaults(func=cmd_pins)
+
+    for name, func, help_text in (("pin-done", cmd_pin_done, "mark a pin done"),
+                                  ("pin-wontfix", cmd_pin_wontfix, "mark a pin wontfix")):
+        p = sub.add_parser(name, help=help_text)
+        p.add_argument("id", help="pin id, e.g. p001")
+        p.add_argument("note", nargs="*", help="what you changed (recorded on the pin)")
+        p.add_argument("--json", action="store_true", help="raw JSON")
+        p.set_defaults(func=func)
+
+    p = sub.add_parser("pin-shot", help="save a pin's cropped screenshot")
+    p.add_argument("id", help="pin id, e.g. p001")
+    p.add_argument("out", nargs="?", help="output path (default /tmp/scope-pin-<id>.png)")
+    p.set_defaults(func=cmd_pin_shot)
 
     args = parser.parse_args(argv)
     try:

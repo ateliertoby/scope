@@ -61,6 +61,10 @@ public final class CEFSurface: NSObject, ContentSurface {
     /// 訊息、來源網址、行號。與 `scrollReportHandler` 同一個理由帶上 surface 自己。
     public var consoleMessageHandler: (((any ContentSurface), String, String, String, Int) -> Void)?
 
+    /// 批註 overlay 的 `SCOPE:PIN:<json>`（M4 M3）。參數：surface、`PIN:` 之後的原始 JSON。
+    /// 不在這一層解析：`PinDraft` 在 `Browser`，而 `CEFContent` 不依賴它。
+    public var pinEventHandler: (((any ContentSurface), String) -> Void)?
+
     /// CEF 的嚴重度 → bridge 的字串。低於 warning 回 nil（不收）。
     nonisolated static func consoleLevelName(_ level: Int) -> String? {
         switch level {
@@ -118,6 +122,12 @@ public final class CEFSurface: NSObject, ContentSurface {
             MainActor.assumeIsolated {
                 guard let self, let name = Self.consoleLevelName(level) else { return }
                 self.consoleMessageHandler?(self, name, message, source, line)
+            }
+        }
+        browser.pinEventHandler = { [weak self] payload in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.pinEventHandler?(self, payload)
             }
         }
         CEFSurfaceRegistry.add(self)

@@ -289,6 +289,10 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
                 self?.agentContext.noteConsole(surface, level: level, message: message,
                                                source: source, line: line)
             }
+            // M4 M3：批註 overlay 的回程（邏輯全在 PinCoordinator.swift）。
+            (surface as? CEFSurface)?.pinEventHandler = { surface, payload in
+                PinCoordinator.shared.handlePinEvent(from: surface, payload: payload)
+            }
         }
 
         store.onChange = { [weak self] in
@@ -636,6 +640,12 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         } else {
             session.recordHistory(url: url, title: title)
         }
+    }
+
+    /// ⌥⇧I：目前分頁的批註模式（指／框）。邏輯在 `PinCoordinator`。
+    @objc func togglePinMode(_ sender: Any?) {
+        guard let surface = store.activeTab?.surface else { return NSSound.beep() }
+        PinCoordinator.shared.togglePinMode(for: surface, in: window)
     }
 
     /// ⌥⌘I：目前分頁的 DevTools。

@@ -162,13 +162,16 @@ public struct BridgeRequest: Sendable, Equatable {
     public let queryItems: [String: String]
     /// key 一律小寫。
     public let headers: [String: String]
+    /// 只有 `PATCH` 會有（`GET` 永遠是空的）。
+    public let body: Data
 
     public init(method: String, path: String, queryItems: [String: String] = [:],
-                headers: [String: String] = [:]) {
+                headers: [String: String] = [:], body: Data = Data()) {
         self.method = method
         self.path = path
         self.queryItems = queryItems
         self.headers = headers
+        self.body = body
     }
 }
 
@@ -182,7 +185,8 @@ public enum BridgeParseResult: Sendable, Equatable {
 
 public enum BridgeHTTPParser {
 
-    /// 整個請求（含標頭）的上限。M2 只有 GET，沒有 body，16 KB 綽綽有餘。
+    /// 整個請求（標頭 + body）的上限。M3 的 body 只有 `PATCH /pins/:id` 的
+    /// `{"status","note"}`（note 上限 2000 字），16 KB 綽綽有餘。
     public static let maxRequestSize = 16 * 1024
 
     /// 這三個標頭出現兩次就拒絕：哪一個「才算數」是代理與伺服器之間
@@ -246,23 +250,48 @@ public enum BridgeHTTPParser {
             }
         }
 
-        // M2 只收無 body 的單一請求：拒絕任何 trailing bytes、Transfer-Encoding 或非零 Content-Length。
-        if end.upperBound < data.endIndex {
-            return .failure(.error(status: 400, message: "unexpected request body"))
-        }
+        // chunked 一律不收（不論方法）：body 長度只由 Content-Length 決定，
+        // 「兩種長度定義互相矛盾」是 request smuggling 的另一個起點。
         if headers["transfer-encoding"] != nil {
             return .failure(.error(status: 400, message: "transfer-encoding is not supported"))
         }
-        if let rawLength = headers["content-length"] {
-            guard let length = Int(rawLength), length == 0 else {
-                return .failure(.error(status: 400, message: "request body is not supported"))
+        let body = data[end.upperBound...]
+        let path = components.path.isEmpty ? "/" : components.path
+
+        // 只有 PATCH 可以帶 body（M3：`PATCH /pins/:id`）。其他方法維持 M2：
+        // 拒絕任何 trailing bytes 或非零 Content-Length。方法本身合不合法由安全閘決定
+        // （token 驗過之前不透露哪些方法存在）。
+        guard method == "PATCH" else {
+            if !body.isEmpty {
+                return .failure(.error(status: 400, message: "unexpected request body"))
             }
+            if let rawLength = headers["content-length"] {
+                guard let length = Int(rawLength), length == 0 else {
+                    return .failure(.error(status: 400, message: "request body is not supported"))
+                }
+            }
+            return .complete(BridgeRequest(method: method, path: path, queryItems: query,
+                                           headers: headers))
         }
 
-        return .complete(BridgeRequest(method: method,
-                                       path: components.path.isEmpty ? "/" : components.path,
-                                       queryItems: query,
-                                       headers: headers))
+        // PATCH：Content-Length 必須是純數字（`Int("+5")` 也會過，所以逐字檢查）。
+        let headerBytes = end.upperBound - data.startIndex
+        guard let rawLength = headers["content-length"],
+              !rawLength.isEmpty, rawLength.count <= 6,
+              rawLength.utf8.allSatisfy({ $0 >= UInt8(ascii: "0") && $0 <= UInt8(ascii: "9") }),
+              let length = Int(rawLength)
+        else {
+            return .failure(.error(status: 400, message: "content-length is required"))
+        }
+        guard length <= maxRequestSize - headerBytes else {
+            return .failure(.error(status: 413, message: "request too large"))
+        }
+        if body.count < length { return .incomplete }
+        if body.count > length {
+            return .failure(.error(status: 400, message: "unexpected bytes after request body"))
+        }
+        return .complete(BridgeRequest(method: method, path: path, queryItems: query,
+                                       headers: headers, body: Data(body)))
     }
 }
 
@@ -297,11 +326,16 @@ public enum BridgeSecurity {
             return .error(status: 401, message: "unauthorized")
         }
 
-        // 4. M2 只讀。
-        guard request.method == "GET" else {
+        // 4. GET 到處都可以；唯一會寫的是 `PATCH /pins/:id`（改 pin 的 status／note）。
+        switch request.method {
+        case "GET":
+            return nil
+        case "PATCH":
+            if case .patchPin = BridgeRoute(method: "PATCH", path: request.path) { return nil }
+            return .error(status: 405, message: "method not allowed")
+        default:
             return .error(status: 405, message: "method not allowed")
         }
-        return nil
     }
 
     public static func isAllowedHost(_ raw: String, port: UInt16) -> Bool {
@@ -402,26 +436,102 @@ public struct BridgeHTTPResponse: Sendable, Equatable {
 // MARK: - 路由與資料形狀
 
 public enum BridgeRoute: Sendable, Equatable {
-    case health, tabs, active, activeErrors, activeScreenshot, notFound
+    case health, tabs, active, activeErrors, activeScreenshot
+    /// `GET /pins?status=open|done|wontfix&url=...`
+    case pins
+    /// `GET /pins/:id/shot`
+    case pinShot(String)
+    /// `PATCH /pins/:id`，body `{"status": ..., "note": ...}`
+    case patchPin(String)
+    case notFound
 
+    /// GET 的路由（M2 的介面，保留給既有呼叫者）。
     public init(path: String) {
+        self.init(method: "GET", path: path)
+    }
+
+    /// pin ID 在這裡就驗格式（`p` + 三位以上數字）：之後會被拿去組檔案路徑。
+    public init(method: String, path: String) {
         var normalized = path
         while normalized.count > 1, normalized.hasSuffix("/") { normalized.removeLast() }
+        let segments = normalized.split(separator: "/", omittingEmptySubsequences: false).dropFirst()
+
+        if method == "PATCH" {
+            if segments.count == 2, segments.first == "pins", PinStore.isValidID(String(segments.last!)) {
+                self = .patchPin(String(segments.last!))
+            } else {
+                self = .notFound
+            }
+            return
+        }
         switch normalized {
         case "/health": self = .health
         case "/tabs": self = .tabs
         case "/active": self = .active
         case "/active/errors": self = .activeErrors
         case "/active/screenshot": self = .activeScreenshot
-        default: self = .notFound
+        case "/pins": self = .pins
+        default:
+            let parts = Array(segments)
+            if parts.count == 3, parts[0] == "pins", parts[2] == "shot", PinStore.isValidID(String(parts[1])) {
+                self = .pinShot(String(parts[1]))
+            } else {
+                self = .notFound
+            }
         }
+    }
+}
+
+/// `PATCH /pins/:id` 的 body。兩個欄位都可省，但至少要有一個。
+public struct BridgePinPatch: Sendable, Equatable {
+    public let status: PinStatus?
+    public let note: String?
+
+    public enum ParseError: Error, Equatable {
+        case malformed(String)
+    }
+
+    public static func parse(_ body: Data) throws -> BridgePinPatch {
+        guard let object = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+            throw ParseError.malformed("body must be a JSON object")
+        }
+        var status: PinStatus?
+        if let raw = object["status"], !(raw is NSNull) {
+            guard let string = raw as? String, let value = PinStatus(rawValue: string) else {
+                throw ParseError.malformed("status must be open, done or wontfix")
+            }
+            status = value
+        }
+        var note: String?
+        if let raw = object["note"], !(raw is NSNull) {
+            guard let string = raw as? String else { throw ParseError.malformed("note must be a string") }
+            note = string
+        }
+        guard status != nil || note != nil else {
+            throw ParseError.malformed("nothing to update (expected status and/or note)")
+        }
+        return BridgePinPatch(status: status, note: note)
+    }
+}
+
+public struct BridgePinsPayload: Sendable, Codable, Equatable {
+    public let pins: [PinEntry]
+    public init(pins: [PinEntry]) { self.pins = pins }
+}
+
+public struct BridgePinResult: Sendable, Codable, Equatable {
+    public let ok: Bool
+    public let pin: PinEntry
+    public init(pin: PinEntry) {
+        self.ok = true
+        self.pin = pin
     }
 }
 
 public struct BridgeHealth: Sendable, Codable, Equatable {
     public let ok: Bool
     public let version: String
-    public init(ok: Bool = true, version: String = "m4-m2") {
+    public init(ok: Bool = true, version: String = "m4-m3") {
         self.ok = ok
         self.version = version
     }

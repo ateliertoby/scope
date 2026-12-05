@@ -3,7 +3,8 @@ import Browser
 import Foundation
 import Network
 
-/// 本機 Agent Bridge（M4 M2）：`127.0.0.1:19222`，Bearer token，唯讀。
+/// 本機 Agent Bridge（M4 M2）：`127.0.0.1:19222`，Bearer token。
+/// 唯一會寫的是 M3 的 `PATCH /pins/:id`（只改 pin 的 status／note）。
 ///
 /// 這一層**只搬 bytes**：解析、驗證、回應格式全部在 `Browser/BridgeHTTP.swift`
 /// （可以不開 socket 就測）。這裡做的是 socket 生命週期、逾時、併發上限，
@@ -22,7 +23,7 @@ final class AgentBridgeServer {
     /// 一條連線由接受到回應送完的時間上限（含 `/active` 的 JS 1.5 秒）。
     static let connectionTimeout: TimeInterval = 5
 
-    static let version = "m4-m2"
+    static let version = "m4-m3"
 
     let config: BridgeConfig
     private let provider: () -> AgentContextProvider?
@@ -257,7 +258,7 @@ final class AgentBridgeServer {
     /// 已通過安全閘的請求 → 回應。`internal` 給測試直接呼叫。
     func route(_ request: BridgeRequest,
                completion: @escaping @MainActor (BridgeHTTPResponse) -> Void) {
-        let route = BridgeRoute(path: request.path)
+        let route = BridgeRoute(method: request.method, path: request.path)
         if route == .health {
             return completion(.json(body: BridgeHealth(version: Self.version)))
         }
@@ -289,6 +290,39 @@ final class AgentBridgeServer {
                 completion(.png(data: data))
             case .failure(let error):
                 completion(.error(status: 503, message: error.message))
+            }
+        case .pins:
+            var status: PinStatus?
+            if let raw = request.queryItems["status"], !raw.isEmpty, raw != "all" {
+                guard let value = PinStatus(rawValue: raw) else {
+                    return completion(.error(status: 400, message: "status must be open, done, wontfix or all"))
+                }
+                status = value
+            }
+            let url = request.queryItems["url"].flatMap { $0.isEmpty ? nil : $0 }
+            completion(.json(body: provider.pinList(status: status, url: url)))
+        case .pinShot(let id):
+            guard let data = provider.pinShotPNG(id: id) else {
+                return completion(.error(status: 404, message: "no screenshot for \(id)"))
+            }
+            completion(.png(data: data))
+        case .patchPin(let id):
+            let patch: BridgePinPatch
+            do {
+                patch = try BridgePinPatch.parse(request.body)
+            } catch BridgePinPatch.ParseError.malformed(let message) {
+                return completion(.error(status: 400, message: message))
+            } catch {
+                return completion(.error(status: 400, message: "invalid body"))
+            }
+            do {
+                guard let pin = try provider.updatePin(id: id, patch: patch) else {
+                    return completion(.error(status: 404, message: "no pin \(id)"))
+                }
+                completion(.json(body: BridgePinResult(pin: pin)))
+            } catch {
+                NSLog("[bridge] PATCH /pins/%@ 失敗：%@", id, String(describing: error))
+                completion(.error(status: 500, message: "could not update pin"))
             }
         case .health, .notFound:
             break

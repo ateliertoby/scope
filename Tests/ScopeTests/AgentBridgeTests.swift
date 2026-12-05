@@ -278,7 +278,7 @@ struct AgentBridgeTests {
         #expect(!head.lowercased().contains("access-control"))
         let body = try JSONSerialization.jsonObject(with: Data(parts[1].utf8)) as? [String: Any]
         #expect(body?["ok"] as? Bool == true)
-        #expect(body?["version"] as? String == "m4-m2")
+        #expect(body?["version"] as? String == "m4-m3")
 
         let png = BridgeHTTPResponse.png(data: Data([0x89, 0x50]))
         #expect(String(decoding: png.serialized(), as: UTF8.self).contains("Content-Type: image/png"))
@@ -511,7 +511,7 @@ struct AgentBridgeServerTests {
 
         let (healthStatus, health) = try await get("/health", port: port, headers: auth)
         #expect(healthStatus == 200)
-        #expect(health?["version"] as? String == "m4-m2")
+        #expect(health?["version"] as? String == "m4-m3")
 
         #expect(try await get("/health", port: port, headers: [:]).0 == 401)
         #expect(try await get("/health", port: port,

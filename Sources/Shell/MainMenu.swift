@@ -135,6 +135,8 @@ enum MainMenu {
         menu.addItem(named("用量面板", #selector(BrowserWindowController.toggleObservationPanel(_:)), "e", [.command, .shift]))
         // ⌥⌘I：與 Chrome／Safari 同一個鍵。開的是 Chromium 自己的 DevTools（獨立視窗）。
         menu.addItem(named("開發者工具", #selector(BrowserWindowController.showDevTools(_:)), "i", [.command, .option]))
+        // ⌥⇧I：與 tools/ui-pin-vite 同一個鍵。任何網頁都可以指元素／框範圍寫批註。
+        menu.addItem(named("批註模式（指／框）", #selector(BrowserWindowController.togglePinMode(_:)), "i", [.option, .shift]))
         // 全螢幕刻意不放自己的項目：AppKit 會自動為「檢視」選單注入一個，
         // 兩者並存會出現兩個全螢幕。系統注入那個會隨 zh-Hant 在地化變中文。
 
