@@ -39,12 +39,16 @@ extern std::atomic<int> g_rendererTerminations;
 
 NSString *const ScopeContextMenuKeyLinkURL = @"linkURL";
 NSString *const ScopeContextMenuKeyImageURL = @"imageURL";
+NSString *const ScopeContextMenuKeyX = @"x";
+NSString *const ScopeContextMenuKeyY = @"y";
 
-// Swift 那邊的 `ContextMenuCommand` 寫死 26501–26504（它看不到 CEF 的標頭）。
+// Swift 那邊的 `ContextMenuCommand` 寫死 26501–26505（它看不到 CEF 的標頭）。
 // 這裡把「那個假設」釘在編譯期：CEF 換版若改了 user 區間的起點，
 // 這一行會令編譯失敗，而不是等到使用者右鍵時觸發一個無關的命令。
 static_assert(MENU_ID_USER_FIRST == 26500,
               "CEF 的 user 命令區間起點變了 —— 同步改 ContextMenuCommand 的 rawValue");
+static_assert(MENU_ID_USER_FIRST + 5 <= MENU_ID_USER_LAST,
+              "ContextMenuCommand.inspectElement（26505）超出 CEF 的 user 區間");
 
 // MARK: - 小工具
 
@@ -303,7 +307,9 @@ static NSDictionary<NSString *, id> *ContextFromParams(
   if (params == nullptr) {
     return nil;
   }
-  NSMutableDictionary<NSString *, id> *context = [NSMutableDictionary dictionaryWithCapacity:2];
+  NSMutableDictionary<NSString *, id> *context = [NSMutableDictionary dictionaryWithCapacity:4];
+  context[ScopeContextMenuKeyX] = @(params->GetXCoord());
+  context[ScopeContextMenuKeyY] = @(params->GetYCoord());
   if (!params->GetLinkUrl().empty()) {
     context[ScopeContextMenuKeyLinkURL] = NSStringFromCef(params->GetLinkUrl());
   }
@@ -655,10 +661,21 @@ class ScopeClient : public CefClient,
     }
 
     size_t index = 0;
+    bool addedTrailingSeparator = false;
     for (NSDictionary<NSString *, id> *item in items) {
       NSNumber *command = item[@"command"];
       NSString *title = item[@"title"];
       if (![command isKindOfClass:[NSNumber class]] || ![title isKindOfClass:[NSString class]]) {
+        continue;
+      }
+      // `atEnd`（檢查元素）：接在預設選單最後，前面一條分隔線。
+      NSNumber *atEnd = item[@"atEnd"];
+      if ([atEnd isKindOfClass:[NSNumber class]] && atEnd.boolValue) {
+        if (!addedTrailingSeparator && model->GetCount() > 0) {
+          model->AddSeparator();
+          addedTrailingSeparator = true;
+        }
+        model->AddItem(command.intValue, title.UTF8String);
         continue;
       }
       if (!model->InsertItemAt(index, command.intValue, title.UTF8String)) {
@@ -1167,6 +1184,28 @@ class ScopeClient : public CefClient,
   if (browser != nullptr) {
     browser->ReloadIgnoreCache();
   }
+}
+
+- (void)showDevTools {
+  [self showDevToolsInspectingPoint:NSMakePoint(-1, -1)];
+}
+
+- (void)showDevToolsInspectingPoint:(NSPoint)point {
+  CefRefPtr<CefBrowser> browser = [self browser];
+  if (browser == nullptr) {
+    return;
+  }
+  // 沒有 parent 的 `CefWindowInfo`：CEF 在 macOS 上會建一個獨立的原生視窗
+  // （macOS 沒有 `SetAsPopup`）。client 給 nullptr ＝ 用 CEF 預設的 handler，
+  // 不經我們的 ScopeClient —— DevTools 不應該進 tab strip、也不應該被記帳。
+  // 已經開著時 CEF 只會把它帶到前面（並改檢查新的點）。
+  CefWindowInfo windowInfo;
+  CefString(&windowInfo.window_name) = "Scope DevTools";
+  CefBrowserSettings settings;
+  const CefPoint inspect = (point.x >= 0 && point.y >= 0)
+      ? CefPoint((int)point.x, (int)point.y) : CefPoint();
+  SCOPETRACE("ShowDevTools inspect=%d,%d", inspect.x, inspect.y);
+  browser->GetHost()->ShowDevTools(windowInfo, nullptr, settings, inspect);
 }
 
 - (void)stopLoading {

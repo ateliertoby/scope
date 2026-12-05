@@ -1,4 +1,5 @@
 import AppKit
+import Browser
 
 /// 網址欄。
 ///
@@ -22,6 +23,13 @@ final class OmniboxView: NSView {
     var onCommit: ((String) -> Void)?
     /// Esc。
     var onCancel: (() -> Void)?
+    /// 使用者改了輸入框的字（每打一個字一次）。外面據此查歷史，再呼叫
+    /// `showSuggestions(_:)` 把結果放回來。
+    var onQueryChanged: ((String) -> Void)?
+
+    /// 歷史候補清單。**不是這個 view 的子視圖**：它要畫在網址欄下方、
+    /// 超出網址欄的 bounds，所以由 `BrowserRootView` 加到同一層並定位。
+    let suggestions = OmniboxSuggestionsView()
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -49,6 +57,10 @@ final class OmniboxView: NSView {
         ])
 
         isHidden = true
+
+        suggestions.onPick = { [weak self] entry in
+            self?.onCommit?(entry.url)
+        }
     }
 
     required init?(coder: NSCoder) {
@@ -67,6 +79,13 @@ final class OmniboxView: NSView {
 
     func dismiss() {
         isHidden = true
+        suggestions.clear()
+    }
+
+    /// 放一組候補到下拉清單（空陣列 = 收起）。網址欄沒開著時忽略。
+    func showSuggestions(_ entries: [HistoryEntry]) {
+        guard isPresenting else { return }
+        suggestions.update(entries)
     }
 
     var isPresenting: Bool { !isHidden }
@@ -75,7 +94,8 @@ final class OmniboxView: NSView {
     var currentText: String { field.stringValue }
 
     @objc private func commit() {
-        onCommit?(field.stringValue)
+        // 有高亮的候補就用它的網址；否則照舊用輸入框的原文。
+        onCommit?(suggestions.selectedEntry?.url ?? field.stringValue)
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -100,6 +120,19 @@ extension OmniboxView: NSTextFieldDelegate {
             onCancel?()
             return true
         }
+        // ↑／↓ 只在有候補時攔下；沒有候補時交回 field editor（移到行首／行尾）。
+        if selector == #selector(NSResponder.moveDown(_:)), !suggestions.entries.isEmpty {
+            suggestions.moveSelection(by: 1)
+            return true
+        }
+        if selector == #selector(NSResponder.moveUp(_:)), !suggestions.entries.isEmpty {
+            suggestions.moveSelection(by: -1)
+            return true
+        }
         return false
+    }
+
+    func controlTextDidChange(_ notification: Notification) {
+        onQueryChanged?(field.stringValue)
     }
 }

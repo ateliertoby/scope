@@ -133,6 +133,8 @@ enum MainMenu {
         // ⌘⇧E：用量面板。與 Chrome 的 ⌘⇧J（DevTools）不同鍵，因為這不是 DevTools ——
         // 它是我們自己的 L1 觀測層，將來會與 trace 按鈕放在一起。
         menu.addItem(named("用量面板", #selector(BrowserWindowController.toggleObservationPanel(_:)), "e", [.command, .shift]))
+        // ⌥⌘I：與 Chrome／Safari 同一個鍵。開的是 Chromium 自己的 DevTools（獨立視窗）。
+        menu.addItem(named("開發者工具", #selector(BrowserWindowController.showDevTools(_:)), "i", [.command, .option]))
         // 全螢幕刻意不放自己的項目：AppKit 會自動為「檢視」選單注入一個，
         // 兩者並存會出現兩個全螢幕。系統注入那個會隨 zh-Hant 在地化變中文。
 

@@ -300,6 +300,10 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         store.onLoadFailed = { [weak self] id in
             self?.finishWake(id, outcome: .abandoned("載入失敗"))
         }
+        // M4 M1：歷史記錄（只記 http/https，判斷在 SessionCoordinator）。
+        store.onTitleUpdated = { [weak self] id in
+            self?.recordHistory(for: id, titleOnly: true)
+        }
 
         tabStrip.onSelect = { [weak self] id in
             self?.store.activate(id)
@@ -331,6 +335,10 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         }
         rootView.omnibox.onCancel = { [weak self] in
             self?.dismissOmnibox()
+        }
+        rootView.omnibox.onQueryChanged = { [weak self] query in
+            guard let self else { return }
+            self.rootView.omnibox.showSuggestions(self.session.searchHistory(query: query))
         }
 
         rootView.findBar.onQueryChange = { [weak self] text in
@@ -598,6 +606,22 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
             return
         }
         tab.surface.load(target)
+    }
+
+    private func recordHistory(for id: UUID, titleOnly: Bool) {
+        guard let tab = store.tabs.first(where: { $0.id == id }),
+              let url = tab.surface.currentURL else { return }
+        let title = tab.surface.title ?? ""
+        if titleOnly {
+            session.updateHistoryTitle(url: url, title: title)
+        } else {
+            session.recordHistory(url: url, title: title)
+        }
+    }
+
+    /// ⌥⌘I：目前分頁的 DevTools。
+    @objc func showDevTools(_ sender: Any?) {
+        store.activeTab?.surface.showDevTools()
     }
 
     private func dismissOmnibox() {
@@ -1661,6 +1685,7 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     /// 三個用途共用一個入口，因為它們都只有這一個時機可用（見各自註解）。
     /// 次序：先裝監聽器（它們要搶在使用者動作之前），再處理位置。
     private func pageDidFinishLoading(_ id: UUID) {
+        recordHistory(for: id, titleOnly: false)
         installFormWatch(for: id)
         installScrollWatch(for: id)
 

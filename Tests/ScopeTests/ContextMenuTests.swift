@@ -16,31 +16,53 @@ struct ContextMenuTests {
     private let link = URL(string: "https://example.com/a")!
     private let image = URL(string: "https://example.com/p.png")!
 
-    @Test("空白處：一個項目都不加")
-    func blankContextHasNoItems() {
+    @Test("空白處：只有「檢查元素」，而且排在最後")
+    func blankContextHasOnlyInspect() {
         let items = ContextMenuBuilder.items(for: ContextMenuContext())
-        #expect(items.isEmpty)
+        #expect(items.map(\.command) == [.inspectElement])
+        #expect(items.first?.title == "檢查元素")
+        #expect(items.first?.atEnd == true)
     }
 
-    @Test("只有連結：兩個項目，開啟在前")
+    @Test("只有連結：兩個項目，開啟在前，最後是檢查元素")
     func linkOnly() {
         let items = ContextMenuBuilder.items(for: ContextMenuContext(linkURL: link))
-        #expect(items.map(\.command) == [.openLinkInNewTab, .copyLinkAddress])
+        #expect(items.map(\.command) == [.openLinkInNewTab, .copyLinkAddress, .inspectElement])
         #expect(items.allSatisfy { $0.enabled })
     }
 
-    @Test("只有圖片：兩個項目")
+    @Test("只有圖片：兩個項目＋檢查元素")
     func imageOnly() {
         let items = ContextMenuBuilder.items(for: ContextMenuContext(imageURL: image))
-        #expect(items.map(\.command) == [.openImageInNewTab, .copyImageAddress])
+        #expect(items.map(\.command) == [.openImageInNewTab, .copyImageAddress, .inspectElement])
     }
 
     /// `<a><img></a>` 是最常見的組合：CEF 兩個都會給，所以兩組都出。
-    @Test("連結包圖片：四個項目，連結那組在前")
+    @Test("連結包圖片：四個項目，連結那組在前，檢查元素最後")
     func linkAndImage() {
         let items = ContextMenuBuilder.items(for: ContextMenuContext(linkURL: link, imageURL: image))
         #expect(items.map(\.command) == [.openLinkInNewTab, .copyLinkAddress,
-                                         .openImageInNewTab, .copyImageAddress])
+                                         .openImageInNewTab, .copyImageAddress,
+                                         .inspectElement])
+    }
+
+    @Test("檢查元素：每個情境都有、id 是 26505、只有它放在最後、不需要網址")
+    func inspectElementEverywhere() {
+        #expect(ContextMenuCommand.inspectElement.rawValue == 26505)
+        let contexts = [
+            ContextMenuContext(),
+            ContextMenuContext(linkURL: link),
+            ContextMenuContext(imageURL: image),
+            ContextMenuContext(linkURL: link, imageURL: image),
+        ]
+        for context in contexts {
+            let items = ContextMenuBuilder.items(for: context)
+            #expect(items.last?.command == .inspectElement)
+            #expect(items.filter(\.atEnd).map(\.command) == [.inspectElement])
+        }
+        #expect(!ContextMenuBuilder.requiresURL(.inspectElement))
+        #expect(ContextMenuBuilder.url(for: .inspectElement,
+                                       in: ContextMenuContext(linkURL: link, imageURL: image)) == nil)
     }
 
     /// 計劃的退出條件原文：「右鍵落在空白處 → 『在新分頁開啟連結』不出現
@@ -88,7 +110,8 @@ struct ContextMenuTests {
             ContextMenuContext(linkURL: link, imageURL: image),
         ]
         for context in contexts {
-            for item in ContextMenuBuilder.items(for: context) {
+            for item in ContextMenuBuilder.items(for: context)
+            where ContextMenuBuilder.requiresURL(item.command) {
                 #expect(ContextMenuBuilder.url(for: item.command, in: context) != nil,
                         "\(item.command) 出現在選單上，但沒有對應網址")
             }

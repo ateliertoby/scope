@@ -65,7 +65,7 @@ struct SessionV2Tests {
 
     // MARK: - 遷移
 
-    @Test("v1 庫開啟後自動變成 v2，分頁與網址不變、位置預設 0")
+    @Test("v1 庫開啟後自動遷移到目前版本，分頁與網址不變、位置預設 0")
     func migratesV1ToV2() throws {
         let path = temporaryPath("session.db")
         try Self.makeV1(at: path, tabs: [
@@ -80,7 +80,8 @@ struct SessionV2Tests {
         let store = try SessionStore(path: path)
         defer { store.close() }
 
-        #expect(store.schemaVersionOnDisk() == 2)
+        // v1 → 目前版本（一路遷移，不是停在 v2）。
+        #expect(store.schemaVersionOnDisk() == SessionStore.schemaVersion)
         // 這一條是「`CREATE TABLE IF NOT EXISTS` 不會加欄位」那個坑的守衛：
         // 少了 ALTER，`load()` 會拿到一個空結果或直接失敗。
         let loaded = try #require(store.load())
@@ -101,6 +102,8 @@ struct SessionV2Tests {
         defer { store.close() }
 
         #expect(FileManager.default.fileExists(atPath: store.backupURL.path))
+        #expect(store.backupURL == store.backupURL(forVersion: 1))
+        #expect(store.backupURL.path.hasSuffix(".v1.bak"))
         // 備份不只是「有一個檔案」：它仍然讀得回 v1 的分頁。
         #expect(SessionStore.onDiskVersion(path: store.backupURL.path) == 1)
         let backup = try SessionStore(path: store.backupURL.path)

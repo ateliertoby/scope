@@ -68,6 +68,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// 選單永遠不出現連結項目」—— 看起來像 CEF 沒有把網址給我們。
 extern NSString *const ScopeContextMenuKeyLinkURL;
 extern NSString *const ScopeContextMenuKeyImageURL;
+/// 右鍵位置（view 座標，NSNumber）。「檢查元素」用它決定要檢查哪個節點。
+extern NSString *const ScopeContextMenuKeyX;
+extern NSString *const ScopeContextMenuKeyY;
 
 /// 從 CEF 回報給殼層的事件。
 ///
@@ -212,6 +215,11 @@ extern NSString *const ScopeContextMenuKeyImageURL;
 - (void)stopLoading;
 - (void)goBack;
 - (void)goForward;
+
+/// 開 Chromium 的 DevTools（獨立原生視窗）。已開著就帶到前面。
+- (void)showDevTools;
+/// 同上，並檢查 `point`（view 座標，CEF 的 `inspect_element_at`）那個元素。
+- (void)showDevToolsInspectingPoint:(NSPoint)point;
 
 /// 非同步關閉。收到 `scopeBrowserDidClose:` 之後才算真的結束。
 - (void)closeBrowser;

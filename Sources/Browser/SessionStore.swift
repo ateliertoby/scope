@@ -45,7 +45,8 @@ public final class SessionStore: @unchecked Sendable {
     /// |---|---|
     /// | 1 | `session_tabs(position, url, title, is_active)` ＋ `session_meta` |
     /// | 2 | M3 C6：`session_tabs.scroll_y REAL NOT NULL DEFAULT 0` |
-    public static let schemaVersion = 2
+    /// | 3 | M4 M1：`history(url, title, visit_count, last_visited)` |
+    public static let schemaVersion = 3
 
     /// v1 的資料庫在遷移之前會被複製到這裡（不覆寫、不刪除）。
     ///
@@ -54,7 +55,16 @@ public final class SessionStore: @unchecked Sendable {
     /// 嚴重程度差很遠的結果。`cp` 在最壞情況下留下兩個檔案，其中一個仍然
     /// 讀得回全部分頁。
     public var backupURL: URL {
-        URL(fileURLWithPath: path + ".v1.bak")
+        backupURL(forVersion: 1)
+    }
+
+    /// 由 v`version` 遷移之前留下的備份位置（`session.db.v2.bak` …）。
+    ///
+    /// 每個舊版本各自一份：v1 → v3 的使用者只會有 `.v1.bak`，v2 → v3 的只會有
+    /// `.v2.bak`。共用一個檔名的話，「已經有備份就不覆寫」那條規則會令 v2 的
+    /// 使用者拿不到任何新備份（舊的 `.v1.bak` 擋住了）。
+    public func backupURL(forVersion version: Int) -> URL {
+        URL(fileURLWithPath: path + ".v\(version).bak")
     }
 
     public let path: String
@@ -160,6 +170,17 @@ public final class SessionStore: @unchecked Sendable {
             NSLog("[scope] 會話資料庫：v1 → v2（加了 scroll_y），舊分頁一律回到頂部")
         }
 
+        // v3：瀏覽歷史。純加表，舊資料不需要搬。
+        try execute("""
+            CREATE TABLE IF NOT EXISTS history (
+                url          TEXT    PRIMARY KEY,
+                title        TEXT    NOT NULL,
+                visit_count  INTEGER NOT NULL DEFAULT 1,
+                last_visited REAL    NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_history_last_visited ON history(last_visited DESC);
+            """)
+
         if let found {
             if found < Self.schemaVersion {
                 try execute("UPDATE schema_version SET version = \(Self.schemaVersion);")
@@ -177,7 +198,7 @@ public final class SessionStore: @unchecked Sendable {
         guard manager.fileExists(atPath: path) else { return }
         guard let version = Self.onDiskVersion(path: path), version < Self.schemaVersion else { return }
 
-        let backup = backupURL
+        let backup = backupURL(forVersion: version)
         guard !manager.fileExists(atPath: backup.path) else {
             NSLog("[scope] 會話資料庫：v%d → v%d，備份已存在（%@）",
                   version, Self.schemaVersion, backup.lastPathComponent)
@@ -391,7 +412,109 @@ public final class SessionStore: @unchecked Sendable {
         }
     }
 
+    // MARK: - 歷史（v3）
+
+    /// 記一次造訪。**單一 upsert**：不是「先查再決定 INSERT 或 UPDATE」——
+    /// 兩句之間若有另一次寫入，就會撞 PRIMARY KEY 或少算一次。
+    ///
+    /// 空標題不蓋掉舊標題：導航完成時標題常常還沒到（`OnTitleChange` 晚一步），
+    /// 若照寫，補全清單會漸漸變成一排只有網址的行。
+    public func recordHistory(url: String, title: String,
+                              visitedAt: TimeInterval = Date().timeIntervalSince1970) throws {
+        let sql = """
+            INSERT INTO history (url, title, visit_count, last_visited) VALUES (?, ?, 1, ?)
+            ON CONFLICT(url) DO UPDATE SET
+                visit_count  = visit_count + 1,
+                last_visited = excluded.last_visited,
+                title = CASE WHEN excluded.title != '' THEN excluded.title ELSE history.title END;
+            """
+        try run(sql) { statement in
+            sqlite3_bind_text(statement, 1, url, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(statement, 2, title, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_double(statement, 3, visitedAt)
+        }
+    }
+
+    /// 只更新標題（不算一次造訪）。空標題或沒有那一行時什麼都不做。
+    public func updateHistoryTitle(url: String, title: String) throws {
+        guard !title.isEmpty else { return }
+        try run("UPDATE history SET title = ? WHERE url = ?;") { statement in
+            sqlite3_bind_text(statement, 1, title, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(statement, 2, url, -1, SQLITE_TRANSIENT)
+        }
+    }
+
+    /// 候補數上限。排序在 Swift 做（`HistoryRanker`），SQL 只負責把範圍縮小。
+    static let historyCandidateLimit = 500
+
+    /// 查歷史並排序。
+    ///
+    /// 有字的時候先用 `LIKE` 篩（url 或 title 含那串字 —— 這是所有匹配等級的
+    /// 聯集，所以不會漏掉任何一筆會被 `HistoryRanker` 接受的行），再取最近的
+    /// 500 筆交給排序。空字串直接取最近的。
+    public func searchHistory(query: String, limit: Int = 6,
+                              now: TimeInterval = Date().timeIntervalSince1970) throws -> [HistoryEntry] {
+        guard let handle else { throw StoreError.closed }
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sql: String
+        if needle.isEmpty {
+            sql = "SELECT url, title, visit_count, last_visited FROM history"
+                + " ORDER BY last_visited DESC LIMIT \(Self.historyCandidateLimit);"
+        } else {
+            sql = "SELECT url, title, visit_count, last_visited FROM history"
+                + " WHERE url LIKE ?1 ESCAPE '\\' OR title LIKE ?1 ESCAPE '\\'"
+                + " ORDER BY last_visited DESC LIMIT \(Self.historyCandidateLimit);"
+        }
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(handle, sql, -1, &statement, nil) == SQLITE_OK,
+              let statement else {
+            throw lastError(sql)
+        }
+        defer { sqlite3_finalize(statement) }
+        if !needle.isEmpty {
+            // `%` 與 `_` 是 LIKE 的萬用字元；使用者打的是字面值。
+            let escaped = needle
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "%", with: "\\%")
+                .replacingOccurrences(of: "_", with: "\\_")
+            sqlite3_bind_text(statement, 1, "%\(escaped)%", -1, SQLITE_TRANSIENT)
+        }
+
+        var entries: [HistoryEntry] = []
+        while true {
+            let step = sqlite3_step(statement)
+            if step == SQLITE_ROW {
+                guard let rawURL = sqlite3_column_text(statement, 0) else { continue }
+                let title = sqlite3_column_text(statement, 1).map { String(cString: $0) } ?? ""
+                entries.append(HistoryEntry(url: String(cString: rawURL),
+                                            title: title,
+                                            visitCount: Int(sqlite3_column_int64(statement, 2)),
+                                            lastVisited: sqlite3_column_double(statement, 3)))
+            } else if step == SQLITE_DONE {
+                break
+            } else {
+                throw lastError(sql)
+            }
+        }
+        return HistoryRanker.rank(query: needle, entries: entries, now: now, limit: limit)
+    }
+
     // MARK: - 底層
+
+    /// prepare → bind → step（期待 DONE）→ finalize。
+    private func run(_ sql: String, bind: (OpaquePointer) -> Void) throws {
+        guard let handle else { throw StoreError.closed }
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(handle, sql, -1, &statement, nil) == SQLITE_OK,
+              let statement else {
+            throw lastError(sql)
+        }
+        defer { sqlite3_finalize(statement) }
+        bind(statement)
+        guard sqlite3_step(statement) == SQLITE_DONE else {
+            throw lastError(sql)
+        }
+    }
 
     private func execute(_ sql: String) throws {
         guard let handle else { throw StoreError.closed }

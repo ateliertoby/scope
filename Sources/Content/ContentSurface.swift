@@ -206,6 +206,11 @@ public protocol ContentSurface: AnyObject {
     /// 的責任，因為只有它知道最終路徑與 `.crdownload` 的名字。
     /// 兩邊都刪就會有兩份清理邏輯，而其中一份一定會漏。
     func cancelDownload(id: UInt32)
+
+    /// 打開這個分頁的開發者工具（⌥⌘I、右鍵「檢查元素」）。
+    ///
+    /// 沒有引擎的 surface（stub、休眠卡片）預設什麼都不做 —— 那裡沒有 DOM 可檢查。
+    func showDevTools()
 }
 
 public extension ContentSurface {
@@ -232,4 +237,5 @@ public extension ContentSurface {
     func find(_ text: String, forward: Bool, findNext: Bool) {}
     func stopFinding() {}
     func cancelDownload(id: UInt32) {}
+    func showDevTools() {}
 }

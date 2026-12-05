@@ -78,6 +78,41 @@ final class SessionCoordinator {
         return queue.sync { store.schemaVersionOnDisk() }
     }
 
+    // MARK: - 歷史（M4 M1）
+
+    /// 記一次造訪。非同步：導航完成的回呼不應該等磁碟。
+    /// 只記 `http(s)`（`HistoryRanker.shouldRecord`），其餘靜靜略過。
+    func recordHistory(url: URL, title: String) {
+        guard let store, HistoryRanker.shouldRecord(url: url) else { return }
+        let raw = url.absoluteString
+        queue.async {
+            do {
+                try store.recordHistory(url: raw, title: title)
+            } catch {
+                NSLog("[scope] 歷史寫入失敗：%@", "\(error)")
+            }
+        }
+    }
+
+    /// 標題晚到時補上（不算一次造訪）。
+    func updateHistoryTitle(url: URL, title: String) {
+        guard let store, !title.isEmpty, HistoryRanker.shouldRecord(url: url) else { return }
+        let raw = url.absoluteString
+        queue.async {
+            try? store.updateHistoryTitle(url: raw, title: title)
+        }
+    }
+
+    /// 網址欄補全。**同步**：有索引的本機查詢在 1ms 以內，而非同步的話每打
+    /// 一個字都要處理「舊查詢的結果比新查詢晚到」—— 這裡用不著那份複雜度。
+    /// 它排在同一個串行隊列上，所以一定讀得到之前 `recordHistory` 寫入的行。
+    func searchHistory(query: String, limit: Int = 6) -> [HistoryEntry] {
+        guard let store else { return [] }
+        return queue.sync {
+            (try? store.searchHistory(query: query, limit: limit)) ?? []
+        }
+    }
+
     // MARK: - 寫
 
     /// 恢復完成之後才開始追蹤。

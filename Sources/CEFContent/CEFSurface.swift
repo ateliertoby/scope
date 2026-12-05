@@ -168,6 +168,11 @@ public final class CEFSurface: NSObject, ContentSurface {
         browserView.goForward()
     }
 
+    /// ⌥⌘I。Chromium 的 DevTools 開在獨立視窗。
+    public func showDevTools() {
+        browserView.showDevTools()
+    }
+
     // MARK: - C2：頁內搜尋
 
     /// `findNext == false` 開一個新搜尋（CEF 會由頁面開頭掃起），
@@ -358,7 +363,8 @@ extension CEFSurface: ScopeBrowserViewDelegate {
         return ContextMenuBuilder.items(for: snapshot).map { item in
             ["command": item.command.rawValue,
              "title": item.title,
-             "enabled": item.enabled]
+             "enabled": item.enabled,
+             "atEnd": item.atEnd]
         }
     }
 
@@ -369,8 +375,21 @@ extension CEFSurface: ScopeBrowserViewDelegate {
         // 網址用與「顯示選單」同一份判斷（`ContextMenuBuilder.url(for:in:)`）。
         // 這裡若重新由 context 自己挑一個網址，就會有一天兩邊不一致，
         // 而症狀是「選單寫連結 A，按下去開 B」，重現不了。
-        guard let command = ContextMenuCommand(rawValue: command),
-              let url = ContextMenuBuilder.url(for: command, in: Self.snapshot(from: context)) else {
+        guard let command = ContextMenuCommand(rawValue: command) else { return false }
+        if !ContextMenuBuilder.requiresURL(command) {
+            // 檢查元素：用右鍵那一點（CEF 給的 view 座標）。沒有座標就只開 DevTools。
+            let x = (context[ScopeContextMenuKeyX] as? NSNumber)?.doubleValue
+            let y = (context[ScopeContextMenuKeyY] as? NSNumber)?.doubleValue
+            return MainActor.assumeIsolated {
+                if let x, let y {
+                    browserView.showDevToolsInspectingPoint(NSPoint(x: x, y: y))
+                } else {
+                    showDevTools()
+                }
+                return true
+            }
+        }
+        guard let url = ContextMenuBuilder.url(for: command, in: Self.snapshot(from: context)) else {
             return false
         }
         return MainActor.assumeIsolated {
@@ -379,6 +398,8 @@ extension CEFSurface: ScopeBrowserViewDelegate {
                 delegate?.surface(self, requestOpenNewTab: url, foreground: true)
             case .copyLinkAddress, .copyImageAddress:
                 copyToPasteboard(url.absoluteString)
+            case .inspectElement:
+                showDevTools()
             }
             return true
         }

@@ -53,6 +53,8 @@ final class BrowserRootView: NSView {
         // 網址欄是內容區的浮層，所以夾在兩者之間：內容 → 網址欄 → 面板 → strip。
         addSubview(contentContainer)
         addSubview(omnibox)
+        // 候補清單緊接網址欄之後：在內容之上、在面板與 strip 之下。
+        addSubview(omnibox.suggestions)
         addSubview(findBar)
         addSubview(downloadsPanel)
         addSubview(observationPanel)
@@ -125,6 +127,16 @@ final class BrowserRootView: NSView {
             y: contentHeight - OmniboxView.height - OmniboxView.topInset,
             width: max(contentWidth - OmniboxView.horizontalInset * 2, 0),
             height: OmniboxView.height
+        )
+
+        // 歷史候補貼在網址欄正下方，同寬。同樣是浮層（不動 contentContainer）。
+        let suggestionsHeight = min(omnibox.suggestions.preferredHeight,
+                                    max(omnibox.frame.minY - OmniboxSuggestionsView.gap, 0))
+        omnibox.suggestions.frame = NSRect(
+            x: omnibox.frame.minX,
+            y: omnibox.frame.minY - OmniboxSuggestionsView.gap - suggestionsHeight,
+            width: omnibox.frame.width,
+            height: suggestionsHeight
         )
 
         // find bar 靠右上。與網址欄同一條水平線，但兩者寬度加起來仍然

@@ -39,6 +39,10 @@ enum PopupDiagnostics {
 
     // MARK: - 流程
 
+    private static func urlItems(_ items: [[String: Any]]) -> [[String: Any]] {
+        items.filter { ($0["atEnd"] as? Bool) != true }
+    }
+
     private static func start() {
         guard let controller = NSApp.windows
             .compactMap({ $0.windowController as? BrowserWindowController })
@@ -55,17 +59,18 @@ enum PopupDiagnostics {
 
         // --- 第一部分：選單的決定與執行（同步，不需要等頁面）---
 
-        let blank = surface.debugContextMenuItems(link: nil, image: nil)
+        // 「檢查元素」（26505）每個情境都有，這裡只看連結／圖片那幾項。
+        let blank = urlItems(surface.debugContextMenuItems(link: nil, image: nil))
         check(blank.isEmpty, "空白處：沒有自訂項目（選單不會出現「在新分頁開啟連結」）")
 
         let imageURL = URL(string: "https://example.com/pixel.png")!
-        let imageOnly = surface.debugContextMenuItems(link: nil, image: imageURL)
+        let imageOnly = urlItems(surface.debugContextMenuItems(link: nil, image: imageURL))
         check(imageOnly.count == 2, "圖片：2 個自訂項目")
         check(imageOnly.first?["title"] as? String == "在新分頁開啟圖片",
               "圖片的第一個項目是「在新分頁開啟圖片」")
 
         let linkURL = targetPageURL
-        let linkItems = surface.debugContextMenuItems(link: linkURL, image: nil)
+        let linkItems = urlItems(surface.debugContextMenuItems(link: linkURL, image: nil))
         check(linkItems.count == 2, "連結：2 個自訂項目")
         check(linkItems.first?["title"] as? String == "在新分頁開啟連結",
               "連結的第一個項目是「在新分頁開啟連結」")

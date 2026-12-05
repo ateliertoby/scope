@@ -52,6 +52,10 @@ public final class TabStore {
     @ObservationIgnored
     public var onLoadFailed: ((UUID) -> Void)?
 
+    /// 某個分頁的標題更新了（M4 M1：歷史記錄晚到的標題）。
+    @ObservationIgnored
+    public var onTitleUpdated: ((UUID) -> Void)?
+
     @ObservationIgnored
     private var closed = ClosedTabStack()
 
@@ -400,6 +404,7 @@ extension TabStore: ContentSurfaceDelegate {
         guard let tab = tab(for: surface) else { return }
         sync(tab, from: surface)
         notify()
+        onTitleUpdated?(tab.id)
     }
 
     public func surfaceDidUpdateURL(_ surface: any ContentSurface) {

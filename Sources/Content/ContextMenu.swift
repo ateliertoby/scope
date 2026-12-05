@@ -38,6 +38,8 @@ public enum ContextMenuCommand: Int, Sendable, CaseIterable {
     case copyLinkAddress = 26502
     case openImageInNewTab = 26503
     case copyImageAddress = 26504
+    /// 檢查元素（M4 M1）。不需要網址：它作用在「右鍵按下的那一點」。
+    case inspectElement = 26505
 }
 
 /// 一個選單項目的「決定」（不含 UI）。
@@ -45,11 +47,16 @@ public struct ContextMenuItem: Equatable, Sendable {
     public var command: ContextMenuCommand
     public var title: String
     public var enabled: Bool
+    /// 放在預設選單的最後（而不是最前）。「檢查元素」在每個瀏覽器都是最後一項，
+    /// 放在最前面會令「在新分頁開啟連結」的肌肉記憶失效。
+    public var atEnd: Bool
 
-    public init(command: ContextMenuCommand, title: String, enabled: Bool = true) {
+    public init(command: ContextMenuCommand, title: String, enabled: Bool = true,
+                atEnd: Bool = false) {
         self.command = command
         self.title = title
         self.enabled = enabled
+        self.atEnd = atEnd
     }
 }
 
@@ -59,9 +66,15 @@ public struct ContextMenuItem: Equatable, Sendable {
 /// - **沒有連結就沒有連結相關的項目**（不是灰掉 —— 面板裡出現灰項目是
 ///   M1 C4 已經定下的規矩：不出現比出現但按不下去好）。
 /// - 連結與圖片各自獨立判斷，`<a><img></a>` 兩組都出，連結在前。
+/// - 「檢查元素」永遠在，而且排在預設選單最後（`atEnd`）。
 /// - 不提供「另存圖片」：那需要下載路徑（C3），現在給一個按下去會沒反應的
 ///   項目比不給更差。
 public enum ContextMenuBuilder {
+
+    /// 這個命令是否靠網址執行。`inspectElement` 不是。
+    public static func requiresURL(_ command: ContextMenuCommand) -> Bool {
+        command != .inspectElement
+    }
 
     public static func items(for context: ContextMenuContext) -> [ContextMenuItem] {
         var items: [ContextMenuItem] = []
@@ -76,10 +89,14 @@ public enum ContextMenuBuilder {
             items.append(ContextMenuItem(command: .copyImageAddress, title: "複製圖片網址"))
         }
 
+        // 任何位置都可以檢查（空白處也是一個元素）。
+        items.append(ContextMenuItem(command: .inspectElement, title: "檢查元素", atEnd: true))
+
         return items
     }
 
-    /// 某個命令要用哪個網址。`nil` = 這個情境不該出現這個命令。
+    /// 某個命令要用哪個網址。`nil` = 這個情境不該出現這個命令，
+    /// 或者這個命令本來就不需要網址（`requiresURL == false`）。
     ///
     /// 放在這裡而不是在執行的地方，是為了讓「選單顯示甚麼」與
     /// 「按下去做甚麼」用同一份判斷：兩邊各寫一次，就一定會有一天不一致，
@@ -92,6 +109,8 @@ public enum ContextMenuBuilder {
             return context.linkURL
         case .openImageInNewTab, .copyImageAddress:
             return context.imageURL
+        case .inspectElement:
+            return nil
         }
     }
 }
