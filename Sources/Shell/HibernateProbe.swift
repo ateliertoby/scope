@@ -136,8 +136,7 @@ enum HibernateProbe {
                 // 純色頁的「顏色種類」是 1 —— 那是這一組的控制組：
                 // 如果它在同一個函式下量到很多顏色，量「有沒有內容」這把尺就是壞的。
                 captureRichness(label: "藍頁（控制組，應該幾乎單色）", expectContent: false)
-                runPDFCheck { [weak surface] in
-                    guard let surface else { return done() }
+                runPDFCheck {
                     surface.load(richPage)
                     after(1.8) {
                         captureRichness(label: "內容頁（文字＋色塊＋漸變）", expectContent: true)

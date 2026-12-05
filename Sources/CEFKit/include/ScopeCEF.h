@@ -327,6 +327,25 @@ extern NSString *const ScopeContextMenuKeyY;
 /// 這一層只負責轉發字串，不判斷它是不是一個合理的數字。
 @property (nonatomic, copy, nullable) void (^scrollReportHandler)(NSString *raw);
 
+#pragma mark Console 警告／錯誤（M4 M2）
+
+/// `consoleMessageHandler` 的 `level` 原值（＝ CEF 的 `cef_log_severity_t`；
+/// `.mm` 裡有 `static_assert` 釘住兩邊一致）。Swift 看不到 CEF 的 C++ 標頭，
+/// 所以在這裡給它一份。
+typedef NS_ENUM(NSInteger, ScopeConsoleLevel) {
+  ScopeConsoleLevelWarning = 3,
+  ScopeConsoleLevelError = 4,
+  ScopeConsoleLevelFatal = 5,
+};
+
+/// 頁面的 `console.warn`／`console.error`（以及未捕捉的例外）。
+///
+/// 只轉發 `level >= LOGSEVERITY_WARNING`，`SCOPE:` 內部通道永遠不會到這裡。
+/// 轉發之後 CEF 照樣處理那一條訊息（`OnConsoleMessage` 仍然回 false）。
+/// 在 UI 執行緒（＝主執行緒）呼叫。
+@property (nonatomic, copy, nullable) void (^consoleMessageHandler)
+    (NSInteger level, NSString *message, NSString *source, NSInteger line);
+
 #pragma mark 診斷（不需要螢幕截圖權限）
 
 /// 在頁面的主 frame 執行一段 **JS 表達式**，把 `String(結果)` 交回。

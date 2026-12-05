@@ -181,6 +181,16 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     /// 否則兩邊會互相搶事件（排空是消費性的，搶輸那邊永遠顯示 0）。
     private(set) lazy var observation = ObservationFeed()
 
+    /// M4 M2：Agent bridge 的唯讀語境（console 收集、分頁快照、截圖）。
+    /// 邏輯全在 `AgentContextProvider.swift`，這裡只有建立與接線。
+    private(set) lazy var agentContext = AgentContextProvider(
+        store: store,
+        scrolls: scrolls,
+        observation: { [weak self] in self?.observation },
+        window: { [weak self] in self?.window },
+        content: { [weak self] in self?.rootView.contentContainer }
+    )
+
     private var tabStrip: TabStripView { rootView.tabStrip }
     private var container: ContentContainerView { rootView.contentContainer }
 
@@ -275,6 +285,10 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
             (surface as? CEFSurface)?.scrollReportHandler = { [weak self] surface, raw in
                 self?.noteScrollReport(surface, raw: raw)
             }
+            (surface as? CEFSurface)?.consoleMessageHandler = { [weak self] surface, level, message, source, line in
+                self?.agentContext.noteConsole(surface, level: level, message: message,
+                                               source: source, line: line)
+            }
         }
 
         store.onChange = { [weak self] in
@@ -286,6 +300,7 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
             self?.snapshots.deleteAll(for: id)
             self?.frames.discard(for: id)
             self?.scrolls.discard(for: id)
+            self?.agentContext.tabClosed(id)
             self?.activity[id] = nil
             self?.pendingRestoreScroll[id] = nil
             // 還原到一半被關掉：那一層 overlay 與 trace 一起收掉。
@@ -303,6 +318,10 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         // M4 M1：歷史記錄（只記 http/https，判斷在 SessionCoordinator）。
         store.onTitleUpdated = { [weak self] id in
             self?.recordHistory(for: id, titleOnly: true)
+        }
+        // M4 M2：上一頁的 console 錯誤／失敗請求不屬於新的一頁。
+        store.onLoadStarted = { [weak self] id in
+            self?.agentContext.navigationStarted(id)
         }
 
         tabStrip.onSelect = { [weak self] id in
@@ -1857,8 +1876,8 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
                     self.scrolls.noteReport(String(format: "%.2f", actual), for: id)
                     return completion(actual)
                 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-                    self?.applyScroll(target: target, on: surface, for: id,
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                    self.applyScroll(target: target, on: surface, for: id,
                                       attempt: attempt + 1, completion: completion)
                 }
             }

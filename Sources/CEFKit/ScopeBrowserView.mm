@@ -605,6 +605,20 @@ class ScopeClient : public CefClient,
       [view_ cefProbeResult:text];
       return true;
     }
+    // M4 M2：warning/error 交給殼層收集（給 Agent bridge）。仍然回 false，
+    // CEF 對這條訊息的正常處理不變。
+    static_assert(static_cast<NSInteger>(LOGSEVERITY_WARNING) == ScopeConsoleLevelWarning &&
+                      static_cast<NSInteger>(LOGSEVERITY_ERROR) == ScopeConsoleLevelError &&
+                      static_cast<NSInteger>(LOGSEVERITY_FATAL) == ScopeConsoleLevelFatal,
+                  "ScopeConsoleLevel 必須與 cef_log_severity_t 一致");
+    if (level >= LOGSEVERITY_WARNING && level != LOGSEVERITY_DISABLE) {
+      ScopeBrowserView *view = view_;
+      void (^handler)(NSInteger, NSString *, NSString *, NSInteger) = view.consoleMessageHandler;
+      if (handler != nil) {
+        handler(static_cast<NSInteger>(level), text, NSStringFromCef(source),
+                static_cast<NSInteger>(line));
+      }
+    }
     return false;
   }
 

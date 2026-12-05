@@ -57,6 +57,19 @@ public final class CEFSurface: NSObject, ContentSurface {
     /// （那時分頁還不存在），而是在回報到達時由 surface 找回分頁。
     public var scrollReportHandler: (((any ContentSurface), String) -> Void)?
 
+    /// 頁面的 console 警告／錯誤（M4 M2）。參數：surface、`"warning"`／`"error"`、
+    /// 訊息、來源網址、行號。與 `scrollReportHandler` 同一個理由帶上 surface 自己。
+    public var consoleMessageHandler: (((any ContentSurface), String, String, String, Int) -> Void)?
+
+    /// CEF 的嚴重度 → bridge 的字串。低於 warning 回 nil（不收）。
+    nonisolated static func consoleLevelName(_ level: Int) -> String? {
+        switch level {
+        case ScopeConsoleLevel.warning.rawValue: return "warning"
+        case ScopeConsoleLevel.error.rawValue, ScopeConsoleLevel.fatal.rawValue: return "error"
+        default: return nil
+        }
+    }
+
     /// 使用者眼中的網址。內部頁面（新分頁）也會映射回 `about:blank`，
     /// 不讓 `file:///…/newtab.html` 漏到 UI 上。
     private var logicalURL: URL?
@@ -99,6 +112,12 @@ public final class CEFSurface: NSObject, ContentSurface {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.scrollReportHandler?(self, raw)
+            }
+        }
+        browser.consoleMessageHandler = { [weak self] level, message, source, line in
+            MainActor.assumeIsolated {
+                guard let self, let name = Self.consoleLevelName(level) else { return }
+                self.consoleMessageHandler?(self, name, message, source, line)
             }
         }
         CEFSurfaceRegistry.add(self)

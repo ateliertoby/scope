@@ -302,7 +302,23 @@ public struct NetworkLedger: Sendable {
     private var lastSequence: Int64?
     private var slowest: [SlowCandidate] = []
 
+    /// 每個分頁最多保留幾條失敗請求（M4 M2，給 bridge 的 `/active/errors`）。
+    public static let failedRequestsPerTab = 50
+
+    /// 每個分頁最近的失敗請求（4xx／5xx／0）。與總量無關，不參與 `isConsistent`。
+    private var failures = PerTabRing<FailedRequestEntry>(capacity: NetworkLedger.failedRequestsPerTab)
+
     public init() {}
+
+    /// 某個分頁最近的失敗請求（由舊到新，最多 `failedRequestsPerTab` 條）。
+    public func failedRequests(for tabID: UUID) -> [FailedRequestEntry] {
+        failures.entries(for: tabID)
+    }
+
+    /// 分頁關閉或導航開始時丟掉它的失敗請求。
+    public mutating func clearFailedRequests(for tabID: UUID) {
+        failures.clear(for: tabID)
+    }
 
     /// 同步引擎那邊的累計計數器（**絕對值，不是增量**）。
     ///
@@ -348,6 +364,14 @@ public struct NetworkLedger: Sendable {
         }
         if event.durationMS > 0 || event.type == .document || event.type == .xhr {
             insertSlowCandidate(event)
+        }
+
+        if let tabID = event.tabID, FailedRequestEntry.isFailure(httpStatus: event.httpStatus) {
+            failures.append(FailedRequestEntry(url: event.url,
+                                               type: event.type.rawValue,
+                                               httpStatus: event.httpStatus,
+                                               durationMS: event.durationMS),
+                            for: tabID)
         }
 
         guard let tabID = event.tabID else {

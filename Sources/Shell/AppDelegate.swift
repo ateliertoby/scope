@@ -8,6 +8,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var windowController: BrowserWindowController?
 
+    /// M4 M2：本機 Agent bridge（`127.0.0.1:19222`）。啟動失敗不影響 app。
+    private var agentBridge: AgentBridgeServer?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let controller = BrowserWindowController(mode: .primary)
         WindowManager.shared.registerPrimary(controller)
@@ -24,6 +27,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 里程碑量測點：`showWindow` 之後 window 已經在畫面上（不一定已繪製完，
         // 但這正是「使用者見到視窗」的時刻）。首頁載入完成由 `CEFSurface` 標記。
         StartupTrace.mark(.windowVisible)
+
+        // 永遠問「現在前面那個視窗」：Agent 要的是使用者眼前的分頁。
+        let bridge = AgentBridgeServer(config: .resolve()) {
+            WindowManager.shared.frontController?.agentContext
+        }
+        bridge.start()
+        agentBridge = bridge
     }
 
     /// 系統要我們開啟一些網址或檔案：`open -a Scope <url>`、雙擊 `.html`、
@@ -57,6 +67,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 走 manager 而不是自己那一個：C6 之後可能有多個視窗，而只有
         // primary 有會話要寫（secondary 根本沒有開資料庫）。
         WindowManager.shared.prepareForTermination()
+        agentBridge?.stop()
+        agentBridge = nil
     }
 
     // MARK: - 服務（C7）

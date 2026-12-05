@@ -56,6 +56,10 @@ public final class TabStore {
     @ObservationIgnored
     public var onTitleUpdated: ((UUID) -> Void)?
 
+    /// 某個分頁的主 frame **開始載入**（M4 M2：清掉上一頁的 console 錯誤）。
+    @ObservationIgnored
+    public var onLoadStarted: ((UUID) -> Void)?
+
     @ObservationIgnored
     private var closed = ClosedTabStack()
 
@@ -388,6 +392,7 @@ extension TabStore: ContentSurfaceDelegate {
         guard let tab = tab(for: surface) else { return }
         tab.isLoading = true
         notify()
+        onLoadStarted?(tab.id)
     }
 
     public func surfaceDidFinishLoading(_ surface: any ContentSurface) {

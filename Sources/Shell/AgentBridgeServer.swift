@@ -1,0 +1,297 @@
+import AppKit
+import Browser
+import Foundation
+import Network
+
+/// 本機 Agent Bridge（M4 M2）：`127.0.0.1:19222`，Bearer token，唯讀。
+///
+/// 這一層**只搬 bytes**：解析、驗證、回應格式全部在 `Browser/BridgeHTTP.swift`
+/// （可以不開 socket 就測）。這裡做的是 socket 生命週期、逾時、併發上限，
+/// 與把路由交給主執行緒上的 `AgentContextProvider`。
+///
+/// 為甚麼整個跑在主佇列：所有資料（分頁、console 環、JS 執行、截圖）本來就只能
+/// 在主執行緒碰。請求量是「Agent 偶爾問一下」，不值得為它多一條執行緒與一層鎖。
+/// 所有 I/O 都是非同步回呼，不會卡住 UI。
+@MainActor
+final class AgentBridgeServer {
+
+    /// 同時開著的連線上限。超過直接關掉新的 —— 本機只有 Agent 在用，
+    /// 有幾十條同時來就是有東西在亂打。
+    static let maxConnections = 16
+
+    /// 一條連線由接受到回應送完的時間上限（含 `/active` 的 JS 1.5 秒）。
+    static let connectionTimeout: TimeInterval = 5
+
+    static let version = "m4-m2"
+
+    let config: BridgeConfig
+    private let provider: () -> AgentContextProvider?
+
+    private var listener: NWListener?
+    private var connections: [ObjectIdentifier: Connection] = [:]
+    private var token = ""
+    /// token 檔是我們寫的（`stop` 只刪自己寫的那一份）。
+    private var wroteToken = false
+
+    private(set) var isReady = false
+
+    /// 每條連線的狀態。
+    @MainActor
+    private final class Connection {
+        let connection: NWConnection
+        var buffer = Data()
+        var responding = false
+        var finished = false
+        var timeout: DispatchWorkItem?
+
+        init(_ connection: NWConnection) {
+            self.connection = connection
+        }
+    }
+
+    init(config: BridgeConfig, provider: @escaping () -> AgentContextProvider?) {
+        self.config = config
+        self.provider = provider
+    }
+
+    // MARK: - 生命週期
+
+    /// 啟動。任何失敗都只寫 log，**不影響 app 啟動**（port 被佔、token 寫不進去）。
+    func start() {
+        guard listener == nil else { return }
+        guard config.enabled else {
+            NSLog("[bridge] 未啟動：%@", config.disabledReason ?? "停用")
+            return
+        }
+        guard let port = NWEndpoint.Port(rawValue: config.port) else { return }
+
+        do {
+            token = try BridgeToken.generate()
+        } catch {
+            NSLog("[bridge] 未啟動：無法產生 token（%@）", String(describing: error))
+            return
+        }
+
+        let parameters = NWParameters.tcp
+        // 只綁 loopback：別台機連不到，跟防火牆設定無關。
+        parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: port)
+        parameters.acceptLocalOnly = true
+        parameters.allowLocalEndpointReuse = true
+
+        let listener: NWListener
+        do {
+            // port 只放在 `requiredLocalEndpoint`：`NWListener(using:on:)` 再給一次
+            // port 會得到 EINVAL（實測），而只給 `on:` 又會綁到所有介面。
+            listener = try NWListener(using: parameters)
+        } catch {
+            NSLog("[bridge] 未啟動：%@", String(describing: error))
+            return
+        }
+        listener.stateUpdateHandler = { [weak self, weak listener] state in
+            MainActor.assumeIsolated {
+                guard let self, let listener, self.listener === listener else { return }
+                self.listenerStateChanged(state)
+            }
+        }
+        listener.newConnectionHandler = { [weak self, weak listener] connection in
+            MainActor.assumeIsolated {
+                guard let self, let listener, self.listener === listener, self.isReady else {
+                    connection.cancel()
+                    return
+                }
+                self.accept(connection)
+            }
+        }
+        self.listener = listener
+        listener.start(queue: .main)
+    }
+
+    func stop() {
+        listener?.cancel()
+        listener = nil
+        isReady = false
+        for connection in connections.values {
+            connection.timeout?.cancel()
+            connection.connection.cancel()
+        }
+        connections.removeAll()
+        // 只刪自己寫的、而且內容仍然是自己的 token（另一個實例可能已經接手）。
+        if wroteToken, BridgeToken.readToken(at: config.tokenPath) == token {
+            unlink(config.tokenPath.path)
+        }
+        wroteToken = false
+    }
+
+    private func listenerStateChanged(_ state: NWListener.State) {
+        switch state {
+        case .ready:
+            // 綁到了才寫 token：搶不到 port 的第二個實例不可以覆寫第一個的 token。
+            do {
+                try BridgeToken.writeToken(token, to: config.tokenPath)
+                wroteToken = true
+                isReady = true
+                NSLog("[bridge] 已啟動：http://127.0.0.1:%d（token：%@）",
+                      Int(config.port), config.tokenPath.path)
+            } catch {
+                NSLog("[bridge] token 寫不進 %@（%@）—— 關閉 bridge",
+                      config.tokenPath.path, String(describing: error))
+                stop()
+            }
+        case .failed(let error):
+            NSLog("[bridge] 已停止：%@（port %d 可能已被佔用）",
+                  String(describing: error), Int(config.port))
+            stop()
+        case .waiting(let error):
+            // 例如 port 被佔：不要在背景一直等，直接放手。
+            NSLog("[bridge] 無法監聽 port %d：%@", Int(config.port), String(describing: error))
+            stop()
+        default:
+            break
+        }
+    }
+
+    // MARK: - 連線
+
+    private func accept(_ nwConnection: NWConnection) {
+        guard connections.count < Self.maxConnections else {
+            nwConnection.cancel()
+            return
+        }
+        let connection = Connection(nwConnection)
+        connections[ObjectIdentifier(connection)] = connection
+
+        let timeout = DispatchWorkItem { [weak self, weak connection] in
+            MainActor.assumeIsolated {
+                guard let self, let connection else { return }
+                self.respond(.error(status: 408, message: "request timeout"), on: connection)
+            }
+        }
+        connection.timeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.connectionTimeout, execute: timeout)
+
+        nwConnection.stateUpdateHandler = { [weak self, weak connection] state in
+            MainActor.assumeIsolated {
+                guard let self, let connection else { return }
+                switch state {
+                case .failed, .cancelled:
+                    self.finish(connection)
+                default:
+                    break
+                }
+            }
+        }
+        nwConnection.start(queue: .main)
+        receive(on: connection)
+    }
+
+    private func receive(on connection: Connection) {
+        connection.connection.receive(minimumIncompleteLength: 1,
+                                      maximumLength: BridgeHTTPParser.maxRequestSize + 1) {
+            [weak self, weak connection] data, _, isComplete, error in
+            MainActor.assumeIsolated {
+                guard let self, let connection, !connection.finished else { return }
+                if let data { connection.buffer.append(data) }
+                switch BridgeHTTPParser.parse(connection.buffer) {
+                case .incomplete:
+                    if isComplete || error != nil {
+                        self.finish(connection)
+                    } else {
+                        self.receive(on: connection)
+                    }
+                case .failure(let response):
+                    self.respond(response, on: connection)
+                case .complete(let request):
+                    self.handle(request, on: connection)
+                }
+            }
+        }
+    }
+
+    private func respond(_ response: BridgeHTTPResponse, on connection: Connection) {
+        guard !connection.finished, !connection.responding else { return }
+        connection.responding = true
+        connection.timeout?.cancel()
+        // 保持寫入逾時：若對端停止讀資料，連線槽仍會被強制回收。
+        let sendTimeout = DispatchWorkItem { [weak self, weak connection] in
+            MainActor.assumeIsolated {
+                guard let self, let connection else { return }
+                self.finish(connection)
+            }
+        }
+        connection.timeout = sendTimeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.connectionTimeout, execute: sendTimeout)
+        connection.connection.send(content: response.serialized(),
+                                   contentContext: .finalMessage,
+                                   isComplete: true,
+                                   completion: .contentProcessed { [weak self, weak connection] _ in
+            MainActor.assumeIsolated {
+                guard let self, let connection else { return }
+                self.finish(connection)
+            }
+        })
+    }
+
+    private func finish(_ connection: Connection) {
+        guard !connection.finished else { return }
+        connection.finished = true
+        connection.timeout?.cancel()
+        connection.connection.cancel()
+        connections.removeValue(forKey: ObjectIdentifier(connection))
+    }
+
+    // MARK: - 路由
+
+    private func handle(_ request: BridgeRequest, on connection: Connection) {
+        if let rejection = BridgeSecurity.validate(request: request,
+                                                   expectedToken: token,
+                                                   port: config.port) {
+            respond(rejection, on: connection)
+            return
+        }
+        route(request) { [weak self, weak connection] response in
+            guard let self, let connection else { return }
+            self.respond(response, on: connection)
+        }
+    }
+
+    /// 已通過安全閘的請求 → 回應。`internal` 給測試直接呼叫。
+    func route(_ request: BridgeRequest,
+               completion: @escaping @MainActor (BridgeHTTPResponse) -> Void) {
+        let route = BridgeRoute(path: request.path)
+        if route == .health {
+            return completion(.json(body: BridgeHealth(version: Self.version)))
+        }
+        if route == .notFound {
+            return completion(.error(status: 404, message: "not found"))
+        }
+        guard let provider = provider() else {
+            return completion(.error(status: 503, message: "no browser window"))
+        }
+
+        switch route {
+        case .tabs:
+            completion(.json(body: provider.tabs()))
+        case .active:
+            provider.activeContext { context in
+                guard let context else {
+                    return completion(.error(status: 503, message: "no active tab"))
+                }
+                completion(.json(body: context))
+            }
+        case .activeErrors:
+            guard let payload = provider.activeErrors() else {
+                return completion(.error(status: 503, message: "no active tab"))
+            }
+            completion(.json(body: payload))
+        case .activeScreenshot:
+            switch provider.activeScreenshotPNG() {
+            case .success(let data):
+                completion(.png(data: data))
+            case .failure(let error):
+                completion(.error(status: 503, message: error.message))
+            }
+        case .health, .notFound:
+            break
+        }
+    }
+}

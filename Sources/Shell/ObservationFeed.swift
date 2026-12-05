@@ -145,6 +145,17 @@ final class ObservationFeed {
         cpuHistory = [:]
     }
 
+    // MARK: - 失敗請求（M4 M2，Agent bridge）
+
+    /// 某個分頁最近的失敗請求（4xx／5xx／0）。最多 50 條，到最近一次排空為止。
+    func failedRequests(for id: UUID) -> [FailedRequestEntry] {
+        ledger.failedRequests(for: id)
+    }
+
+    func clearFailedRequests(for id: UUID) {
+        ledger.clearFailedRequests(for: id)
+    }
+
     // MARK: - 量一次
 
     @discardableResult
