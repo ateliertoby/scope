@@ -305,3 +305,114 @@ struct HistoryStoreTests {
         #expect(try store.searchHistory(query: "", now: 2000).count == 6)
     }
 }
+
+// MARK: - inlineCompletion
+
+@Suite("歷史：行內補全")
+struct InlineCompletionTests {
+
+    private func entry(_ url: String, _ title: String = "") -> HistoryEntry {
+        HistoryEntry(url: url, title: title, visitCount: 1, lastVisited: 0)
+    }
+
+    private func complete(_ typed: String, _ urls: [String]) -> InlineCompletion? {
+        HistoryRanker.inlineCompletion(for: typed, topMatches: urls.map { entry($0) })
+    }
+
+    @Test("沒打 / ：只補到 host，目標是 origin（去掉 www.）")
+    func hostOnly() {
+        let c = complete("goo", ["https://www.google.com/search?q=swift"])
+        #expect(c == InlineCompletion(fullText: "google.com", suffix: "gle.com",
+                                      targetURL: "https://google.com"))
+    }
+
+    @Test("host 帶 port")
+    func hostWithPort() {
+        let c = complete("loc", ["http://localhost:5273/dashboard"])
+        #expect(c == InlineCompletion(fullText: "localhost:5273", suffix: "alhost:5273",
+                                      targetURL: "http://localhost:5273"))
+    }
+
+    @Test("深層網址打 git 也只補 github.com")
+    func deepURLStillHostOnly() {
+        let c = complete("git", ["https://github.com/foo/bar/pull/12345"])
+        #expect(c?.fullText == "github.com")
+        #expect(c?.targetURL == "https://github.com")
+    }
+
+    @Test("打了 / ：補完整路徑，目標是原網址")
+    func pathCompletion() {
+        let c = complete("github.com/ap", ["https://github.com/apple/swift"])
+        #expect(c == InlineCompletion(fullText: "github.com/apple/swift", suffix: "ple/swift",
+                                      targetURL: "https://github.com/apple/swift"))
+    }
+
+    @Test("路徑補全保留網址原本的大小寫")
+    func pathKeepsURLCasing() {
+        let c = complete("github.com/ap", ["https://github.com/Apple/Swift"])
+        #expect(c?.fullText == "github.com/apple/Swift")
+        #expect(c?.suffix == "ple/Swift")
+    }
+
+    @Test("打了 scheme：補完整網址")
+    func schemeCompletion() {
+        let c = complete("https://git", ["https://github.com/apple/swift"])
+        #expect(c == InlineCompletion(fullText: "https://github.com/apple/swift",
+                                      suffix: "hub.com/apple/swift",
+                                      targetURL: "https://github.com/apple/swift"))
+        // 歷史是 www. 開頭，打的沒有 www. 也要能補。
+        let www = complete("https://goo", ["https://www.google.com/"])
+        #expect(www?.fullText == "https://google.com/")
+        #expect(www?.targetURL == "https://www.google.com/")
+    }
+
+    @Test("打了 www. 就照 www. 補")
+    func typedWWW() {
+        let c = complete("www.goo", ["https://www.google.com/x"])
+        #expect(c?.fullText == "www.google.com")
+        #expect(c?.targetURL == "https://www.google.com")
+    }
+
+    @Test("保留使用者打的大小寫")
+    func preservesTypedCasing() {
+        let c = complete("Goo", ["https://www.google.com/"])
+        #expect(c?.fullText == "Google.com")
+        #expect(c?.suffix == "gle.com")
+    }
+
+    @Test("空字串、含空白：不補")
+    func whitespaceOrEmpty() {
+        let urls = ["https://www.google.com/"]
+        #expect(complete("", urls) == nil)
+        #expect(complete("goo ", urls) == nil)
+        #expect(complete(" goo", urls) == nil)
+        #expect(complete("goo gle", urls) == nil)
+    }
+
+    @Test("只有標題或中段匹配：不補")
+    func nonPrefixMatches() {
+        let titled = [entry("https://example.com/", "Google Docs")]
+        #expect(HistoryRanker.inlineCompletion(for: "goo", topMatches: titled) == nil)
+        #expect(complete("oogle", ["https://www.google.com/"]) == nil)
+        #expect(complete("hub.com/ap", ["https://github.com/apple/swift"]) == nil)
+    }
+
+    @Test("已經打完整個 host：不補（也不跳去別的站）")
+    func exactHost() {
+        #expect(complete("google.com", ["https://www.google.com/search?q=x"]) == nil)
+        #expect(complete("google.com", ["https://google.com/", "https://google.com.tw/"]) == nil)
+        #expect(complete("github.com/apple/swift", ["https://github.com/apple/swift"]) == nil)
+    }
+
+    @Test("依排序取第一個能補的")
+    func firstMatchingEntryWins() {
+        let c = complete("g", ["https://example.com/g", "https://gitlab.com/", "https://github.com/"])
+        #expect(c?.fullText == "gitlab.com")
+    }
+
+    @Test("非 http(s) 或沒有 host 的項目跳過")
+    func skipsUnparseable() {
+        let c = complete("ex", ["file:///example", "https://example.org/a"])
+        #expect(c?.targetURL == "https://example.org")
+    }
+}

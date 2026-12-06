@@ -79,6 +79,8 @@ final class OmniboxView: NSView {
     /// 收起編輯狀態：清候補、輸入框還原成目前網址。網址欄本身仍然顯示。
     func dismiss() {
         isPresenting = false
+        activeInlineCompletion = nil
+        suppressInlineCompletion = false
         suggestions.clear()
         field.stringValue = displayURL
         updateColors()
@@ -104,6 +106,42 @@ final class OmniboxView: NSView {
     func showSuggestions(_ entries: [HistoryEntry]) {
         guard isPresenting else { return }
         suggestions.update(entries)
+        applyInlineCompletion(from: entries)
+    }
+
+    // MARK: - 行內補全
+
+    /// 剛按了刪除鍵：這一次文字變更不要再補回去（否則反白的建議刪掉又冒出來，
+    /// 使用者永遠刪不掉）。下一次往前打字時由 `controlTextDidChange` 重設。
+    private var suppressInlineCompletion = false
+    /// 目前輸入框裡反白的那段建議；Enter 時用它的 `targetURL`。
+    private var activeInlineCompletion: InlineCompletion?
+    /// 我們自己改輸入框文字時為 true，避免當成使用者輸入。
+    private var isApplyingInlineCompletion = false
+
+    /// 輸入框變成 `typed|suffix`（suffix 反白）。只在「使用者剛往尾端打了一個字」
+    /// 這種毫無歧義的情況下做：
+    /// - IME 組字中（注音、拼音、假名）**絕對不碰** —— 改掉 marked text 會打斷組字；
+    /// - 游標不在尾端或有選取範圍：使用者在中間編輯，補全會把他的字蓋掉。
+    private func applyInlineCompletion(from entries: [HistoryEntry]) {
+        guard isPresenting,
+              !suppressInlineCompletion,
+              let editor = field.currentEditor() as? NSTextView,
+              !editor.hasMarkedText() else { return }
+        let typed = editor.string
+        let length = (typed as NSString).length
+        let selection = editor.selectedRange()
+        guard selection.location == length, selection.length == 0,
+              let completion = HistoryRanker.inlineCompletion(for: typed, topMatches: entries)
+        else { return }
+
+        isApplyingInlineCompletion = true
+        defer { isApplyingInlineCompletion = false }
+        activeInlineCompletion = completion
+        editor.string = completion.fullText
+        // NSRange 是 UTF-16 單位：用 NSString.length，非 ASCII 字元才不會選歪。
+        editor.setSelectedRange(NSRange(location: length,
+                                        length: (completion.suffix as NSString).length))
     }
 
     /// 正在編輯（⌘L 或點進輸入框）。鍵盤守衛（`focusActiveContent`）靠它判斷
@@ -116,8 +154,17 @@ final class OmniboxView: NSView {
     var currentText: String { field.stringValue }
 
     @objc private func commit() {
-        // 有高亮的候補就用它的網址；否則照舊用輸入框的原文。
-        onCommit?(suggestions.selectedEntry?.url ?? field.stringValue)
+        // 優先順序：↑／↓ 高亮的候補 > 仍然有效的行內補全 > 輸入框原文。
+        if let url = suggestions.selectedEntry?.url {
+            onCommit?(url)
+            return
+        }
+        let text = field.stringValue
+        if let completion = activeInlineCompletion, completion.fullText == text {
+            onCommit?(completion.targetURL)
+            return
+        }
+        onCommit?(text)
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -147,12 +194,25 @@ extension OmniboxView: NSTextFieldDelegate {
             onCancel?()
             return true
         }
+        // 刪除：記下「這次變更不要補全」，然後交回 AppKit 照常刪。
+        // 有反白的建議時，第一下 Backspace 只會刪掉反白那段，使用者打的字原封不動。
+        if selector == #selector(NSResponder.deleteBackward(_:))
+            || selector == #selector(NSResponder.deleteForward(_:))
+            || selector == #selector(NSResponder.deleteWordBackward(_:))
+            || selector == #selector(NSResponder.deleteToBeginningOfLine(_:)) {
+            suppressInlineCompletion = true
+            activeInlineCompletion = nil
+            return false
+        }
         // ↑／↓ 只在有候補時攔下；沒有候補時交回 field editor（移到行首／行尾）。
+        // 明確選了下拉清單的某一列，就不再沿用行內補全的目標。
         if selector == #selector(NSResponder.moveDown(_:)), !suggestions.entries.isEmpty {
+            activeInlineCompletion = nil
             suggestions.moveSelection(by: 1)
             return true
         }
         if selector == #selector(NSResponder.moveUp(_:)), !suggestions.entries.isEmpty {
+            activeInlineCompletion = nil
             suggestions.moveSelection(by: -1)
             return true
         }
@@ -164,8 +224,13 @@ extension OmniboxView: NSTextFieldDelegate {
     }
 
     func controlTextDidChange(_ notification: Notification) {
+        guard !isApplyingInlineCompletion else { return }
         beginEditingSession()
+        activeInlineCompletion = nil
+        // `onQueryChanged` 同步呼叫 `showSuggestions(_:)`；之後才重設，
+        // 刪除鍵造成的這一次變更才不會被補回去。
         onQueryChanged?(field.stringValue)
+        suppressInlineCompletion = false
     }
 
     /// 失焦（例如點回頁面）＝ 放棄編輯。
