@@ -2,6 +2,27 @@
 
 All notable changes to `scope` are documented in this file.
 
+## [0.2.0] - 2026-12-07
+
+### Added
+- **First-Class Browser Use — Autopilot Handover / Takeover Model (`M5`)**:
+  - Explicit per-tab `control` (`manual` / `autopilot`) and `origin` (`user` / `agent`) states in `TabModel` and `TabStore`, with automatic hibernation protection and a live cap of 8 concurrent Autopilot tabs (`429 Too Many Requests` when exceeded).
+  - Background Autopilot tab mounting (`ContentContainerView.installHidden`) so agents can open, load, inspect, and drive their own tabs in the background without stealing human focus.
+  - Visual Autopilot indicators in `TabStripView` (accent dot and border), a toolbar Handover / Takeover toggle button (`NavigationToolbarView`), and instant human takeover (`AutopilotTakeover`) on `Esc`, mouse click, middle-click, scroll wheel, or typing in the content area.
+  - Hard safety boundary: all mutating endpoints strictly require `control == .autopilot` (returning `409 Conflict` on `manual` tabs), `DELETE /tabs/:id` only closes `origin == .agent && control == .autopilot` tabs, navigation enforces an `http://` / `https://` scheme allowlist, and no arbitrary JS `eval` endpoint is exposed.
+- **Multi-Tab Authenticated Bridge (`127.0.0.1:19222`)**:
+  - Extended `BridgeHTTP` and `AgentBridgeServer` with per-route `POST` / `DELETE` validation, `POST /tabs`, `DELETE /tabs/:id`, `POST /tabs/:id/release`, `GET /tabs/:id`, `GET /tabs/:id/errors`, and `GET /tabs/:id/screenshot` (returns `409` if the target tab is not foreground rather than silently stealing focus).
+- **Low-Token Interactive Snapshot (`@eN`) & Structured Native Actions**:
+  - `GET /tabs/:id/snapshot` (`PageSnapshotScript`) extracts visible interactive elements (`@e1`…`@e200`) with roles, labels, states, and viewport bounds while always redacting `<input type="password">` values.
+  - `POST /tabs/:id/act` (`AgentContextProvider+Act`) executes structured actions (`navigate`, `reload`, `back`, `forward`, `click`, `type`, `press`, `scroll`, `wait`), scrolling target elements into view, flashing a subtle highlight ring, and re-checking Autopilot ownership before async dispatch so mid-flight human takeover aborts cleanly with `409`.
+- **Expanded `scope-ctx` CLI & Global Agent Integration**:
+  - Added `open` (background by default, `--foreground` optional), `close`, `release`, `read`, `snapshot`, `nav`, `reload`, `back`, `forward`, `click`, `type` (`--clear`, `--submit`), `press`, `scroll`, `wait`, plus `--tab` support on `errors` and `shot`.
+  - Added [`skills/scope-browser/SKILL.md`](skills/scope-browser/SKILL.md) (covering Co-Dev self-verification, `⌥⇧I` UI pinning, and human-in-the-loop login/CAPTCHA handoff) and [`scripts/install.sh`](scripts/install.sh) to symlink `scope-ctx` into `~/.local/bin` and install the skill for local coding agents.
+- **Verification**: expanded the Swift test suite to **50 suites / 538 tests**, plus real-app E2E verification of background Unicode/CJK/emoji typing, clicking, error inspection, screenshots, and live `409` takeover enforcement.
+
+### Fixed
+- **Background & unfocused tab input dispatch (`ScopeBrowserView.mm`)**: switched text insertion and key dispatch to CEF DevTools Protocol (`Input.insertText` / `Input.dispatchKeyEvent`) via `ExecuteDevToolsMethod`, fixing dropped keystrokes in hidden/unfocused Autopilot tabs and enabling reliable CJK + emoji input without stealing macOS window focus or triggering false Takeover events.
+
 ## [0.1.0] - 2026-12-06
 
 ### Added
