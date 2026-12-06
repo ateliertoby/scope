@@ -994,6 +994,7 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     @objc func closeTab(_ sender: Any?) { commands.closeTab() }
     @objc func reopenClosedTab(_ sender: Any?) { commands.reopenClosedTab() }
     @objc func reloadPage(_ sender: Any?) { commands.reload() }
+    @objc func stopLoading(_ sender: Any?) { store.activeTab?.surface.stopLoading() }
     @objc func goBack(_ sender: Any?) { commands.goBack() }
     @objc func goForward(_ sender: Any?) { commands.goForward() }
     @objc func showCommandPalette(_ sender: Any?) { commands.showPalette() }
@@ -1221,6 +1222,8 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
             return state.canReopenClosedTab
         case #selector(reloadPage(_:)):
             return state.canReload
+        case #selector(stopLoading(_:)):
+            return store.activeTab?.isLoading == true
         case #selector(goBack(_:)):
             return state.canGoBack
         case #selector(goForward(_:)):

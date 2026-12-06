@@ -104,6 +104,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
+    /// ⌘N。放在 app delegate 而不是 window controller：一個視窗都沒有時，
+    /// responder chain 上就沒有 `BrowserWindowController`，但 `NSApp` 的
+    /// delegate 一定在鏈的末端。
+    @objc func newWindow(_ sender: Any?) {
+        WindowManager.shared.openNewWindow()
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag {
             // 主視窗可能被關掉了（把最後一個分頁拖出去時會關窗），

@@ -23,10 +23,38 @@ final class ScopeApplication: NSApplication {
     private var waitingForBrowsers = false
 
     override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, let action = Self.alternateTabSwitchAction(for: event),
+           sendAction(action, to: nil, from: self) {
+            return
+        }
         let previous = handlingSendEvent
         handlingSendEvent = true
         super.sendEvent(event)
         handlingSendEvent = previous
+    }
+
+    /// 切換分頁的**次要**快捷鍵（主要的 ⇧⌘[ / ⇧⌘] 掛在「視窗」選單上）。
+    ///
+    /// 選單項目只能承載一個 keyEquivalent，所以 Safari／Chrome 同時支援的
+    /// ⌃Tab／⌃⇧Tab 與 Chrome 的 ⌥⌘←／⌥⌘→ 要在這裡攔。必須在 `super.sendEvent`
+    /// 之前：⌃Tab 一旦交給 window，會被當成「移動鍵盤焦點」吃掉；而 web view
+    /// 是 first responder 時，按鍵會先被網頁拿走。
+    private static func alternateTabSwitchAction(for event: NSEvent) -> Selector? {
+        let modifiers = event.modifierFlags
+            .intersection(.deviceIndependentFlagsMask)
+            .subtracting([.numericPad, .function, .capsLock])
+        switch (event.keyCode, modifiers) {
+        case (48, [.control]):             // ⌃Tab
+            return #selector(BrowserWindowController.nextTab(_:))
+        case (48, [.control, .shift]):     // ⌃⇧Tab
+            return #selector(BrowserWindowController.previousTab(_:))
+        case (123, [.command, .option]):   // ⌥⌘←
+            return #selector(BrowserWindowController.previousTab(_:))
+        case (124, [.command, .option]):   // ⌥⌘→
+            return #selector(BrowserWindowController.nextTab(_:))
+        default:
+            return nil
+        }
     }
 
     @objc func isHandlingSendEvent() -> Bool {

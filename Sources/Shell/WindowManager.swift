@@ -80,6 +80,24 @@ final class WindowManager {
         return controller
     }
 
+    /// ⌘N：開一個 secondary 視窗，附一個空白分頁。
+    ///
+    /// 一個可見視窗都沒有時（最後一個分頁／視窗被關掉），改為把 primary
+    /// 弄回來 —— primary 的 controller 一直活著，而且只有它會寫會話；
+    /// 這時再多開一個 secondary 會令會話的主人永遠留在幕後。
+    func openNewWindow() {
+        guard hasVisibleWindow else {
+            showPrimary()
+            return
+        }
+        let controller = BrowserWindowController(mode: .secondary)
+        controllers.append(controller)
+        observeClose(of: controller)
+        controller.showWindow(nil)
+        controller.openNewTab()
+        controller.window?.makeKeyAndOrderFront(nil)
+    }
+
     /// 把視窗放在放手的位置附近（置中，再夾進螢幕的可視範圍）。
     private func place(_ window: NSWindow?, near point: NSPoint) {
         guard let window else { return }

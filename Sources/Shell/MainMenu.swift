@@ -82,6 +82,10 @@ enum MainMenu {
         menu.addItem(named("前往網址…", #selector(BrowserWindowController.showOmnibox(_:)), "l"))
         menu.addItem(named("命令面板…", #selector(BrowserWindowController.showCommandPalette(_:)), "k"))
         menu.addItem(.separator())
+        // ⌘N 跟 Safari／Chrome 一樣：開一個新視窗（附一個空白分頁）。
+        // target 是 nil，動作沿 responder chain 一路走到 `AppDelegate` ——
+        // 所以就算一個視窗都沒有（全部關掉之後），⌘N 照樣有效。
+        menu.addItem(named("新視窗", #selector(AppDelegate.newWindow(_:)), "n", [.command]))
         menu.addItem(named("新分頁", #selector(BrowserWindowController.newTab(_:)), "t"))
         menu.addItem(named("關閉分頁", #selector(BrowserWindowController.closeTab(_:)), "w"))
         menu.addItem(named("關閉視窗", #selector(NSWindow.performClose(_:)), "w", [.command, .shift]))
@@ -129,6 +133,8 @@ enum MainMenu {
         let menu = NSMenu(title: "檢視")
 
         menu.addItem(named("重新載入", #selector(BrowserWindowController.reloadPage(_:)), "r"))
+        // ⌘. 跟 Safari／Chrome 一樣。只有分頁正在載入時才可用（見 validate）。
+        menu.addItem(named("停止載入", #selector(BrowserWindowController.stopLoading(_:)), ".", [.command]))
         menu.addItem(.separator())
         // ⌘⇧E：用量面板。與 Chrome 的 ⌘⇧J（DevTools）不同鍵，因為這不是 DevTools ——
         // 它是我們自己的 L1 觀測層，將來會與 trace 按鈕放在一起。
@@ -162,8 +168,13 @@ enum MainMenu {
         menu.addItem(named("縮到最小", #selector(NSWindow.performMiniaturize(_:)), "m"))
         menu.addItem(named("縮放", #selector(NSWindow.performZoom(_:))))
         menu.addItem(.separator())
-        menu.addItem(named("顯示上一個分頁", #selector(BrowserWindowController.previousTab(_:)), "\t", [.control, .shift]))
-        menu.addItem(named("顯示下一個分頁", #selector(BrowserWindowController.nextTab(_:)), "\t", [.control]))
+        // ⇧⌘[ / ⇧⌘] 是 Safari 與 Chrome 在 macOS 上的主要鍵。keyEquivalent 寫
+        // "{" / "}" 而 mask 只有 ⌘：AppKit 會把 ⇧ 算進字元本身，於是比對 ⌘⇧[ 並
+        // 在選單顯示成 ⇧⌘[。
+        // ⌃Tab／⌃⇧Tab 與 Chrome 的 ⌥⌘←／⌥⌘→ 也照樣有效，但選單項目只能掛一個鍵，
+        // 所以那幾個在 `ScopeApplication.sendEvent` 攔下來。
+        menu.addItem(named("顯示上一個分頁", #selector(BrowserWindowController.previousTab(_:)), "{", [.command]))
+        menu.addItem(named("顯示下一個分頁", #selector(BrowserWindowController.nextTab(_:)), "}", [.command]))
         menu.addItem(.separator())
 
         // ⌘1–⌘8 直接選第 n 個；⌘9 是「最後一個」（tag 8 的語義由 validation 處理）。
