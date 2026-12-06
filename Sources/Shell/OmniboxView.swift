@@ -3,21 +3,17 @@ import Browser
 
 /// 網址欄。
 ///
-/// 是一個**覆蓋在內容區上方的浮層**，不是重新排版：顯示它不會令頁面位移，
-/// 關掉之後頁面也不需要重繪。這對 M1 很重要 —— 改變 CEF 視圖的尺寸會觸發
-/// `WasResized()`，而不是每個網址欄開關都應該讓 renderer 重新 layout。
+/// **常駐**在 `NavigationToolbarView` 裡（2026-12 起；之前是 ⌘L 才出現的浮層）。
+/// 平時顯示目前分頁的網址（`setDisplayURL`）；聚焦編輯時 `isPresenting == true`，
+/// 收起（Enter／Esc／點回頁面）時還原成目前網址。
 ///
-/// 刻意用明確 frame（由 `BrowserRootView.layout()` 定位），不用 Auto Layout：
+/// 位置由 `NavigationToolbarView.layout()` 以明確 frame 決定，不用 Auto Layout：
 /// 這個視圖樹已經有兩次「約束正確但實機不繪製」的紀錄，不值得再賭一次。
+/// 候補清單（`suggestions`）仍然是浮層，不改變內容區尺寸。
 @MainActor
 final class OmniboxView: NSView {
 
-    static let height: CGFloat = 34
-    /// 與內容區上緣的距離。
-    static let topInset: CGFloat = 8
-    static let horizontalInset: CGFloat = 12
-
-    let field = NSTextField()
+    let field: NSTextField = OmniboxField()
 
     /// Enter。參數是原始輸入字串（未解析）。
     var onCommit: ((String) -> Void)?
@@ -35,7 +31,7 @@ final class OmniboxView: NSView {
         super.init(frame: frameRect)
 
         wantsLayer = true
-        layer?.cornerRadius = 8
+        layer?.cornerRadius = 7
         layer?.borderWidth = 1
         updateColors()
 
@@ -43,7 +39,7 @@ final class OmniboxView: NSView {
         field.drawsBackground = false
         field.focusRingType = .none
         field.font = .systemFont(ofSize: 13)
-        field.placeholderString = "輸入網址或搜尋，Enter 前往，Esc 取消"
+        field.placeholderString = "搜尋或輸入網址（⌘L）"
         field.target = self
         field.action = #selector(commit)
         field.delegate = self
@@ -56,7 +52,9 @@ final class OmniboxView: NSView {
             field.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
 
-        isHidden = true
+        (field as? OmniboxField)?.onFocus = { [weak self] in
+            self?.beginEditingSession()
+        }
 
         suggestions.onPick = { [weak self] entry in
             self?.onCommit?(entry.url)
@@ -72,14 +70,34 @@ final class OmniboxView: NSView {
     /// `selectText(nil)` 而不是 `makeFirstResponder(field)`：前者會同時全選，
     /// 使用者打第一個字就取代舊網址 —— 這是所有瀏覽器的行為。
     func present(text: String) {
+        isPresenting = true
         field.stringValue = text
-        isHidden = false
         field.selectText(nil)
+        updateColors()
     }
 
+    /// 收起編輯狀態：清候補、輸入框還原成目前網址。網址欄本身仍然顯示。
     func dismiss() {
-        isHidden = true
+        isPresenting = false
         suggestions.clear()
+        field.stringValue = displayURL
+        updateColors()
+    }
+
+    /// 目前分頁的網址（`about:blank` 由呼叫端轉成空字串）。
+    /// 使用者正在編輯時只記下來，不蓋掉他打到一半的字。
+    func setDisplayURL(_ url: String) {
+        displayURL = url
+        if !isPresenting, field.stringValue != url {
+            field.stringValue = url
+        }
+    }
+
+    /// 使用者直接點進輸入框（不經 ⌘L）。
+    private func beginEditingSession() {
+        guard !isPresenting else { return }
+        isPresenting = true
+        updateColors()
     }
 
     /// 放一組候補到下拉清單（空陣列 = 收起）。網址欄沒開著時忽略。
@@ -88,7 +106,11 @@ final class OmniboxView: NSView {
         suggestions.update(entries)
     }
 
-    var isPresenting: Bool { !isHidden }
+    /// 正在編輯（⌘L 或點進輸入框）。鍵盤守衛（`focusActiveContent`）靠它判斷
+    /// 「使用者正在打字，不要搶焦點」。
+    private(set) var isPresenting = false
+
+    private var displayURL = ""
 
     /// 診斷用：目前輸入框裡的字。
     var currentText: String { field.stringValue }
@@ -105,8 +127,13 @@ final class OmniboxView: NSView {
 
     private func updateColors() {
         // layer 的顏色不會跟隨外觀自動更新，所以要手動刷新。
-        layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
-        layer?.borderColor = NSColor.separatorColor.cgColor
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
+            layer?.borderColor = (isPresenting
+                ? NSColor.controlAccentColor.withAlphaComponent(0.8)
+                : NSColor.separatorColor).cgColor
+        }
+        layer?.borderWidth = isPresenting ? 2 : 1
     }
 }
 
@@ -132,7 +159,36 @@ extension OmniboxView: NSTextFieldDelegate {
         return false
     }
 
+    func controlTextDidBeginEditing(_ notification: Notification) {
+        beginEditingSession()
+    }
+
     func controlTextDidChange(_ notification: Notification) {
+        beginEditingSession()
         onQueryChanged?(field.stringValue)
+    }
+
+    /// 失焦（例如點回頁面）＝ 放棄編輯。
+    ///
+    /// **Enter 例外**：NSTextField 先送這個通知、**之後**才送 `action`。
+    /// 若在這裡就把輸入框還原成舊網址，`commit()` 讀到的會是舊網址而不是
+    /// 使用者打的字。Enter 的收尾由 `onCommit` → `dismiss()` 負責。
+    func controlTextDidEndEditing(_ notification: Notification) {
+        let movement = notification.userInfo?["NSTextMovement"] as? Int
+        guard movement != NSTextMovement.return.rawValue, isPresenting else { return }
+        dismiss()
+    }
+}
+
+/// 只為了收到「被點進去」：`controlTextDidBeginEditing` 要等第一個字才觸發，
+/// 但使用者點進網址欄那一刻就應該進入編輯狀態（焦點框、不被搶焦點）。
+@MainActor
+private final class OmniboxField: NSTextField {
+    var onFocus: (() -> Void)?
+
+    override func becomeFirstResponder() -> Bool {
+        let accepted = super.becomeFirstResponder()
+        if accepted { onFocus?() }
+        return accepted
     }
 }

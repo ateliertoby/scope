@@ -265,6 +265,12 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
             name: NSWindow.didBecomeKeyNotification,
             object: window
         )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(refreshToolbar),
+            name: PinCoordinator.didChangeNotification,
+            object: nil
+        )
     }
 
     deinit {
@@ -363,6 +369,15 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
             guard let self else { return }
             self.rootView.omnibox.showSuggestions(self.session.searchHistory(query: query))
         }
+
+        rootView.toolbar.onBack = { [weak self] in self?.commands.goBack() }
+        rootView.toolbar.onForward = { [weak self] in self?.commands.goForward() }
+        rootView.toolbar.onReloadOrStop = { [weak self] in
+            guard let tab = self?.store.activeTab else { return }
+            if tab.isLoading { tab.surface.stopLoading() } else { self?.commands.reload() }
+        }
+        rootView.toolbar.onTogglePinMode = { [weak self] in self?.togglePinMode(nil) }
+        rootView.toolbar.onToggleObservationPanel = { [weak self] in self?.toggleObservationPanel(nil) }
 
         rootView.findBar.onQueryChange = { [weak self] text in
             self?.findQueryChanged(text)
@@ -517,6 +532,7 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     func setObservationPanelVisible(_ visible: Bool) {
         guard visible != rootView.isObservationPanelVisible else { return }
         rootView.setObservationPanelVisible(visible)
+        refreshToolbar()
         if visible {
             // 由開啟面板那一刻起算「第 1 次互動」（見 `PanelNavigator`）。
             rootView.observationStore.panelOpened()
@@ -560,6 +576,7 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         state.tabCount = store.count
 
         window?.title = store.activeTab?.title ?? "Scope"
+        refreshToolbar()
 
         // 焦點只跟著「分頁切換」，不跟著每一次狀態更新（見 focusedTabID 的註解）。
         if store.activeID != focusedTabID {
@@ -617,10 +634,27 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     /// 這是 M1 唯一的「打字入口」—— 沒有它，使用者開了一個 browser 卻無處可去。
     /// 原計劃放在 C4，2026-11-01 提前做，因為這是實際使用的第一個阻塞點。
     func presentOmnibox() {
-        let url = store.activeTab?.surface.currentURL
-        // about:blank 對使用者沒有意義（它其實是內建新分頁頁面），留空。
-        let text = (url == nil || url?.absoluteString == "about:blank") ? "" : (url?.absoluteString ?? "")
-        rootView.omnibox.present(text: text)
+        rootView.omnibox.present(text: displayURLForActiveTab())
+    }
+
+    /// 網址欄平時顯示的字。about:blank 對使用者沒有意義（它其實是內建新分頁頁面），留空。
+    private func displayURLForActiveTab() -> String {
+        guard let url = store.activeTab?.surface.currentURL,
+              url.absoluteString != "about:blank" else { return "" }
+        return url.absoluteString
+    }
+
+    /// 工具列跟著分頁／載入／網址／面板／批註模式的狀態走（冪等，可以多叫）。
+    @objc private func refreshToolbar() {
+        let surface = store.activeTab?.surface
+        rootView.omnibox.setDisplayURL(displayURLForActiveTab())
+        rootView.toolbar.update(
+            canGoBack: surface?.canGoBack ?? false,
+            canGoForward: surface?.canGoForward ?? false,
+            isLoading: store.activeTab?.isLoading ?? false,
+            isPinModeActive: surface.map { PinCoordinator.shared.isActive($0) } ?? false,
+            isObservationVisible: rootView.isObservationPanelVisible
+        )
     }
 
     private func commitOmnibox(_ raw: String) {

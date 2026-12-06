@@ -23,6 +23,8 @@ final class BrowserRootView: NSView {
     let tabStrip = TabStripView()
     let contentContainer = ContentContainerView()
     let omnibox = OmniboxView()
+    /// strip 下方的常駐導覽列，網址欄（`omnibox`）就在它裡面。
+    let toolbar: NavigationToolbarView
     /// 頁內搜尋列（⌘F）。與網址欄同為浮層，但在右上角。
     let findBar = FindBarView()
 
@@ -46,19 +48,21 @@ final class BrowserRootView: NSView {
     override init(frame frameRect: NSRect) {
         self.observationPanel = ObservationPanelView(store: observationStore)
         self.downloadsPanel = DownloadsPanelView(store: downloadsStore)
+        self.toolbar = NavigationToolbarView(omnibox: omnibox)
         super.init(frame: frameRect)
         wantsLayer = true
         // 順序不能反：內容區是 layer-backed，若 strip（非 layer-backed）先加入，
         // 它會被合成漏掉而完全不可見。strip 必須最後加入、位於最上層。
-        // 網址欄是內容區的浮層，所以夾在兩者之間：內容 → 網址欄 → 面板 → strip。
+        // 次序：內容 → 浮層（find／下載）→ 用量面板 → 工具列 → strip → 候補清單。
+        // 候補清單是網址欄的下拉，會蓋到內容區與用量面板上面，所以放最上層，
+        // 否則下拉會被它們裁掉。它是 layer-backed，不影響 strip 的合成。
         addSubview(contentContainer)
-        addSubview(omnibox)
-        // 候補清單緊接網址欄之後：在內容之上、在面板與 strip 之下。
-        addSubview(omnibox.suggestions)
         addSubview(findBar)
         addSubview(downloadsPanel)
         addSubview(observationPanel)
+        addSubview(toolbar)
         addSubview(tabStrip)
+        addSubview(omnibox.suggestions)
     }
 
     required init?(coder: NSCoder) {
@@ -96,7 +100,8 @@ final class BrowserRootView: NSView {
 
         let topInset = titlebarHeight
         let stripHeight = TabStripView.height
-        let contentHeight = max(bounds.height - topInset - stripHeight, 0)
+        let toolbarHeight = NavigationToolbarView.height
+        let contentHeight = max(bounds.height - topInset - stripHeight - toolbarHeight, 0)
         let panelWidth = observationPanel.isHidden ? 0 : ObservationPanelView.width
         let contentWidth = max(bounds.width - panelWidth, 0)
 
@@ -106,6 +111,14 @@ final class BrowserRootView: NSView {
             width: bounds.width,
             height: stripHeight
         )
+        toolbar.frame = NSRect(
+            x: 0,
+            y: bounds.height - topInset - stripHeight - toolbarHeight,
+            width: bounds.width,
+            height: toolbarHeight
+        )
+        // 先排工具列，下面才換算得到網址欄在根 view 的位置。
+        toolbar.layoutSubtreeIfNeeded()
         contentContainer.frame = NSRect(
             x: 0,
             y: 0,
@@ -119,28 +132,19 @@ final class BrowserRootView: NSView {
             height: contentHeight
         )
 
-        // 網址欄貼在內容區上緣，左右留邊。它是浮層，不改變 contentContainer 的
+        // 歷史候補貼在網址欄正下方，同寬。它是浮層，不改變 contentContainer 的
         // 尺寸 —— 改變尺寸會令 CEF 收到 WasResized 並重新 layout 頁面。
-        // 面板開著的時候網址欄也要縮，否則它會壓在面板上面。
-        omnibox.frame = NSRect(
-            x: OmniboxView.horizontalInset,
-            y: contentHeight - OmniboxView.height - OmniboxView.topInset,
-            width: max(contentWidth - OmniboxView.horizontalInset * 2, 0),
-            height: OmniboxView.height
-        )
-
-        // 歷史候補貼在網址欄正下方，同寬。同樣是浮層（不動 contentContainer）。
+        let omniboxInRoot = toolbar.convert(omnibox.frame, to: self)
         let suggestionsHeight = min(omnibox.suggestions.preferredHeight,
-                                    max(omnibox.frame.minY - OmniboxSuggestionsView.gap, 0))
+                                    max(omniboxInRoot.minY - OmniboxSuggestionsView.gap, 0))
         omnibox.suggestions.frame = NSRect(
-            x: omnibox.frame.minX,
-            y: omnibox.frame.minY - OmniboxSuggestionsView.gap - suggestionsHeight,
-            width: omnibox.frame.width,
+            x: omniboxInRoot.minX,
+            y: omniboxInRoot.minY - OmniboxSuggestionsView.gap - suggestionsHeight,
+            width: omniboxInRoot.width,
             height: suggestionsHeight
         )
 
-        // find bar 靠右上。與網址欄同一條水平線，但兩者寬度加起來仍然
-        // 不會重疊（視窗最小 640，網址欄是「填滿剩餘寬度」的那一個）。
+        // find bar 靠內容區右上（網址欄已移到工具列，不再同一條水平線）。
         findBar.frame = NSRect(
             x: max(contentWidth - FindBarView.width - FindBarView.trailingInset, 0),
             y: contentHeight - FindBarView.height - FindBarView.topInset,

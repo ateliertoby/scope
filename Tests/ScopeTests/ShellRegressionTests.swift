@@ -243,11 +243,17 @@ struct ShellRegressionTests {
         content.layoutSubtreeIfNeeded()
 
         let strip = try #require(content.subviews.first { $0 is TabStripView })
+        let toolbar = try #require(content.subviews.first { $0 is NavigationToolbarView })
         let container = try #require(content.subviews.first { $0 is ContentContainerView })
 
-        #expect(abs(strip.frame.minY - container.frame.maxY) < 0.5,
-                "strip 下緣 (\(strip.frame.minY)) 應緊貼內容區上緣 (\(container.frame.maxY))")
+        // strip → 工具列 → 內容區，三者上下緊貼、不重疊。
+        #expect(abs(strip.frame.minY - toolbar.frame.maxY) < 0.5,
+                "strip 下緣 (\(strip.frame.minY)) 應緊貼工具列上緣 (\(toolbar.frame.maxY))")
+        #expect(abs(toolbar.frame.minY - container.frame.maxY) < 0.5,
+                "工具列下緣 (\(toolbar.frame.minY)) 應緊貼內容區上緣 (\(container.frame.maxY))")
         #expect(strip.frame.height == TabStripView.height)
+        #expect(toolbar.frame.height == NavigationToolbarView.height)
+        #expect(toolbar.frame.width == content.bounds.width)
         #expect(container.frame.height > 0)
         #expect(strip.frame.width == content.bounds.width)
     }

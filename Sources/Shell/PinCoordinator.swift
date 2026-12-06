@@ -39,7 +39,19 @@ final class PinCoordinator {
         let nonce: String
     }
 
-    private var sessions: [ObjectIdentifier: Session] = [:]
+    /// 有分頁進入／離開批註模式（工具列的按鈕據此亮／熄）。
+    static let didChangeNotification = Notification.Name("app.scope.pinModeDidChange")
+
+    private var sessions: [ObjectIdentifier: Session] = [:] {
+        didSet {
+            // 只在「哪些分頁開著」變了才通知（換 nonce 不算）。延後一輪：
+            // 收到通知的一方會呼叫 `isActive`，而它本身會 `prune()` 改寫 sessions。
+            guard Set(oldValue.keys) != Set(sessions.keys) else { return }
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
+            }
+        }
+    }
 
     init(store: PinStore) {
         self.store = store
