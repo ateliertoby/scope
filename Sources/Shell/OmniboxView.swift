@@ -167,6 +167,15 @@ final class OmniboxView: NSView {
         onCommit?(text)
     }
 
+    override func mouseDown(with event: NSEvent) {
+        // 點到輸入框左右留白也視為點進網址欄。
+        if !isPresenting {
+            field.selectText(nil)
+        } else {
+            super.mouseDown(with: event)
+        }
+    }
+
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         updateColors()
@@ -253,7 +262,21 @@ private final class OmniboxField: NSTextField {
 
     override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder()
-        if accepted { onFocus?() }
+        if accepted {
+            onFocus?()
+            // NSWindow 處理點擊時先呼叫 becomeFirstResponder，再把同一個 leftMouseDown
+            // 交給 field editor 進入 .eventTracking 迴圈（後者會把全選蓋成游標）。
+            // 用 RunLoop `.default` 模式（不會在 .eventTracking 期間提早跑），等 mouseUp
+            // 完全結束後若使用者沒有拖選，就全選整條網址（與 Safari／Chrome 一致）。
+            if NSApp.currentEvent?.type == .leftMouseDown {
+                RunLoop.main.perform(inModes: [.default]) { [weak self] in
+                    guard let self,
+                          let editor = self.currentEditor(),
+                          editor.selectedRange.length == 0 else { return }
+                    editor.selectAll(nil)
+                }
+            }
+        }
         return accepted
     }
 }

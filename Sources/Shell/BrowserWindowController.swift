@@ -338,7 +338,7 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
             self?.store.activate(id)
         }
         tabStrip.onClose = { [weak self] id in
-            self?.store.close(id)
+            self?.closeTab(id: id)
         }
         tabStrip.onNewTab = { [weak self] in
             self?.openNewTab()
@@ -424,7 +424,7 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
             newTab: { [weak self] in self?.openNewTab() },
             closeTab: { [weak self] in
                 guard let self, let id = self.store.activeID else { return }
-                self.store.close(id)
+                self.closeTab(id: id)
             },
             reopenClosedTab: { [weak self] in
                 self?.store.reopenLastClosed()
@@ -576,6 +576,13 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         state.tabCount = store.count
 
         window?.title = store.activeTab?.title ?? "Scope"
+        // 切換或關掉分頁時收起網址欄編輯狀態，免得舊分頁的網址殘留在輸入框裡。
+        if store.activeID != lastActiveID, rootView.omnibox.isPresenting {
+            if window?.firstResponder === rootView.omnibox.field.currentEditor() {
+                window?.makeFirstResponder(nil)
+            }
+            rootView.omnibox.dismiss()
+        }
         refreshToolbar()
 
         // 焦點只跟著「分頁切換」，不跟著每一次狀態更新（見 focusedTabID 的註解）。
@@ -657,12 +664,26 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         )
     }
 
+    private func closeTab(id: UUID) {
+        store.close(id)
+        // 最後一個分頁被關掉：關掉視窗（與 Safari／Chrome 在 macOS 上的行為一致；
+        // 點 Dock 圖示會由 AppDelegate.applicationShouldHandleReopen 補回新分頁）。
+        // 只在視窗顯示中才關，不影響無頭單元測試。
+        if store.count == 0, let window, window.isVisible {
+            window.performClose(nil)
+        }
+    }
+
     private func commitOmnibox(_ raw: String) {
         defer { dismissOmnibox() }
-        guard let target = OmniboxInput.url(for: raw), let tab = store.activeTab else {
+        guard let target = OmniboxInput.url(for: raw) else {
             return
         }
-        tab.surface.load(target)
+        if let tab = store.activeTab {
+            tab.surface.load(target)
+        } else {
+            openNewTab(url: target)
+        }
     }
 
     private func recordHistory(for id: UUID, titleOnly: Bool) {
