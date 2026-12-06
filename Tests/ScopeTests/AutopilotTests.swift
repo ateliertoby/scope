@@ -517,10 +517,10 @@ struct AutopilotTests {
         #expect(store.count == 0)
     }
 
-    @Test("health：版本 m5-m1")
+    @Test("health：版本 m5-m2")
     func health() {
         let h = makeHarness()
-        #expect(json(call(h, "GET", "/health"))["version"] as? String == "m5-m1")
+        #expect(json(call(h, "GET", "/health"))["version"] as? String == "m5-m2")
     }
 
     // MARK: - Takeover 判斷

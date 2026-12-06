@@ -225,6 +225,30 @@ public final class CEFSurface: NSObject, ContentSurface {
         browserView.cancelDownload(withID: id)
     }
 
+    // MARK: - M5 M2：Agent 原生輸入（直接交給 CefBrowserHost）
+
+    public func sendMouseClick(x: Int, y: Int, clickCount: Int) -> Bool {
+        guard !isClosed else { return false }
+        return browserView.sendMouseClickAt(x: x, y: y, clickCount: clickCount)
+    }
+
+    public func sendMouseWheel(x: Int, y: Int, deltaX: Int, deltaY: Int) -> Bool {
+        guard !isClosed else { return false }
+        return browserView.sendMouseWheelAt(x: x, y: y, deltaX: deltaX, deltaY: deltaY)
+    }
+
+    public func sendKeyPress(windowsKeyCode: Int, nativeKeyCode: Int, character: UInt16,
+                             modifiers: UInt32) -> Bool {
+        guard !isClosed else { return false }
+        return browserView.sendKeyPress(withWindowsKeyCode: windowsKeyCode, nativeKeyCode: nativeKeyCode,
+                                        character: character, modifiers: modifiers)
+    }
+
+    public func sendTextInput(_ text: String) -> Bool {
+        guard !isClosed else { return false }
+        return browserView.sendTextInput(text)
+    }
+
     public func close() {
         guard !isClosed else { return }
         isClosed = true

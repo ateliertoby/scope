@@ -211,6 +211,19 @@ public protocol ContentSurface: AnyObject {
     ///
     /// 沒有引擎的 surface（stub、休眠卡片）預設什麼都不做 —— 那裡沒有 DOM 可檢查。
     func showDevTools()
+
+    // MARK: Agent 原生輸入（M5 M2）
+    //
+    // 合成輸入直接交給引擎（CEF 的 `CefBrowserHost`），**不經** `NSApplication.sendEvent`，
+    // 所以不會被當成人類的 Takeover。座標是 view 座標（左上原點、CSS px）。
+    // 回 `false` = 沒有引擎可以收（未建立、休眠、stub）。
+
+    func sendMouseClick(x: Int, y: Int, clickCount: Int) -> Bool
+    /// delta 用引擎的語義（正 `deltaY` = 向上捲）。
+    func sendMouseWheel(x: Int, y: Int, deltaX: Int, deltaY: Int) -> Bool
+    /// `modifiers` 是 CEF 的 `cef_event_flags_t` 位元。
+    func sendKeyPress(windowsKeyCode: Int, nativeKeyCode: Int, character: UInt16, modifiers: UInt32) -> Bool
+    func sendTextInput(_ text: String) -> Bool
 }
 
 public extension ContentSurface {
@@ -238,4 +251,12 @@ public extension ContentSurface {
     func stopFinding() {}
     func cancelDownload(id: UInt32) {}
     func showDevTools() {}
+
+    /// 預設**沒有引擎可以收**：沒有實作的 surface（stub、休眠卡片）絕不假裝成功。
+    func sendMouseClick(x: Int, y: Int, clickCount: Int) -> Bool { false }
+    func sendMouseWheel(x: Int, y: Int, deltaX: Int, deltaY: Int) -> Bool { false }
+    func sendKeyPress(windowsKeyCode: Int, nativeKeyCode: Int, character: UInt16, modifiers: UInt32) -> Bool {
+        false
+    }
+    func sendTextInput(_ text: String) -> Bool { false }
 }

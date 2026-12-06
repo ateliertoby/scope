@@ -25,12 +25,13 @@ final class FakeSurface: NSView, ContentSurface {
 
     func load(_ url: URL) {
         currentURL = url
+        inputLog.append("load:\(url.absoluteString)")
     }
 
     func stopLoading() {}
-    func reload() {}
-    func goBack() {}
-    func goForward() {}
+    func reload() { reloadCount += 1 }
+    func goBack() { backCount += 1 }
+    func goForward() { forwardCount += 1 }
 
     // MARK: - 頁內搜尋（C2）
 
@@ -67,5 +68,78 @@ final class FakeSurface: NSView, ContentSurface {
 
     func close() {
         closeCount += 1
+    }
+
+    // MARK: - JS（M5 M2）
+
+    /// 被執行過的 JS（依序）。
+    private(set) var evaluatedScripts: [String] = []
+
+    /// 同步回答 JS。`nil`（預設）= 一律回 nil，與協定預設實作一致 ——
+    /// 既有測試靠「JS 讀不到」走 `jsAvailable: false`。
+    var jsHandler: ((String) -> String?)?
+
+    /// `true`：不立刻回答，把回呼留在 `pendingJS`，讓測試在中途改狀態
+    /// （例如人類 Takeover）之後才放行。
+    var deferJS = false
+    private(set) var pendingJS: [(script: String, completion: @MainActor (String?) -> Void)] = []
+
+    func evaluateJavaScript(_ expression: String, timeout: TimeInterval,
+                            completion: @escaping @MainActor (String?) -> Void) {
+        evaluatedScripts.append(expression)
+        if deferJS {
+            pendingJS.append((expression, completion))
+            return
+        }
+        completion(jsHandler?(expression))
+    }
+
+    /// 放行最早的一個待答 JS。
+    func resolveNextJS(_ result: String?) {
+        guard !pendingJS.isEmpty else { return }
+        let next = pendingJS.removeFirst()
+        next.completion(result)
+    }
+
+    // MARK: - Agent 原生輸入（M5 M2）
+
+    /// `false` = 模擬「引擎未就緒」。
+    var inputReady = true
+    private(set) var sentClicks: [(x: Int, y: Int, clickCount: Int)] = []
+    private(set) var sentWheels: [(x: Int, y: Int, deltaX: Int, deltaY: Int)] = []
+    private(set) var sentKeys: [(windowsKeyCode: Int, nativeKeyCode: Int, character: UInt16, modifiers: UInt32)] = []
+    private(set) var sentTexts: [String] = []
+    /// 所有輸入與導航的先後次序（`"click"`、`"key:8"`、`"text:..."`、`"load:..."`……）。
+    private(set) var inputLog: [String] = []
+    private(set) var reloadCount = 0
+    private(set) var backCount = 0
+    private(set) var forwardCount = 0
+
+    func sendMouseClick(x: Int, y: Int, clickCount: Int) -> Bool {
+        guard inputReady else { return false }
+        sentClicks.append((x, y, clickCount))
+        inputLog.append("click:\(x),\(y)")
+        return true
+    }
+
+    func sendMouseWheel(x: Int, y: Int, deltaX: Int, deltaY: Int) -> Bool {
+        guard inputReady else { return false }
+        sentWheels.append((x, y, deltaX, deltaY))
+        inputLog.append("wheel:\(deltaX),\(deltaY)")
+        return true
+    }
+
+    func sendKeyPress(windowsKeyCode: Int, nativeKeyCode: Int, character: UInt16, modifiers: UInt32) -> Bool {
+        guard inputReady else { return false }
+        sentKeys.append((windowsKeyCode, nativeKeyCode, character, modifiers))
+        inputLog.append("key:\(windowsKeyCode)")
+        return true
+    }
+
+    func sendTextInput(_ text: String) -> Bool {
+        guard inputReady else { return false }
+        sentTexts.append(text)
+        inputLog.append("text:\(text)")
+        return true
     }
 }

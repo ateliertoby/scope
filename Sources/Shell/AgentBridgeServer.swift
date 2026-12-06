@@ -5,7 +5,8 @@ import Network
 
 /// 本機 Agent Bridge（M4 M2）：`127.0.0.1:19222`，Bearer token。
 /// 寫操作只有：M3 的 `PATCH /pins/:id`（只改 pin 的 status／note），與 M5 M1 的
-/// `POST /tabs`、`POST /tabs/:id/release`、`DELETE /tabs/:id`（只碰 Autopilot 分頁）。
+/// `POST /tabs`、`POST /tabs/:id/release`、`DELETE /tabs/:id`（只碰 Autopilot 分頁），
+/// 以及 M5 M2 的 `POST /tabs/:id/act`（結構化動作，只對 Autopilot 分頁生效）。
 ///
 /// 這一層**只搬 bytes**：解析、驗證、回應格式全部在 `Browser/BridgeHTTP.swift`
 /// （可以不開 socket 就測）。這裡做的是 socket 生命週期、逾時、併發上限，
@@ -22,9 +23,10 @@ final class AgentBridgeServer {
     static let maxConnections = 16
 
     /// 一條連線由接受到回應送完的時間上限（含 `/active` 的 JS 1.5 秒）。
-    static let connectionTimeout: TimeInterval = 5
+    /// M5 M2：`act` 的 `wait` 最長 5 秒、`type` 最多兩趟 JS，10 秒確保不會跟 socket 逾時賽跑。
+    static let connectionTimeout: TimeInterval = 10
 
-    static let version = "m5-m1"
+    static let version = "m5-m2"
 
     let config: BridgeConfig
     private let provider: () -> AgentContextProvider?
@@ -339,6 +341,30 @@ final class AgentBridgeServer {
                 completion(.json(body: info))
             case .failure(let error):
                 completion(.error(status: error.status, message: error.message))
+            }
+        case .tabSnapshot(let id):
+            provider.tabSnapshot(id: id) { payload in
+                guard let payload else {
+                    return completion(.error(status: 404, message: "no such tab"))
+                }
+                completion(.json(body: payload))
+            }
+        case .actTab(let id):
+            let action: BridgeActRequest
+            do {
+                action = try BridgeActRequest.parse(request.body)
+            } catch BridgeActRequest.ParseError.malformed(let message) {
+                return completion(.error(status: 400, message: message))
+            } catch {
+                return completion(.error(status: 400, message: "invalid body"))
+            }
+            provider.act(id: id, action: action) { result in
+                switch result {
+                case .success(let payload):
+                    completion(.json(body: payload))
+                case .failure(let error):
+                    completion(.error(status: error.status, message: error.message))
+                }
             }
         case .pins:
             var status: PinStatus?

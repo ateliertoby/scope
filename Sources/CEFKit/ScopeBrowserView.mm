@@ -1327,6 +1327,83 @@ class ScopeClient : public CefClient,
   browser->GetHost()->StopFinding(clearSelection ? true : false);
 }
 
+// MARK: - Agent 原生輸入（M5 M2）
+
+- (BOOL)sendMouseClickAtX:(NSInteger)x y:(NSInteger)y clickCount:(NSInteger)clickCount {
+  CefRefPtr<CefBrowser> browser = [self browser];
+  CefRefPtr<CefBrowserHost> host = browser != nullptr ? browser->GetHost() : nullptr;
+  if (host == nullptr) {
+    return NO;
+  }
+  CefMouseEvent ev;
+  ev.x = (int)x;
+  ev.y = (int)y;
+  ev.modifiers = 0;
+  host->SendMouseMoveEvent(ev, false);
+  host->SendMouseClickEvent(ev, MBT_LEFT, false, (int)clickCount);
+  host->SendMouseClickEvent(ev, MBT_LEFT, true, (int)clickCount);
+  return YES;
+}
+
+- (BOOL)sendMouseWheelAtX:(NSInteger)x y:(NSInteger)y deltaX:(NSInteger)deltaX deltaY:(NSInteger)deltaY {
+  CefRefPtr<CefBrowser> browser = [self browser];
+  CefRefPtr<CefBrowserHost> host = browser != nullptr ? browser->GetHost() : nullptr;
+  if (host == nullptr) {
+    return NO;
+  }
+  CefMouseEvent ev;
+  ev.x = (int)x;
+  ev.y = (int)y;
+  ev.modifiers = 0;
+  host->SendMouseWheelEvent(ev, (int)deltaX, (int)deltaY);
+  return YES;
+}
+
+- (BOOL)sendKeyPressWithWindowsKeyCode:(NSInteger)windowsKeyCode
+                         nativeKeyCode:(NSInteger)nativeKeyCode
+                             character:(uint16_t)character
+                             modifiers:(uint32_t)modifiers {
+  CefRefPtr<CefBrowser> browser = [self browser];
+  CefRefPtr<CefBrowserHost> host = browser != nullptr ? browser->GetHost() : nullptr;
+  if (host == nullptr) {
+    return NO;
+  }
+  CefKeyEvent ev;
+  ev.windows_key_code = (int)windowsKeyCode;
+  ev.native_key_code = (int)nativeKeyCode;
+  ev.modifiers = modifiers;
+  ev.character = (char16_t)character;
+  ev.unmodified_character = (char16_t)character;
+  ev.type = KEYEVENT_RAWKEYDOWN;
+  host->SendKeyEvent(ev);
+  if (character != 0) {
+    ev.type = KEYEVENT_CHAR;
+    host->SendKeyEvent(ev);
+  }
+  ev.type = KEYEVENT_KEYUP;
+  host->SendKeyEvent(ev);
+  return YES;
+}
+
+- (BOOL)sendTextInput:(NSString *)text {
+  CefRefPtr<CefBrowser> browser = [self browser];
+  CefRefPtr<CefBrowserHost> host = browser != nullptr ? browser->GetHost() : nullptr;
+  if (host == nullptr) {
+    return NO;
+  }
+  CefKeyEvent ev;
+  ev.type = KEYEVENT_CHAR;
+  ev.modifiers = 0;
+  for (NSUInteger i = 0; i < text.length; i++) {
+    const unichar c = [text characterAtIndex:i];
+    ev.windows_key_code = (int)c;
+    ev.character = (char16_t)c;
+    ev.unmodified_character = (char16_t)c;
+    host->SendKeyEvent(ev);
+  }
+  return YES;
+}
+
 - (void)cefDidFindWithIdentifier:(NSInteger)identifier
                            count:(NSInteger)count
                      activeMatch:(NSInteger)activeMatchOrdinal

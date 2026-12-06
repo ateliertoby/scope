@@ -344,12 +344,13 @@ public enum BridgeSecurity {
         //    - `PATCH /pins/:id`（改 pin 的 status／note）
         //    - `POST /tabs`、`POST /tabs/:id/release`（M5：開 Autopilot 分頁、交還控制權）
         //    - `DELETE /tabs/:id`（M5：關 Agent 自己的 Autopilot 分頁）
+        //    - `POST /tabs/:id/act`（M5 M2：結構化動作，只對 Autopilot 分頁生效）
         let route = BridgeRoute(method: request.method, path: request.path)
         let allowed: Bool
         switch (request.method, route) {
         case ("GET", _): allowed = true
         case ("PATCH", .patchPin): allowed = true
-        case ("POST", .createTab), ("POST", .releaseTab): allowed = true
+        case ("POST", .createTab), ("POST", .releaseTab), ("POST", .actTab): allowed = true
         case ("DELETE", .deleteTab): allowed = true
         default: allowed = false
         }
@@ -430,6 +431,7 @@ public struct BridgeHTTPResponse: Sendable, Equatable {
         case 405: return "Method Not Allowed"
         case 408: return "Request Timeout"
         case 409: return "Conflict"
+        case 422: return "Unprocessable Entity"
         case 413: return "Payload Too Large"
         case 429: return "Too Many Requests"
         case 500: return "Internal Server Error"
@@ -481,6 +483,10 @@ public enum BridgeRoute: Sendable, Equatable {
     case deleteTab(UUID)
     /// M5：`POST /tabs/:id/release`（Agent 交還控制權）
     case releaseTab(UUID)
+    /// M5 M2：`GET /tabs/:id/snapshot`（互動元素快照，`@e1`…）
+    case tabSnapshot(UUID)
+    /// M5 M2：`POST /tabs/:id/act`（結構化動作）
+    case actTab(UUID)
     case notFound
 
     /// GET 的路由（M2 的介面，保留給既有呼叫者）。
@@ -515,6 +521,8 @@ public enum BridgeRoute: Sendable, Equatable {
                 self = .createTab
             } else if let id = tabID(count: 3, suffix: "release") {
                 self = .releaseTab(id)
+            } else if let id = tabID(count: 3, suffix: "act") {
+                self = .actTab(id)
             } else {
                 self = .notFound
             }
@@ -541,6 +549,8 @@ public enum BridgeRoute: Sendable, Equatable {
                 self = .tabErrors(id)
             } else if let id = tabID(count: 3, suffix: "screenshot") {
                 self = .tabScreenshot(id)
+            } else if let id = tabID(count: 3, suffix: "snapshot") {
+                self = .tabSnapshot(id)
             } else {
                 self = .notFound
             }
@@ -664,6 +674,204 @@ public struct BridgeCreateTabRequest: Sendable, Equatable {
     }
 }
 
+// MARK: - 結構化動作（M5 M2）
+
+/// `press` 的按鍵白名單。只有導航／編輯用的鍵 —— 沒有修飾鍵組合，
+/// Agent 不可以藉此觸發瀏覽器或系統的快捷鍵。
+public enum BridgeKey: String, Sendable, Equatable, CaseIterable {
+    case enter = "Enter"
+    case tab = "Tab"
+    case escape = "Escape"
+    case backspace = "Backspace"
+    case delete = "Delete"
+    case space = "Space"
+    case arrowUp = "ArrowUp"
+    case arrowDown = "ArrowDown"
+    case arrowLeft = "ArrowLeft"
+    case arrowRight = "ArrowRight"
+    case home = "Home"
+    case end = "End"
+    case pageUp = "PageUp"
+    case pageDown = "PageDown"
+
+    /// CEF 的 `CefKeyEvent`：Windows 虛擬鍵碼、macOS 硬體鍵碼（`kVK_*`）、字元。
+    public var codes: (windowsKeyCode: Int, nativeKeyCode: Int, character: UInt16) {
+        switch self {
+        case .enter: return (13, 36, 13)
+        case .tab: return (9, 48, 9)
+        case .escape: return (27, 53, 0)
+        case .backspace: return (8, 51, 0)
+        case .delete: return (46, 117, 0)
+        case .space: return (32, 49, 32)
+        case .arrowLeft: return (37, 123, 0)
+        case .arrowUp: return (38, 126, 0)
+        case .arrowRight: return (39, 124, 0)
+        case .arrowDown: return (40, 125, 0)
+        case .home: return (36, 115, 0)
+        case .end: return (35, 119, 0)
+        case .pageUp: return (33, 116, 0)
+        case .pageDown: return (34, 121, 0)
+        }
+    }
+}
+
+/// `POST /tabs/:id/act` 的 body。**嚴格**：未知動作、未知欄位、型別不對、
+/// 明確 `null`、越界一律 400 —— Agent 打錯字要立刻知道，而不是被靜默忽略。
+public enum BridgeActRequest: Sendable, Equatable {
+    case navigate(URL)
+    case reload
+    case back
+    case forward
+    case click(ref: String)
+    case type(ref: String, text: String, clear: Bool, submit: Bool)
+    case press(BridgeKey)
+    case scroll(dx: Int, dy: Int, ref: String?)
+    case wait(ms: Int)
+
+    public static let maxTextLength = 4096
+    public static let maxScrollDelta = 50_000
+    public static let maxWaitMilliseconds = 5_000
+
+    public enum ParseError: Error, Equatable {
+        case malformed(String)
+    }
+
+    /// 回應裡的 `action` 欄位。
+    public var name: String {
+        switch self {
+        case .navigate: return "navigate"
+        case .reload: return "reload"
+        case .back: return "back"
+        case .forward: return "forward"
+        case .click: return "click"
+        case .type: return "type"
+        case .press: return "press"
+        case .scroll: return "scroll"
+        case .wait: return "wait"
+        }
+    }
+
+    public static func parse(_ body: Data) throws -> BridgeActRequest {
+        guard !body.isEmpty,
+              let object = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
+        else { throw ParseError.malformed("body must be a JSON object") }
+        if let (key, _) = object.first(where: { $0.value is NSNull }) {
+            throw ParseError.malformed("\(key) must not be null")
+        }
+        guard let raw = object["action"] else { throw ParseError.malformed("action is required") }
+        guard let action = raw as? String else { throw ParseError.malformed("action must be a string") }
+
+        func allow(_ keys: Set<String>) throws {
+            if let extra = object.keys.filter({ $0 != "action" && !keys.contains($0) }).sorted().first {
+                throw ParseError.malformed("unexpected field \"\(extra)\" for action \(action)")
+            }
+        }
+        func ref(required: Bool) throws -> String? {
+            guard let raw = object["ref"] else {
+                if required { throw ParseError.malformed("ref is required") }
+                return nil
+            }
+            guard let string = raw as? String, let key = PageSnapshotScript.normalizeRef(string) else {
+                throw ParseError.malformed("ref must look like @e1")
+            }
+            return "@" + key
+        }
+        func bool(_ key: String) throws -> Bool {
+            guard let raw = object[key] else { return false }
+            guard let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
+                throw ParseError.malformed("\(key) must be a boolean")
+            }
+            return number.boolValue
+        }
+        func int(_ key: String, range: ClosedRange<Int>) throws -> Int? {
+            guard let raw = object[key] else { return nil }
+            guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  number.doubleValue.isFinite, number.doubleValue == number.doubleValue.rounded(),
+                  abs(number.doubleValue) <= 1e9
+            else { throw ParseError.malformed("\(key) must be an integer") }
+            let value = Int(number.doubleValue)
+            guard range.contains(value) else {
+                throw ParseError.malformed("\(key) must be within \(range.lowerBound)...\(range.upperBound)")
+            }
+            return value
+        }
+
+        switch action {
+        case "navigate":
+            try allow(["url"])
+            guard let raw = object["url"] else { throw ParseError.malformed("url is required") }
+            guard let string = raw as? String else { throw ParseError.malformed("url must be a string") }
+            guard let url = BridgeCreateTabRequest.allowedURL(string),
+                  let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https"
+            else { throw ParseError.malformed("url must be http(s) with a host") }
+            return .navigate(url)
+        case "reload":
+            try allow([])
+            return .reload
+        case "back":
+            try allow([])
+            return .back
+        case "forward":
+            try allow([])
+            return .forward
+        case "click":
+            try allow(["ref"])
+            return .click(ref: try ref(required: true)!)
+        case "type":
+            try allow(["ref", "text", "clear", "submit"])
+            let target = try ref(required: true)!
+            guard let raw = object["text"] else { throw ParseError.malformed("text is required") }
+            guard let text = raw as? String else { throw ParseError.malformed("text must be a string") }
+            guard text.count <= maxTextLength, text.utf16.count <= maxTextLength * 2 else {
+                throw ParseError.malformed("text is too long (max \(maxTextLength) characters)")
+            }
+            return .type(ref: target, text: text, clear: try bool("clear"), submit: try bool("submit"))
+        case "press":
+            try allow(["key"])
+            guard let raw = object["key"] else { throw ParseError.malformed("key is required") }
+            guard let name = raw as? String, let key = BridgeKey(rawValue: name) else {
+                let names = BridgeKey.allCases.map(\.rawValue).joined(separator: ", ")
+                throw ParseError.malformed("key must be one of: \(names)")
+            }
+            return .press(key)
+        case "scroll":
+            try allow(["dx", "dy", "ref"])
+            let bound = -maxScrollDelta...maxScrollDelta
+            let dx = try int("dx", range: bound) ?? 0
+            let dy = try int("dy", range: bound) ?? 0
+            let target = try ref(required: false)
+            guard dx != 0 || dy != 0 || target != nil else {
+                throw ParseError.malformed("scroll needs dx, dy or ref")
+            }
+            return .scroll(dx: dx, dy: dy, ref: target)
+        case "wait":
+            try allow(["ms"])
+            guard let ms = try int("ms", range: 0...maxWaitMilliseconds) else {
+                throw ParseError.malformed("ms is required")
+            }
+            return .wait(ms: ms)
+        default:
+            throw ParseError.malformed(
+                "unknown action (expected navigate, reload, back, forward, click, type, press, scroll or wait)")
+        }
+    }
+}
+
+/// `POST /tabs/:id/act` 成功時的回應。
+public struct BridgeActResult: Codable, Sendable, Equatable {
+    public let ok: Bool
+    public let tabId: String
+    public let action: String
+    public let url: String
+
+    public init(ok: Bool = true, tabID: UUID, action: String, url: String) {
+        self.ok = ok
+        self.tabId = tabID.uuidString
+        self.action = action
+        self.url = url
+    }
+}
+
 /// `DELETE /tabs/:id` 的回應。
 public struct BridgeDeleteTabResult: Sendable, Codable, Equatable {
     public let ok: Bool
@@ -691,7 +899,7 @@ public struct BridgePinResult: Sendable, Codable, Equatable {
 public struct BridgeHealth: Sendable, Codable, Equatable {
     public let ok: Bool
     public let version: String
-    public init(ok: Bool = true, version: String = "m5-m1") {
+    public init(ok: Bool = true, version: String = "m5-m2") {
         self.ok = ok
         self.version = version
     }

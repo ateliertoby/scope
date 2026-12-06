@@ -297,6 +297,27 @@ extern NSString *const ScopeContextMenuKeyY;
 /// 不是錯誤，只是遲了一步。
 - (void)cancelDownloadWithID:(uint32_t)downloadID;
 
+#pragma mark Agent 原生輸入（M5 M2）
+
+/// 合成輸入**直接**交給 `CefBrowserHost`（`SendMouse*Event`／`SendKeyEvent`），
+/// 不經 `NSApplication.sendEvent` —— 所以永遠不會被當成人類的 Takeover。
+/// 座標是 view 座標（左上為原點，CSS px = DIP）。browser 未建立時回 `NO`。
+
+/// 移到 (x, y) 再按下／放開左鍵。
+- (BOOL)sendMouseClickAtX:(NSInteger)x y:(NSInteger)y clickCount:(NSInteger)clickCount;
+
+/// 在 (x, y) 送一次滾輪。delta 用 CEF 的語義（正 deltaY = 向上捲）。
+- (BOOL)sendMouseWheelAtX:(NSInteger)x y:(NSInteger)y deltaX:(NSInteger)deltaX deltaY:(NSInteger)deltaY;
+
+/// RAWKEYDOWN →（`character != 0` 時）CHAR → KEYUP。`modifiers` 是 `cef_event_flags_t`。
+- (BOOL)sendKeyPressWithWindowsKeyCode:(NSInteger)windowsKeyCode
+                         nativeKeyCode:(NSInteger)nativeKeyCode
+                             character:(uint16_t)character
+                             modifiers:(uint32_t)modifiers;
+
+/// 逐個 UTF-16 code unit 送 `KEYEVENT_CHAR`（等同打字，經過頁面的 key 事件）。
+- (BOOL)sendTextInput:(NSString *)text;
+
 /// 把鍵盤焦點交給頁面內容。分頁被切換到前景時呼叫。
 ///
 /// **焦點一定要交給 CEF 自己那層 view**（`-cefContentView`），不是交給這個容器。

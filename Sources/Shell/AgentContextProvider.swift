@@ -11,7 +11,8 @@ import Content
 ///
 /// M4 只讀；M5 M1 起多了三個**分頁層級**的寫動作（開 Autopilot 分頁、
 /// 關 Agent 自己的 Autopilot 分頁、交還控制權），全部有明確的權限邊界
-/// （見 `deleteTab`）。仍然**不執行呼叫者提供的 JS**。
+/// （見 `deleteTab`）。M5 M2 加上互動快照與結構化動作（見 `AgentContextProvider+Act`）。
+/// 仍然**不執行呼叫者提供的 JS**。
 @MainActor
 final class AgentContextProvider {
 
@@ -25,12 +26,15 @@ final class AgentContextProvider {
         case forbidden(String)
         case controlRequired(String)
         case quotaExceeded(String)
+        /// M5 M2：動作本身做不到（ref 過期、元素不可見／停用、引擎未就緒）。
+        case actionFailed(String)
 
         var status: Int {
             switch self {
             case .notFound: return 404
             case .forbidden: return 403
             case .controlRequired: return 409
+            case .actionFailed: return 422
             case .quotaExceeded: return 429
             }
         }
@@ -38,7 +42,8 @@ final class AgentContextProvider {
         var message: String {
             switch self {
             case .notFound: return "no such tab"
-            case .forbidden(let message), .controlRequired(let message), .quotaExceeded(let message):
+            case .forbidden(let message), .controlRequired(let message), .quotaExceeded(let message),
+             .actionFailed(let message):
                 return message
             }
         }
@@ -46,7 +51,7 @@ final class AgentContextProvider {
 
     let consoles = TabConsoleStore()
 
-    private let store: TabStore
+    let store: TabStore
     private let scrolls: ScrollRegistry
     private let observation: () -> ObservationFeed?
     private let window: () -> NSWindow?
