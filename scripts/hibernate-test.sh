@@ -221,7 +221,7 @@ fi
 
 # CEF 的 Singleton 殘留會令 app 靜默 fallback 到 StubSurface。
 rm -f "$HOME/Library/Caches/app.scope.browser/Singleton"{Lock,Socket,Cookie} 2>/dev/null
-pkill -f "2026-10-23-16-49-43/build/Scope.app/Contents/MacOS/Scope" 2>/dev/null
+pkill -f "$APP" 2>/dev/null
 sleep 1
 
 URLS="http://127.0.0.1:$PORT1/a.html,http://127.0.0.1:$PORT2/b.html,file://$WWW/c.html"

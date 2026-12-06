@@ -109,7 +109,7 @@ unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
 # CEF 的 Singleton 殘留會令 app 靜默 fallback 到 StubSurface，
 # 之後所有斷言都會「合理地」紅。
 rm -f "$HOME/Library/Caches/app.scope.browser/Singleton"{Lock,Socket,Cookie} 2>/dev/null
-pkill -f "2026-10-23-16-49-43/build/Scope.app/Contents/MacOS/Scope" 2>/dev/null
+pkill -f "$APP" 2>/dev/null
 
 echo "下載診斷：work=$WORK port=$PORT"
 SCOPE_DOWNLOAD_BASE="http://127.0.0.1:$PORT" \
