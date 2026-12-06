@@ -55,6 +55,8 @@ final class TabStripView: NSView {
     private var pills: [UUID: NSView] = [:]
     private var labels: [UUID: NSTextField] = [:]
     private var closers: [UUID: NSButton] = [:]
+    /// M5 M1：Autopilot 分頁標題前的 accent 小圓點。
+    private var autopilotDots: [UUID: NSView] = [:]
     private var computedFrames: [UUID: NSRect] = [:]
 
     private let newTabButton = NSButton()
@@ -81,7 +83,13 @@ final class TabStripView: NSView {
         static let indicatorWidth: CGFloat = 2
         static let dragThreshold: CGFloat = 3
         static let dragAlpha: CGFloat = 0.35
+        /// Autopilot 指示點的直徑與它和標題之間的距離。
+        static let autopilotDotSize: CGFloat = 6
+        static let autopilotDotGap: CGFloat = 5
+        static let autopilotBorderWidth: CGFloat = 1
     }
+
+    static let autopilotToolTipSuffix = "（Agent 駕駛中）"
 
     init() {
         super.init(frame: .zero)
@@ -141,6 +149,7 @@ final class TabStripView: NSView {
             pills[id] = nil
             labels[id] = nil
             closers[id] = nil
+            autopilotDots[id] = nil
             computedFrames[id] = nil
         }
 
@@ -150,7 +159,9 @@ final class TabStripView: NSView {
             }
             labels[tab.id]?.stringValue = tab.title
             labels[tab.id]?.font = .systemFont(ofSize: 12, weight: tab.id == activeID ? .medium : .regular)
-            pills[tab.id]?.toolTip = tab.title
+            let isAutopilot = tab.control == .autopilot
+            pills[tab.id]?.toolTip = isAutopilot ? tab.title + Self.autopilotToolTipSuffix : tab.title
+            autopilotDots[tab.id]?.isHidden = !isAutopilot
         }
         self.tabs = tabs
 
@@ -177,6 +188,13 @@ final class TabStripView: NSView {
         pill.addSubview(label)
         labels[tab.id] = label
 
+        let dot = NSView(frame: .zero)
+        dot.wantsLayer = true
+        dot.layer?.cornerRadius = Metrics.autopilotDotSize / 2
+        dot.isHidden = true
+        pill.addSubview(dot)
+        autopilotDots[tab.id] = dot
+
         let closer = NSButton(frame: .zero)
         closer.isBordered = false
         closer.bezelStyle = .inline
@@ -192,6 +210,18 @@ final class TabStripView: NSView {
     }
 
     private func applyStyles() {
+        // layer 顏色是 `CGColor`，不跟外觀自動更新：要在目前外觀下解析一次，
+        // 而 `viewDidChangeEffectiveAppearance` 會再叫這裡。
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let accent = NSColor.controlAccentColor
+            for tab in tabs {
+                let isAutopilot = tab.control == .autopilot
+                pills[tab.id]?.layer?.borderWidth = isAutopilot ? Metrics.autopilotBorderWidth : 0
+                pills[tab.id]?.layer?.borderColor = isAutopilot
+                    ? accent.withAlphaComponent(0.65).cgColor : nil
+                autopilotDots[tab.id]?.layer?.backgroundColor = accent.cgColor
+            }
+        }
         for tab in tabs {
             let isActive = tab.id == activeID
             pills[tab.id]?.layer?.backgroundColor = isActive
@@ -229,9 +259,18 @@ final class TabStripView: NSView {
             computedFrames[tab.id] = frame
             pills[tab.id]?.frame = frame
 
-            let labelWidth = width - Metrics.labelInset * 2 - Metrics.closeSize - 4
-            labels[tab.id]?.frame = NSRect(
+            // Autopilot：標題讓出圓點的位置，不會疊在一起。
+            let isAutopilot = tab.control == .autopilot
+            let dotShift = isAutopilot ? Metrics.autopilotDotSize + Metrics.autopilotDotGap : 0
+            autopilotDots[tab.id]?.frame = NSRect(
                 x: Metrics.labelInset,
+                y: ((pillHeight - Metrics.autopilotDotSize) / 2).rounded(),
+                width: Metrics.autopilotDotSize,
+                height: Metrics.autopilotDotSize
+            )
+            let labelWidth = width - Metrics.labelInset * 2 - Metrics.closeSize - 4 - dotShift
+            labels[tab.id]?.frame = NSRect(
+                x: Metrics.labelInset + dotShift,
                 y: (pillHeight - 16) / 2,
                 width: max(labelWidth, 0),
                 height: 16

@@ -2,6 +2,22 @@ import Content
 import Foundation
 import Observation
 
+/// 誰在駕駛這個分頁（M5 M1）。
+///
+/// - `manual`：人類駕駛。Agent 只可以讀，任何寫操作一律 `409`。
+/// - `autopilot`：Agent 駕駛。人類一碰內容區或按 `Esc` 即刻切回 `manual`。
+public enum TabControl: String, Sendable, Codable, Equatable {
+    case manual
+    case autopilot
+}
+
+/// 分頁由誰開的（M5 M1）。**建立後不變**：人類 Takeover 只改 `control`，
+/// 不會把 Agent 開的分頁變成人類的 —— `DELETE /tabs/:id` 要同時看兩者。
+public enum TabOrigin: String, Sendable, Codable, Equatable {
+    case user
+    case agent
+}
+
 @Observable
 @MainActor
 public final class TabModel: Identifiable {
@@ -10,6 +26,12 @@ public final class TabModel: Identifiable {
     public var title: String
     public var url: URL
     public var isLoading: Bool
+
+    /// 駕駛權。只應經 `TabStore.setControl` 改（它負責通知分頁列與工具列重畫）。
+    public var control: TabControl
+
+    /// 開啟來源。
+    public let origin: TabOrigin
 
     /// 這個分頁自己的頁內搜尋狀態（⌘F）。
     ///
@@ -39,6 +61,8 @@ public final class TabModel: Identifiable {
         title: String = "",
         isLoading: Bool = false,
         hibernated: HibernatedState? = nil,
+        control: TabControl = .manual,
+        origin: TabOrigin = .user,
         surface: any ContentSurface
     ) {
         self.id = id
@@ -46,6 +70,8 @@ public final class TabModel: Identifiable {
         self.title = title.isEmpty ? Self.defaultTitle(for: url) : title
         self.isLoading = isLoading
         self.hibernated = hibernated
+        self.control = control
+        self.origin = origin
         self.surface = surface
     }
 

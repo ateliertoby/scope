@@ -71,6 +71,26 @@ final class ContentContainerView: NSView {
         target.frame = bounds
     }
 
+    /// 把一個**背景**分頁的 surface 隱藏地掛進容器（M5 M1：Agent 的背景 Autopilot 分頁）。
+    ///
+    /// 為甚麼要掛：CEF 的 browser 要等 view 進了視窗（`viewDidMoveToWindow`）
+    /// 才會 `CreateBrowser`。不掛的話背景分頁一直沒有引擎，Agent 讀到的只會是
+    /// 「頁面讀不到」。`isHidden = true` 令它不蓋住人類正在看的前景分頁；
+    /// 之後切過去時 `show(tab:)` 見到 `installed` 已經是它，只會把它顯示出來。
+    func installHidden(tab: TabModel) {
+        let target = tab.surface.view
+        guard installed[tab.id] !== target else { return }
+        if let previous = installed[tab.id], previous !== overlays[tab.id] {
+            previous.removeFromSuperview()
+        }
+        // 先隱藏再加入：加入的那一刻不可以有一幀蓋在前景分頁上。
+        target.isHidden = true
+        target.autoresizingMask = [.width, .height]
+        target.frame = bounds
+        addSubview(target)
+        installed[tab.id] = target
+    }
+
     /// 蓋上／收起「還原中」的那一層。`nil` = 收起。
     ///
     /// 收起時若 overlay 就是 `installed` 記著的那個 view，順便把它拆掉 ——

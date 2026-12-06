@@ -28,6 +28,11 @@ final class NavigationToolbarView: NSView {
     var onReloadOrStop: (() -> Void)?
     var onTogglePinMode: (() -> Void)?
     var onToggleObservationPanel: (() -> Void)?
+    /// M5 M1：Handover（交給 Agent）／Takeover（拿回來）。
+    var onToggleAutopilot: (() -> Void)?
+
+    static let handoverToolTip = "交給 Agent 駕駛（Handover）"
+    static let takeoverToolTip = "Agent 駕駛中 — 點擊或按 Esc 接管（Takeover）"
 
     private let backButton = ToolbarIconButton(symbol: "chevron.left", label: "上一頁", toolTip: "上一頁（⌘[）")
     private let forwardButton = ToolbarIconButton(symbol: "chevron.right", label: "下一頁", toolTip: "下一頁（⌘]）")
@@ -35,6 +40,11 @@ final class NavigationToolbarView: NSView {
     private let pinButton = ToolbarIconButton(symbol: "mappin.and.ellipse", label: "批註模式", toolTip: "批註模式（⌥⇧I）")
     private let usageButton = ToolbarIconButton(symbol: "gauge.with.dots.needle.33percent",
                                                 label: "用量面板", toolTip: "用量面板（⌘⇧E）")
+    /// `steeringwheel` 要 macOS 13 的 SF Symbols；沒有就用 `cpu`。
+    private let controlButton = ToolbarIconButton(
+        symbol: NSImage(systemSymbolName: "steeringwheel", accessibilityDescription: nil) != nil
+            ? "steeringwheel" : "cpu",
+        label: "Agent 駕駛", toolTip: NavigationToolbarView.handoverToolTip)
     private let separator = NSView()
 
     private var isLoading = false
@@ -51,6 +61,7 @@ final class NavigationToolbarView: NSView {
             (reloadButton, #selector(reloadTapped)),
             (pinButton, #selector(pinTapped)),
             (usageButton, #selector(usageTapped)),
+            (controlButton, #selector(controlTapped)),
         ] {
             button.target = self
             button.action = action
@@ -69,7 +80,7 @@ final class NavigationToolbarView: NSView {
 
     /// 同步按鈕狀態。殼層每次分頁／載入／面板狀態變了就呼叫一次（冪等）。
     func update(canGoBack: Bool, canGoForward: Bool, isLoading: Bool,
-                isPinModeActive: Bool, isObservationVisible: Bool) {
+                isPinModeActive: Bool, isObservationVisible: Bool, isAutopilot: Bool = false) {
         backButton.isEnabled = canGoBack
         forwardButton.isEnabled = canGoForward
         if isLoading != self.isLoading || reloadButton.image == nil {
@@ -80,6 +91,13 @@ final class NavigationToolbarView: NSView {
         }
         pinButton.isActive = isPinModeActive
         usageButton.isActive = isObservationVisible
+        controlButton.isActive = isAutopilot
+        controlButton.toolTip = isAutopilot ? Self.takeoverToolTip : Self.handoverToolTip
+    }
+
+    /// 診斷／測試用：切換鈕現在的狀態。
+    var debugAutopilotButtonState: (isActive: Bool, toolTip: String?) {
+        (controlButton.isActive, controlButton.toolTip)
     }
 
     override func layout() {
@@ -95,7 +113,7 @@ final class NavigationToolbarView: NSView {
         let omniboxMinX = x - Metrics.buttonGap + Metrics.omniboxGap
 
         var right = bounds.width - Metrics.edgeInset
-        for button in [usageButton, pinButton] {
+        for button in [usageButton, pinButton, controlButton] {
             right -= size.width
             button.frame = NSRect(x: right, y: buttonY, width: size.width, height: size.height)
             right -= Metrics.buttonGap
@@ -129,6 +147,7 @@ final class NavigationToolbarView: NSView {
     @objc private func reloadTapped() { onReloadOrStop?() }
     @objc private func pinTapped() { onTogglePinMode?() }
     @objc private func usageTapped() { onToggleObservationPanel?() }
+    @objc private func controlTapped() { onToggleAutopilot?() }
 }
 
 /// 工具列的圖示按鈕：無邊框，滑過時有淡底色，`isActive` 時用強調色。

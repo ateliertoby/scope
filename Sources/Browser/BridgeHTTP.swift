@@ -162,7 +162,7 @@ public struct BridgeRequest: Sendable, Equatable {
     public let queryItems: [String: String]
     /// key 一律小寫。
     public let headers: [String: String]
-    /// 只有 `PATCH` 會有（`GET` 永遠是空的）。
+    /// 只有 `PATCH`／`POST` 會有（`GET`／`DELETE` 永遠是空的）。
     public let body: Data
 
     public init(method: String, path: String, queryItems: [String: String] = [:],
@@ -186,7 +186,8 @@ public enum BridgeParseResult: Sendable, Equatable {
 public enum BridgeHTTPParser {
 
     /// 整個請求（標頭 + body）的上限。M3 的 body 只有 `PATCH /pins/:id` 的
-    /// `{"status","note"}`（note 上限 2000 字），16 KB 綽綽有餘。
+    /// `{"status","note"}`（note 上限 2000 字），M5 加上 `POST /tabs` 的
+    /// `{"url","background"}`，16 KB 仍然綽綽有餘。
     public static let maxRequestSize = 16 * 1024
 
     /// 這三個標頭出現兩次就拒絕：哪一個「才算數」是代理與伺服器之間
@@ -258,10 +259,11 @@ public enum BridgeHTTPParser {
         let body = data[end.upperBound...]
         let path = components.path.isEmpty ? "/" : components.path
 
-        // 只有 PATCH 可以帶 body（M3：`PATCH /pins/:id`）。其他方法維持 M2：
-        // 拒絕任何 trailing bytes 或非零 Content-Length。方法本身合不合法由安全閘決定
-        // （token 驗過之前不透露哪些方法存在）。
-        guard method == "PATCH" else {
+        // 只有 PATCH／POST 可以帶 body（M3：`PATCH /pins/:id`；M5：`POST /tabs`）。
+        // 其他方法（GET、DELETE……）維持 M2：拒絕任何 trailing bytes 或非零
+        // Content-Length。方法本身合不合法由安全閘決定（token 驗過之前不透露
+        // 哪些方法存在）。
+        guard method == "PATCH" || method == "POST" else {
             if !body.isEmpty {
                 return .failure(.error(status: 400, message: "unexpected request body"))
             }
@@ -274,7 +276,18 @@ public enum BridgeHTTPParser {
                                            headers: headers))
         }
 
-        // PATCH：Content-Length 必須是純數字（`Int("+5")` 也會過，所以逐字檢查）。
+        // POST 沒有 body 時可以不送 Content-Length（`POST /tabs/:id/release`、
+        // 空的 `POST /tabs`）—— 但只限「真的沒有任何 trailing bytes」。
+        // 沒有長度卻有 bytes，就是「body 到哪裡結束」說不清，一律拒絕。
+        if method == "POST", headers["content-length"] == nil {
+            guard body.isEmpty else {
+                return .failure(.error(status: 400, message: "content-length is required"))
+            }
+            return .complete(BridgeRequest(method: method, path: path, queryItems: query,
+                                           headers: headers))
+        }
+
+        // Content-Length 必須是純數字（`Int("+5")` 也會過，所以逐字檢查）。
         let headerBytes = end.upperBound - data.startIndex
         guard let rawLength = headers["content-length"],
               !rawLength.isEmpty, rawLength.count <= 6,
@@ -326,16 +339,24 @@ public enum BridgeSecurity {
             return .error(status: 401, message: "unauthorized")
         }
 
-        // 4. GET 到處都可以；唯一會寫的是 `PATCH /pins/:id`（改 pin 的 status／note）。
-        switch request.method {
-        case "GET":
-            return nil
-        case "PATCH":
-            if case .patchPin = BridgeRoute(method: "PATCH", path: request.path) { return nil }
-            return .error(status: 405, message: "method not allowed")
-        default:
-            return .error(status: 405, message: "method not allowed")
+        // 4. 逐路由的方法白名單。GET 到處都可以（未知路徑由路由層回 404）；
+        //    寫操作只有明確列出的幾條：
+        //    - `PATCH /pins/:id`（改 pin 的 status／note）
+        //    - `POST /tabs`、`POST /tabs/:id/release`（M5：開 Autopilot 分頁、交還控制權）
+        //    - `DELETE /tabs/:id`（M5：關 Agent 自己的 Autopilot 分頁）
+        let route = BridgeRoute(method: request.method, path: request.path)
+        let allowed: Bool
+        switch (request.method, route) {
+        case ("GET", _): allowed = true
+        case ("PATCH", .patchPin): allowed = true
+        case ("POST", .createTab), ("POST", .releaseTab): allowed = true
+        case ("DELETE", .deleteTab): allowed = true
+        default: allowed = false
         }
+        return allowed
+            ? nil
+            : .error(status: 405, message: "method not allowed",
+                     allow: BridgeRoute.allowedMethods(for: request.path))
     }
 
     public static func isAllowedHost(_ raw: String, port: UInt16) -> Bool {
@@ -358,11 +379,13 @@ public struct BridgeHTTPResponse: Sendable, Equatable {
     public let status: Int
     public let contentType: String
     public let body: Data
+    public let allow: String?
 
-    public init(status: Int, contentType: String, body: Data) {
+    public init(status: Int, contentType: String, body: Data, allow: String? = nil) {
         self.status = status
         self.contentType = contentType
         self.body = body
+        self.allow = allow
     }
 
     static let encoder: JSONEncoder = {
@@ -385,7 +408,7 @@ public struct BridgeHTTPResponse: Sendable, Equatable {
         BridgeHTTPResponse(status: 200, contentType: "image/png", body: data)
     }
 
-    public static func error(status: Int, message: String) -> BridgeHTTPResponse {
+    public static func error(status: Int, message: String, allow: String? = nil) -> BridgeHTTPResponse {
         struct Payload: Encodable {
             let ok: Bool
             let error: String
@@ -393,19 +416,22 @@ public struct BridgeHTTPResponse: Sendable, Equatable {
         }
         let data = (try? encoder.encode(Payload(ok: false, error: message, status: status))) ?? Data()
         return BridgeHTTPResponse(status: status, contentType: "application/json; charset=utf-8",
-                                  body: data)
+                                  body: data, allow: allow)
     }
 
     public static func reasonPhrase(_ status: Int) -> String {
         switch status {
         case 200: return "OK"
+        case 201: return "Created"
         case 400: return "Bad Request"
         case 401: return "Unauthorized"
         case 403: return "Forbidden"
         case 404: return "Not Found"
         case 405: return "Method Not Allowed"
         case 408: return "Request Timeout"
+        case 409: return "Conflict"
         case 413: return "Payload Too Large"
+        case 429: return "Too Many Requests"
         case 500: return "Internal Server Error"
         case 503: return "Service Unavailable"
         default: return "Status"
@@ -424,7 +450,7 @@ public struct BridgeHTTPResponse: Sendable, Equatable {
             head += "WWW-Authenticate: Bearer\r\n"
         }
         if status == 405 {
-            head += "Allow: GET\r\n"
+            head += "Allow: \(allow ?? "GET")\r\n"
         }
         head += "Connection: close\r\n\r\n"
         var data = Data(head.utf8)
@@ -443,6 +469,18 @@ public enum BridgeRoute: Sendable, Equatable {
     case pinShot(String)
     /// `PATCH /pins/:id`，body `{"status": ..., "note": ...}`
     case patchPin(String)
+    /// M5：`POST /tabs`，body `{"url": ..., "background": ...}`（皆可省）
+    case createTab
+    /// M5：`GET /tabs/:id`（與 `/active` 同形狀）
+    case tabContext(UUID)
+    /// M5：`GET /tabs/:id/errors`
+    case tabErrors(UUID)
+    /// M5：`GET /tabs/:id/screenshot`（只有 active 分頁截得到，否則 409）
+    case tabScreenshot(UUID)
+    /// M5：`DELETE /tabs/:id`（只限 Agent 開的 Autopilot 分頁）
+    case deleteTab(UUID)
+    /// M5：`POST /tabs/:id/release`（Agent 交還控制權）
+    case releaseTab(UUID)
     case notFound
 
     /// GET 的路由（M2 的介面，保留給既有呼叫者）。
@@ -451,18 +489,41 @@ public enum BridgeRoute: Sendable, Equatable {
     }
 
     /// pin ID 在這裡就驗格式（`p` + 三位以上數字）：之後會被拿去組檔案路徑。
+    /// 分頁 ID 一律 `UUID(uuidString:)` 嚴格解析，不合法的直接 `.notFound`。
     public init(method: String, path: String) {
         var normalized = path
         while normalized.count > 1, normalized.hasSuffix("/") { normalized.removeLast() }
         let segments = normalized.split(separator: "/", omittingEmptySubsequences: false).dropFirst()
+        let parts = Array(segments)
+        /// `/tabs/<uuid>[/suffix]` → uuid；其他一律 nil。
+        func tabID(count: Int, suffix: String? = nil) -> UUID? {
+            guard parts.count == count, parts[0] == "tabs" else { return nil }
+            if let suffix, parts[count - 1] != suffix { return nil }
+            return UUID(uuidString: String(parts[1]))
+        }
 
-        if method == "PATCH" {
-            if segments.count == 2, segments.first == "pins", PinStore.isValidID(String(segments.last!)) {
-                self = .patchPin(String(segments.last!))
+        switch method {
+        case "PATCH":
+            if parts.count == 2, parts[0] == "pins", PinStore.isValidID(String(parts[1])) {
+                self = .patchPin(String(parts[1]))
             } else {
                 self = .notFound
             }
             return
+        case "POST":
+            if normalized == "/tabs" {
+                self = .createTab
+            } else if let id = tabID(count: 3, suffix: "release") {
+                self = .releaseTab(id)
+            } else {
+                self = .notFound
+            }
+            return
+        case "DELETE":
+            self = tabID(count: 2).map { .deleteTab($0) } ?? .notFound
+            return
+        default:
+            break
         }
         switch normalized {
         case "/health": self = .health
@@ -472,13 +533,29 @@ public enum BridgeRoute: Sendable, Equatable {
         case "/active/screenshot": self = .activeScreenshot
         case "/pins": self = .pins
         default:
-            let parts = Array(segments)
             if parts.count == 3, parts[0] == "pins", parts[2] == "shot", PinStore.isValidID(String(parts[1])) {
                 self = .pinShot(String(parts[1]))
+            } else if let id = tabID(count: 2) {
+                self = .tabContext(id)
+            } else if let id = tabID(count: 3, suffix: "errors") {
+                self = .tabErrors(id)
+            } else if let id = tabID(count: 3, suffix: "screenshot") {
+                self = .tabScreenshot(id)
             } else {
                 self = .notFound
             }
         }
+    }
+
+    /// 這個路徑實際支援哪些 HTTP 方法（給 `405 Allow` 標頭用）。
+    public static func allowedMethods(for path: String) -> String {
+        var methods: [String] = []
+        for method in ["GET", "POST", "PATCH", "DELETE"] {
+            if BridgeRoute(method: method, path: path) != .notFound {
+                methods.append(method)
+            }
+        }
+        return methods.isEmpty ? "GET" : methods.joined(separator: ", ")
     }
 }
 
@@ -514,6 +591,89 @@ public struct BridgePinPatch: Sendable, Equatable {
     }
 }
 
+/// `POST /tabs` 的 body（M5 M1）。整個 body 可省（= `{}`）。
+///
+/// - `url`：只收 `http`／`https`（要有 host）與 `about:blank`。`file:`、
+///   `javascript:`、`data:`、`ftp:`…… 一律 400 —— Agent 開的分頁不可以
+///   讀本機檔案或在新分頁裡執行任意腳本。
+/// - `background`：預設 `true`（不搶人類的前景分頁），只收 JSON bool。
+public struct BridgeCreateTabRequest: Sendable, Equatable {
+    public static let blank = URL(string: "about:blank")!
+
+    public let url: URL
+    public let background: Bool
+
+    public init(url: URL = BridgeCreateTabRequest.blank, background: Bool = true) {
+        self.url = url
+        self.background = background
+    }
+
+    public enum ParseError: Error, Equatable {
+        case malformed(String)
+    }
+
+    public static func parse(_ body: Data) throws -> BridgeCreateTabRequest {
+        if body.isEmpty { return BridgeCreateTabRequest() }
+        guard let object = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else {
+            throw ParseError.malformed("body must be a JSON object")
+        }
+        var url = blank
+        if let raw = object["url"] {
+            guard let string = raw as? String else { throw ParseError.malformed("url must be a string") }
+            guard let value = allowedURL(string) else {
+                throw ParseError.malformed("url must be http(s) with a host, or about:blank")
+            }
+            url = value
+        }
+        var background = true
+        if let raw = object["background"] {
+            // `JSONSerialization` 把 bool 與數字都給成 `NSNumber`；`1`／`0` 不可以
+            // 被當成 bool 收下，所以要看底層是不是 `CFBoolean`。
+            guard let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
+                throw ParseError.malformed("background must be a boolean")
+            }
+            background = number.boolValue
+        }
+        return BridgeCreateTabRequest(url: url, background: background)
+    }
+
+    /// scheme 白名單（不分大小寫）。回 nil = 拒絕。
+    ///
+    /// 先拒絕任何空白／控制字元：新版 Foundation 的 `URL(string:)` 會把空白
+    /// 自動百分比編碼，令 `" javascript:..."` 之類的字串「看起來」解析成功。
+    public static func allowedURL(_ raw: String) -> URL? {
+        guard !raw.isEmpty,
+              !raw.unicodeScalars.contains(where: {
+                  CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0)
+              }),
+              let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased()
+        else { return nil }
+        switch scheme {
+        case "http", "https":
+            guard let host = url.host(), !host.isEmpty else { return nil }
+            return url
+        case "about":
+            // 只收「剛好」`about:blank`（scheme 不分大小寫），不收 `about:blank#x`、
+            // `about:config` 之類。
+            let rest = raw.dropFirst(scheme.count + 1)
+            return rest == "blank" ? blank : nil
+        default:
+            return nil
+        }
+    }
+}
+
+/// `DELETE /tabs/:id` 的回應。
+public struct BridgeDeleteTabResult: Sendable, Codable, Equatable {
+    public let ok: Bool
+    public let id: String
+    public init(ok: Bool = true, id: UUID) {
+        self.ok = ok
+        self.id = id.uuidString
+    }
+}
+
 public struct BridgePinsPayload: Sendable, Codable, Equatable {
     public let pins: [PinEntry]
     public init(pins: [PinEntry]) { self.pins = pins }
@@ -531,7 +691,7 @@ public struct BridgePinResult: Sendable, Codable, Equatable {
 public struct BridgeHealth: Sendable, Codable, Equatable {
     public let ok: Bool
     public let version: String
-    public init(ok: Bool = true, version: String = "m4-m3") {
+    public init(ok: Bool = true, version: String = "m5-m1") {
         self.ok = ok
         self.version = version
     }
@@ -546,9 +706,14 @@ public struct BridgeTabInfo: Sendable, Codable, Equatable {
     public let isLoading: Bool
     public let isHibernated: Bool
     public let scrollY: Double?
+    /// M5：`"manual" | "autopilot"`。
+    public let control: TabControl
+    /// M5：`"user" | "agent"`。
+    public let origin: TabOrigin
 
     public init(id: UUID, index: Int, title: String, url: String, isActive: Bool,
-                isLoading: Bool, isHibernated: Bool, scrollY: Double?) {
+                isLoading: Bool, isHibernated: Bool, scrollY: Double?,
+                control: TabControl = .manual, origin: TabOrigin = .user) {
         self.id = id.uuidString
         self.index = index
         self.title = title
@@ -557,6 +722,8 @@ public struct BridgeTabInfo: Sendable, Codable, Equatable {
         self.isLoading = isLoading
         self.isHibernated = isHibernated
         self.scrollY = scrollY
+        self.control = control
+        self.origin = origin
     }
 }
 

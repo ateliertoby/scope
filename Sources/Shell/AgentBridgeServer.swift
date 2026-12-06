@@ -4,7 +4,8 @@ import Foundation
 import Network
 
 /// 本機 Agent Bridge（M4 M2）：`127.0.0.1:19222`，Bearer token。
-/// 唯一會寫的是 M3 的 `PATCH /pins/:id`（只改 pin 的 status／note）。
+/// 寫操作只有：M3 的 `PATCH /pins/:id`（只改 pin 的 status／note），與 M5 M1 的
+/// `POST /tabs`、`POST /tabs/:id/release`、`DELETE /tabs/:id`（只碰 Autopilot 分頁）。
 ///
 /// 這一層**只搬 bytes**：解析、驗證、回應格式全部在 `Browser/BridgeHTTP.swift`
 /// （可以不開 socket 就測）。這裡做的是 socket 生命週期、逾時、併發上限，
@@ -23,7 +24,7 @@ final class AgentBridgeServer {
     /// 一條連線由接受到回應送完的時間上限（含 `/active` 的 JS 1.5 秒）。
     static let connectionTimeout: TimeInterval = 5
 
-    static let version = "m4-m3"
+    static let version = "m5-m1"
 
     let config: BridgeConfig
     private let provider: () -> AgentContextProvider?
@@ -289,7 +290,55 @@ final class AgentBridgeServer {
             case .success(let data):
                 completion(.png(data: data))
             case .failure(let error):
-                completion(.error(status: 503, message: error.message))
+                completion(.error(status: error.status, message: error.message))
+            }
+        case .createTab:
+            let body: BridgeCreateTabRequest
+            do {
+                body = try BridgeCreateTabRequest.parse(request.body)
+            } catch BridgeCreateTabRequest.ParseError.malformed(let message) {
+                return completion(.error(status: 400, message: message))
+            } catch {
+                return completion(.error(status: 400, message: "invalid body"))
+            }
+            switch provider.createTab(url: body.url, background: body.background) {
+            case .success(let info):
+                completion(.json(status: 201, body: info))
+            case .failure(let error):
+                completion(.error(status: error.status, message: error.message))
+            }
+        case .tabContext(let id):
+            provider.tabContext(id: id) { context in
+                guard let context else {
+                    return completion(.error(status: 404, message: "no such tab"))
+                }
+                completion(.json(body: context))
+            }
+        case .tabErrors(let id):
+            guard let payload = provider.tabErrors(id: id) else {
+                return completion(.error(status: 404, message: "no such tab"))
+            }
+            completion(.json(body: payload))
+        case .tabScreenshot(let id):
+            switch provider.tabScreenshotPNG(id: id) {
+            case .success(let data):
+                completion(.png(data: data))
+            case .failure(let error):
+                completion(.error(status: error.status, message: error.message))
+            }
+        case .deleteTab(let id):
+            switch provider.deleteTab(id: id) {
+            case .success(let closed):
+                completion(.json(body: BridgeDeleteTabResult(id: closed)))
+            case .failure(let error):
+                completion(.error(status: error.status, message: error.message))
+            }
+        case .releaseTab(let id):
+            switch provider.releaseTab(id: id) {
+            case .success(let info):
+                completion(.json(body: info))
+            case .failure(let error):
+                completion(.error(status: error.status, message: error.message))
             }
         case .pins:
             var status: PinStatus?

@@ -23,6 +23,15 @@ final class ScopeApplication: NSApplication {
     private var waitingForBrowsers = false
 
     override func sendEvent(_ event: NSEvent) {
+        // M5 M1：前景分頁由 Agent 駕駛時，人類一碰內容區／按 Esc 即刻 Takeover。
+        // 放在最前：Esc 是緊急煞車，不可以先被網頁或網址欄拿走。
+        if event.type == .leftMouseDown || event.type == .rightMouseDown
+            || event.type == .otherMouseDown || event.type == .scrollWheel
+            || event.type == .keyDown,
+           let controller = event.window?.windowController as? BrowserWindowController,
+           controller.handleUserInputTakeover(for: event) {
+            return
+        }
         if event.type == .keyDown, let action = Self.alternateTabSwitchAction(for: event),
            sendAction(action, to: nil, from: self) {
             return

@@ -188,7 +188,8 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         scrolls: scrolls,
         observation: { [weak self] in self?.observation },
         window: { [weak self] in self?.window },
-        content: { [weak self] in self?.rootView.contentContainer }
+        content: { [weak self] in self?.rootView.contentContainer },
+        closeTab: { [weak self] id in self?.closeTab(id: id) }
     )
 
     private var tabStrip: TabStripView { rootView.tabStrip }
@@ -378,6 +379,11 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         }
         rootView.toolbar.onTogglePinMode = { [weak self] in self?.togglePinMode(nil) }
         rootView.toolbar.onToggleObservationPanel = { [weak self] in self?.toggleObservationPanel(nil) }
+        // M5 M1：Handover／Takeover 切換鈕。
+        rootView.toolbar.onToggleAutopilot = { [weak self] in
+            guard let self, let tab = self.store.activeTab else { return }
+            self.store.setControl(tab.control == .autopilot ? .manual : .autopilot, for: tab.id)
+        }
 
         rootView.findBar.onQueryChange = { [weak self] text in
             self?.findQueryChanged(text)
@@ -660,8 +666,28 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
             canGoForward: surface?.canGoForward ?? false,
             isLoading: store.activeTab?.isLoading ?? false,
             isPinModeActive: surface.map { PinCoordinator.shared.isActive($0) } ?? false,
-            isObservationVisible: rootView.isObservationPanelVisible
+            isObservationVisible: rootView.isObservationPanelVisible,
+            isAutopilot: store.activeTab?.control == .autopilot
         )
+    }
+
+    /// M5 M1：人類即時 Takeover。由 `ScopeApplication.sendEvent` 呼叫；
+    /// 回 `true` = 事件已被吃掉（`Esc` 緊急煞車）。判斷全在 `AutopilotTakeover`。
+    func handleUserInputTakeover(for event: NSEvent) -> Bool {
+        guard let tab = store.activeTab, tab.control == .autopilot else { return false }
+        let content = rootView.contentContainer
+        let isPointer = event.type == .leftMouseDown || event.type == .rightMouseDown
+            || event.type == .otherMouseDown || event.type == .scrollWheel
+        let decision = AutopilotTakeover.decide(
+            type: event.type,
+            keyCode: event.type == .keyDown ? event.keyCode : 0,
+            modifiers: event.modifierFlags,
+            isAutopilot: true,
+            clickInContent: isPointer && AutopilotTakeover.isClick(event, inside: content),
+            focusInContent: !isPointer && AutopilotTakeover.isFocus(in: window, inside: content))
+        guard case .takeover(let consume) = decision else { return false }
+        store.setControl(.manual, for: tab.id)
+        return consume
     }
 
     private func closeTab(id: UUID) {
@@ -2274,6 +2300,9 @@ extension BrowserWindowController: HibernationWorker {
             // 還原中的分頁不可以休眠：它的 snapshot 那一層正蓋在引擎上面，
             // 而把它休眠會令 `finishWake` 之後收起一層已經不存在的東西。
             guard pendingWakes[tab.id] == nil else { continue }
+            // M5 M1：Agent 正在駕駛的分頁不可以休眠 —— 它通常在背景，
+            // 而休眠會令 Agent 下一個讀取只拿到 `jsAvailable: false`。
+            guard tab.control != .autopilot else { continue }
 
             let isActive = tab.id == store.activeID
             // 沒有活動記錄 = 剛剛才建 = 0 秒。這一格刻意不是 `nil`：

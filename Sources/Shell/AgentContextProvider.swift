@@ -9,9 +9,40 @@ import Content
 /// 而把邏輯寫進那個 2,700 行的檔案正是計劃的紅線。controller 只負責建立它
 /// 與三條接線（console 回呼、導航開始、分頁關閉）。
 ///
-/// **只讀**：這裡沒有任何會改變分頁或頁面的動作，也不執行呼叫者提供的 JS。
+/// M4 只讀；M5 M1 起多了三個**分頁層級**的寫動作（開 Autopilot 分頁、
+/// 關 Agent 自己的 Autopilot 分頁、交還控制權），全部有明確的權限邊界
+/// （見 `deleteTab`）。仍然**不執行呼叫者提供的 JS**。
 @MainActor
 final class AgentContextProvider {
+
+    /// 同時活著的 Autopilot 分頁上限：背景 Autopilot 分頁不休眠且各自佔一個
+    /// CEF renderer，防止失控的 Agent 迴圈把記憶體耗盡。
+    static let maxAutopilotTabs = 8
+
+    /// 分頁層級寫操作被拒絕的原因。`status` 就是 bridge 回的 HTTP 狀態碼。
+    enum TabControlError: Error, Equatable {
+        case notFound
+        case forbidden(String)
+        case controlRequired(String)
+        case quotaExceeded(String)
+
+        var status: Int {
+            switch self {
+            case .notFound: return 404
+            case .forbidden: return 403
+            case .controlRequired: return 409
+            case .quotaExceeded: return 429
+            }
+        }
+
+        var message: String {
+            switch self {
+            case .notFound: return "no such tab"
+            case .forbidden(let message), .controlRequired(let message), .quotaExceeded(let message):
+                return message
+            }
+        }
+    }
 
     let consoles = TabConsoleStore()
 
@@ -23,18 +54,29 @@ final class AgentContextProvider {
     /// M4 M3：批註（全 app 共用一個）。
     let pins: PinCoordinator
 
+    /// M5：建立一個 Agent 的 Autopilot 分頁。`nil` = 用內建實作
+    /// （`TabStore.newTab` + 背景時 `installHidden` + 載入）。
+    private let createAgentTabHook: (@MainActor (URL, Bool) -> TabModel)?
+    /// M5：關分頁。殼層傳它自己的關閉流程（最後一個分頁要順便關視窗）；
+    /// `nil` = 直接 `store.close`。
+    private let closeTabHook: (@MainActor (UUID) -> Void)?
+
     init(store: TabStore,
          scrolls: ScrollRegistry,
          observation: @escaping () -> ObservationFeed?,
          window: @escaping () -> NSWindow?,
          content: @escaping () -> NSView?,
-         pins: PinCoordinator = .shared) {
+         pins: PinCoordinator = .shared,
+         createAgentTab: (@MainActor (URL, Bool) -> TabModel)? = nil,
+         closeTab: (@MainActor (UUID) -> Void)? = nil) {
         self.store = store
         self.scrolls = scrolls
         self.observation = observation
         self.window = window
         self.content = content
         self.pins = pins
+        self.createAgentTabHook = createAgentTab
+        self.closeTabHook = closeTab
     }
 
     // MARK: - 收集
@@ -71,7 +113,15 @@ final class AgentContextProvider {
                       isActive: tab.id == store.activeID,
                       isLoading: tab.isLoading,
                       isHibernated: tab.surface is any DormantSurface,
-                      scrollY: tab.hibernated?.scrollY ?? scrolls.value(for: tab.id))
+                      scrollY: tab.hibernated?.scrollY ?? scrolls.value(for: tab.id),
+                      control: tab.control,
+                      origin: tab.origin)
+    }
+
+    private func tabInfo(id: UUID) -> (TabModel, BridgeTabInfo)? {
+        guard let index = store.index(of: id) else { return nil }
+        let tab = store.tabs[index]
+        return (tab, info(tab, index: index))
     }
 
     func tabs() -> [BridgeTabInfo] {
@@ -88,6 +138,20 @@ final class AgentContextProvider {
     func activeContext(timeout: TimeInterval = 1.5,
                        completion: @escaping @MainActor (BridgeActiveContext?) -> Void) {
         guard let (tab, meta) = activeTabInfo else { return completion(nil) }
+        context(tab, meta: meta, timeout: timeout, completion: completion)
+    }
+
+    /// 指定分頁的語境（M5）。前景、背景都可以 —— 背景 Autopilot 分頁由
+    /// `installHidden` 掛進容器，引擎已經建立，JS 照樣跑得到。
+    /// 分頁不在：`nil`。`completion` 一定會被呼叫一次。
+    func tabContext(id: UUID, timeout: TimeInterval = 1.5,
+                    completion: @escaping @MainActor (BridgeActiveContext?) -> Void) {
+        guard let (tab, meta) = tabInfo(id: id) else { return completion(nil) }
+        context(tab, meta: meta, timeout: timeout, completion: completion)
+    }
+
+    private func context(_ tab: TabModel, meta: BridgeTabInfo, timeout: TimeInterval,
+                         completion: @escaping @MainActor (BridgeActiveContext?) -> Void) {
         guard !meta.isHibernated else {
             return completion(BridgeActiveContext(tab: meta, page: nil))
         }
@@ -98,22 +162,44 @@ final class AgentContextProvider {
 
     func activeErrors() -> BridgeErrorsPayload? {
         guard let (tab, _) = activeTabInfo else { return nil }
-        return BridgeErrorsPayload(tabID: tab.id,
-                                   url: tab.url.absoluteString,
-                                   console: consoles.entries(for: tab.id),
-                                   network: observation()?.failedRequests(for: tab.id) ?? [])
+        return errors(for: tab)
+    }
+
+    func tabErrors(id: UUID) -> BridgeErrorsPayload? {
+        store.tab(id: id).map(errors(for:))
+    }
+
+    private func errors(for tab: TabModel) -> BridgeErrorsPayload {
+        BridgeErrorsPayload(tabID: tab.id,
+                            url: tab.url.absoluteString,
+                            console: consoles.entries(for: tab.id),
+                            network: observation()?.failedRequests(for: tab.id) ?? [])
     }
 
     enum ScreenshotError: Error, Equatable {
         case windowUnavailable
         case captureFailed
         case encodingFailed
+        case tabNotFound
+        /// 截圖讀的是視窗的真實像素，背景分頁沒有像素可讀。
+        /// **不會**為了截圖把它切到前景 —— 那等於靜默搶走人類的畫面。
+        case tabNotActive
+
+        var status: Int {
+            switch self {
+            case .tabNotFound: return 404
+            case .tabNotActive: return 409
+            case .windowUnavailable, .captureFailed, .encodingFailed: return 503
+            }
+        }
 
         var message: String {
             switch self {
             case .windowUnavailable: return "window is hidden or minimized"
             case .captureFailed: return "capture failed"
             case .encodingFailed: return "png encoding failed"
+            case .tabNotFound: return "no such tab"
+            case .tabNotActive: return "tab must be active to capture screenshot"
             }
         }
     }
@@ -131,6 +217,68 @@ final class AgentContextProvider {
     /// 這是 bridge 唯一會寫的動作：只改 pin 的 `status`／`note`，然後重繪開著的頁面標記。
     func updatePin(id: String, patch: BridgePinPatch) throws -> PinEntry? {
         try pins.updatePin(id: id, status: patch.status, note: patch.note)
+    }
+
+    // MARK: - Autopilot 分頁（M5 M1）
+
+    /// 開一個 Agent 的 Autopilot 分頁。`background == true` 時不搶前景。
+    func createTab(url: URL, background: Bool) -> Result<BridgeTabInfo, TabControlError> {
+        let liveAutopilot = store.tabs.filter { $0.control == .autopilot }.count
+        guard liveAutopilot < Self.maxAutopilotTabs else {
+            return .failure(.quotaExceeded("too many autopilot tabs (max \(Self.maxAutopilotTabs))"))
+        }
+        let tab = createAgentTabHook?(url, background) ?? defaultCreateAgentTab(url: url, background: background)
+        let index = store.index(of: tab.id) ?? max(store.count - 1, 0)
+        return .success(info(tab, index: index))
+    }
+
+    /// 內建的建立流程。
+    ///
+    /// 背景分頁要**立刻**掛進容器（隱藏）：CEF 的 browser 要等 view 進了視窗
+    /// （`viewDidMoveToWindow`）才會建立；不掛的話，Agent 開了一個背景分頁之後
+    /// 讀到的永遠是「還沒有引擎」，直到人類剛好切過去為止。
+    private func defaultCreateAgentTab(url: URL, background: Bool) -> TabModel {
+        let tab = store.newTab(url: url, select: !background, origin: .agent, control: .autopilot)
+        if background, let container = content() as? ContentContainerView {
+            container.installHidden(tab: tab)
+        }
+        if url.absoluteString != BridgeCreateTabRequest.blank.absoluteString {
+            tab.surface.load(url)
+        }
+        return tab
+    }
+
+    /// 關一個分頁 —— **只限** Agent 自己開、而且仍然由 Agent 駕駛的分頁。
+    ///
+    /// 檢查次序：不在（404）→ 不是 Agent 開的（403，人類的分頁永遠不可以被關）
+    /// → 已被人類 Takeover（409，人類正在用它）。
+    func deleteTab(id: UUID) -> Result<UUID, TabControlError> {
+        guard let tab = store.tab(id: id) else { return .failure(.notFound) }
+        guard tab.origin == .agent else { return .failure(.forbidden("cannot close user tab")) }
+        guard tab.control == .autopilot else {
+            return .failure(.controlRequired("tab is in manual control"))
+        }
+        if let closeTabHook {
+            closeTabHook(id)
+        } else {
+            store.close(id)
+        }
+        return .success(id)
+    }
+
+    /// Agent 主動交還控制權（`control = .manual`）。已經是 manual 也回 200（冪等）。
+    func releaseTab(id: UUID) -> Result<BridgeTabInfo, TabControlError> {
+        guard store.setControl(.manual, for: id) != nil, let (_, meta) = tabInfo(id: id) else {
+            return .failure(.notFound)
+        }
+        return .success(meta)
+    }
+
+    /// 指定分頁的截圖：只有 active 那一個有像素可讀。
+    func tabScreenshotPNG(id: UUID) -> Result<Data, ScreenshotError> {
+        guard store.tab(id: id) != nil else { return .failure(.tabNotFound) }
+        guard id == store.activeID else { return .failure(.tabNotActive) }
+        return activeScreenshotPNG()
     }
 
     /// 內容區的真實像素（`SnapshotCapture`，不需要螢幕錄製權限）。

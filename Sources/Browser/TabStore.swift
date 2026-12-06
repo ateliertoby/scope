@@ -96,11 +96,18 @@ public final class TabStore {
         tabs.firstIndex { $0.id == id }
     }
 
+    public func tab(id: UUID) -> TabModel? {
+        tabs.first { $0.id == id }
+    }
+
     // MARK: - 新增
 
+    /// `origin`／`control` 的預設值令既有呼叫者（人類開的分頁）完全不變；
+    /// 只有 Agent bridge 的 `POST /tabs` 會傳 `.agent`／`.autopilot`。
     @discardableResult
-    public func newTab(url: URL, select: Bool = true) -> TabModel {
-        let tab = TabModel(url: url, surface: makeSurface())
+    public func newTab(url: URL, select: Bool = true,
+                       origin: TabOrigin = .user, control: TabControl = .manual) -> TabModel {
+        let tab = TabModel(url: url, control: control, origin: origin, surface: makeSurface())
         tab.surface.delegate = self
         tabs.append(tab)
         if select || activeID == nil {
@@ -120,6 +127,23 @@ public final class TabStore {
         tab.url = url
         tab.title = TabModel.defaultTitle(for: url)
         notify()
+    }
+
+    // MARK: - 駕駛權（M5 M1）
+
+    /// 切換一個分頁的駕駛權（Handover／Takeover）。
+    ///
+    /// **只在真的變了才通知**：人類每一下點擊內容區都可能走到這裡（Takeover 檢查），
+    /// 無條件通知會令分頁列與工具列每次點擊都整條重畫。
+    /// 回 `nil` 代表分頁不在了。
+    @discardableResult
+    public func setControl(_ control: TabControl, for id: UUID) -> TabModel? {
+        guard let tab = tab(id: id) else { return nil }
+        if tab.control != control {
+            tab.control = control
+            notify()
+        }
+        return tab
     }
 
     /// 由會話快照建立分頁。surface 由呼叫者提供 —— 只有殼層知道
