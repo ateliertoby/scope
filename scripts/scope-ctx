@@ -1,12 +1,33 @@
 #!/usr/bin/env python3
-"""scope-ctx — 讀 Scope 瀏覽器的即時語境（M4 M2 Agent Bridge 的 CLI）。
+"""scope-ctx — 讀／操作 Scope 瀏覽器的即時語境（Agent Bridge 的 CLI，M4 M2 → M5 M2）。
 
-用法：
-  scope-ctx tabs [--json]                      所有分頁（* = 目前分頁）
-  scope-ctx active [--max-chars N] [--json]    目前分頁：網址、捲動、選取文字、正文
-  scope-ctx errors [--json]                    console 警告／錯誤 + 失敗的網路請求
-  scope-ctx screenshot [out.png]               內容區截圖（預設 /tmp/scope-active.png）
+用法（<tab> = `scope-ctx tabs` 列出的完整 UUID）：
+  讀取
   scope-ctx health                             bridge 是否在線
+  scope-ctx tabs [--json]                      所有分頁（* = 目前分頁；印出 tab ID）
+  scope-ctx active [--max-chars N] [--json]    目前分頁：網址、捲動、選取文字、正文
+  scope-ctx read <tab> [--max-chars N] [--json] 指定分頁（同 active 格式）
+  scope-ctx errors [<tab>] [--json]            console 警告／錯誤 + 失敗的網路請求
+  scope-ctx screenshot|shot [out.png] [--tab <tab>]  截圖（預設 /tmp/scope-active.png；
+                                               --tab 只對前景分頁有效，否則 409）
+  scope-ctx snapshot <tab> [--json]            互動元素快照（@e1、@e2……）
+
+  Autopilot 分頁
+  scope-ctx open [url] [--foreground] [--json] 開 Agent 分頁（預設背景、about:blank）
+  scope-ctx close <tab> [--json]               關 Agent 自己開的 Autopilot 分頁
+  scope-ctx release <tab> [--json]             把控制權交還給人
+
+  動作（POST /tabs/<tab>/act，只對 Autopilot 分頁生效；都可加 --json）
+  scope-ctx nav <tab> <url>                    導航（只收 http/https）
+  scope-ctx reload|back|forward <tab>
+  scope-ctx click <tab> <@eN>
+  scope-ctx type <tab> <@eN> <text> [--clear] [--submit]
+  scope-ctx press <tab> <key>                  Enter Tab Escape Backspace Delete Space Home End
+                                               ArrowUp/Down/Left/Right PageUp PageDown
+  scope-ctx scroll <tab> [--dx N] [--dy N] [--ref @eN]
+  scope-ctx wait <tab> <ms>                    0–5000
+
+  批註
   scope-ctx pins [--all] [--url URL] [--json]  批註（預設只列 open；⌥⇧I 在頁面上指／框）
   scope-ctx pin-done <id> [note]               標成 done，note 寫你改咗乜
   scope-ctx pin-wontfix <id> [note]            標成 wontfix
@@ -32,6 +53,10 @@ import urllib.request
 DEFAULT_PORT = 19222
 DEFAULT_SCREENSHOT = "/tmp/scope-active.png"
 PIN_ID = re.compile(r"^p[0-9]{3,11}$")
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+REF_RE = re.compile(r"^@?e[1-9][0-9]{0,4}$")
+# 比 bridge 最長的 act（wait 5s + 定位／JS）寬鬆，避免 urllib 先逾時。
+REQUEST_TIMEOUT = 15
 
 
 class CtxError(Exception):
@@ -82,7 +107,7 @@ class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         raise urllib.error.HTTPError(req.full_url, code, f"unexpected redirect ({msg})", headers, fp)
 
 
-def request(path, expect_json=True, method="GET", body=None):
+def request(path, expect_json=True, method="GET", body=None, timeout=REQUEST_TIMEOUT):
     p = port()
     url = f"http://127.0.0.1:{p}{path}"
     headers = {
@@ -97,7 +122,7 @@ def request(path, expect_json=True, method="GET", body=None):
     # 不走任何代理也不跟隨跳轉：避免 token 被送到別處。
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirectHandler())
     try:
-        with opener.open(req, timeout=10) as response:
+        with opener.open(req, timeout=timeout) as response:
             body = response.read()
             content_type = response.headers.get("Content-Type", "")
     except urllib.error.HTTPError as error:
@@ -152,6 +177,32 @@ def cmd_health(args):
     print(f"ok ({data.get('version', '?')}) on 127.0.0.1:{port()}")
 
 
+def tab_id(raw):
+    """驗證 tab UUID（之後會被放進 URL 路徑）。"""
+    if not UUID_RE.match(raw or ""):
+        raise CtxError(f"invalid tab id {one_line(raw, 60)!r} (expected a UUID from `scope-ctx tabs`)")
+    return raw
+
+
+def element_ref(raw):
+    if not REF_RE.match(raw or ""):
+        raise CtxError(f"invalid ref {one_line(raw, 20)!r} (expected like @e1)")
+    return raw if raw.startswith("@") else "@" + raw
+
+
+def tab_tags(tab):
+    tags = []
+    if tab.get("control") == "autopilot":
+        tags.append("[autopilot]")
+    elif tab.get("origin") == "agent":
+        tags.append("[agent]")
+    if tab.get("isHibernated"):
+        tags.append("[hibernated]")
+    if tab.get("isLoading"):
+        tags.append("[loading]")
+    return tags
+
+
 def cmd_tabs(args):
     tabs = request("/tabs")
     if args.json:
@@ -161,15 +212,12 @@ def cmd_tabs(args):
         return
     for tab in tabs:
         mark = "*" if tab.get("isActive") else " "
-        tags = []
-        if tab.get("isHibernated"):
-            tags.append("[hibernated]")
-        if tab.get("isLoading"):
-            tags.append("[loading]")
+        tags = tab_tags(tab)
         tag = (" " + " ".join(tags)) if tags else ""
         title = one_line(tab.get("title") or "(untitled)", 80)
         url = one_line(tab.get("url", ""), 200)
-        print(f"{mark}{tab.get('index', 0) + 1:>2}{tag} {title}\n    {url}")
+        ident = one_line(tab.get("id", "?"), 40)
+        print(f"{mark}{tab.get('index', 0) + 1:>2} {ident}{tag} {title}\n    {url}")
 
 
 def scroll_summary(ctx):
@@ -182,10 +230,7 @@ def scroll_summary(ctx):
     return f"scroll {int(y)}/{height}px, viewport {viewport}px ({progress}% seen)"
 
 
-def cmd_active(args):
-    ctx = request("/active")
-    if args.json:
-        return dump(ctx)
+def print_context(ctx, max_chars):
     tags = []
     if ctx.get("isHibernated"):
         tags.append("[hibernated]")
@@ -204,7 +249,7 @@ def cmd_active(args):
 
     text = sanitize_terminal(ctx.get("text") or "")
     if text:
-        limit = max(0, args.max_chars)
+        limit = max(0, max_chars)
         shown = text[:limit]
         cut = len(text) > limit or ctx.get("truncated")
         note = f"{len(shown)}/{len(text)} chars" + (", truncated" if cut else "")
@@ -212,8 +257,22 @@ def cmd_active(args):
         print(shown)
 
 
+def cmd_active(args):
+    ctx = request("/active")
+    if args.json:
+        return dump(ctx)
+    print_context(ctx, args.max_chars)
+
+
+def cmd_read(args):
+    ctx = request(f"/tabs/{tab_id(args.tab)}")
+    if args.json:
+        return dump(ctx)
+    print_context(ctx, args.max_chars)
+
+
 def cmd_errors(args):
-    data = request("/active/errors")
+    data = request(f"/tabs/{tab_id(args.tab)}/errors" if args.tab else "/active/errors")
     if args.json:
         return dump(data)
     console = data.get("console") or []
@@ -256,7 +315,122 @@ def save_png(path, out):
 
 
 def cmd_screenshot(args):
-    save_png("/active/screenshot", args.out or DEFAULT_SCREENSHOT)
+    path = f"/tabs/{tab_id(args.tab)}/screenshot" if args.tab else "/active/screenshot"
+    save_png(path, args.out or DEFAULT_SCREENSHOT)
+
+
+# --- 互動快照（M5 M2）---
+
+def snapshot_line(el):
+    kind = one_line(el.get("tag") or "?", 20)
+    if el.get("type"):
+        kind += ":" + one_line(el["type"], 20)
+    elif el.get("role") and el.get("role") != el.get("tag"):
+        kind += " role=" + one_line(el["role"], 20)
+    parts = [one_line(el.get("ref", "?"), 8), f"[{kind}]"]
+    if el.get("disabled"):
+        parts.append("[disabled]")
+    if el.get("checked"):
+        parts.append("[checked]")
+    label = one_line(el.get("label") or "", 80)
+    if label:
+        parts.append(f'"{label}"')
+    if el.get("value"):
+        parts.append(f'val="{one_line(el["value"], 60)}"')
+    if el.get("placeholder") and el.get("placeholder") != el.get("label"):
+        parts.append(f'(placeholder="{one_line(el["placeholder"], 60)}")')
+    if el.get("href"):
+        parts.append("-> " + one_line(el["href"], 160))
+    return " ".join(parts)
+
+
+def cmd_snapshot(args):
+    data = request(f"/tabs/{tab_id(args.tab)}/snapshot")
+    if args.json:
+        return dump(data)
+    print(f"# {one_line(data.get('title') or '(untitled)', 120)} "
+          f"(viewport {data.get('viewportWidth', 0)}x{data.get('viewportHeight', 0)}, "
+          f"scrollY {data.get('scrollY', 0)})")
+    print(one_line(data.get("url", ""), 300))
+    if not data.get("jsAvailable"):
+        print("(page snapshot unavailable: hibernated or not responding)")
+        return
+    elements = data.get("elements") or []
+    if not elements:
+        print("(no interactive elements)")
+    for el in elements:
+        print(snapshot_line(el))
+    if data.get("truncated"):
+        print("(truncated)")
+
+
+# --- Autopilot 分頁（M5 M1）---
+
+def cmd_open(args):
+    body = {"background": not args.foreground}
+    if args.url:
+        body["url"] = args.url
+    tab = request("/tabs", method="POST", body=body)
+    if args.json:
+        return dump(tab)
+    print(one_line(tab.get("id", "?"), 40))
+    print(one_line(tab.get("url", ""), 300))
+
+
+def cmd_close(args):
+    data = request(f"/tabs/{tab_id(args.tab)}", method="DELETE")
+    if args.json:
+        return dump(data)
+    print(f"{one_line(data.get('id', args.tab), 40)} closed")
+
+
+def cmd_release(args):
+    tab = request(f"/tabs/{tab_id(args.tab)}/release", method="POST")
+    if args.json:
+        return dump(tab)
+    print(f"{one_line(tab.get('id', args.tab), 40)} released "
+          f"(control={one_line(tab.get('control', '?'), 12)})")
+
+
+# --- 結構化動作（M5 M2）---
+
+def act(args, body):
+    data = request(f"/tabs/{tab_id(args.tab)}/act", method="POST", body=body)
+    if args.json:
+        return dump(data)
+    print(f"ok {one_line(data.get('action', body['action']), 12)} {one_line(data.get('url', ''), 300)}")
+
+
+def cmd_nav(args):
+    act(args, {"action": "navigate", "url": args.url})
+
+
+def cmd_simple_act(args):
+    act(args, {"action": args.command})
+
+
+def cmd_click(args):
+    act(args, {"action": "click", "ref": element_ref(args.ref)})
+
+
+def cmd_type(args):
+    act(args, {"action": "type", "ref": element_ref(args.ref), "text": args.text,
+               "clear": args.clear, "submit": args.submit})
+
+
+def cmd_press(args):
+    act(args, {"action": "press", "key": args.key})
+
+
+def cmd_scroll(args):
+    body = {"action": "scroll", "dx": args.dx, "dy": args.dy}
+    if args.ref:
+        body["ref"] = element_ref(args.ref)
+    act(args, body)
+
+
+def cmd_wait(args):
+    act(args, {"action": "wait", "ms": args.ms})
 
 
 # --- 批註（M4 M3）---
@@ -338,7 +512,7 @@ def cmd_pin_shot(args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="scope-ctx",
-                                     description="Read live browsing context from Scope.")
+                                     description="Read and drive live browsing context in Scope.")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("health", help="check the bridge")
@@ -354,13 +528,68 @@ def main(argv=None):
     p.add_argument("--max-chars", type=int, default=4000, help="page text to print (default 4000)")
     p.set_defaults(func=cmd_active)
 
+    p = sub.add_parser("read", help="a tab's summary and page text (same as active)")
+    p.add_argument("tab", help="tab id (UUID)")
+    p.add_argument("--json", action="store_true", help="raw JSON")
+    p.add_argument("--max-chars", type=int, default=4000, help="page text to print (default 4000)")
+    p.set_defaults(func=cmd_read)
+
     p = sub.add_parser("errors", help="console warnings/errors and failed requests")
+    p.add_argument("tab", nargs="?", help="tab id (default: active tab)")
     p.add_argument("--json", action="store_true", help="raw JSON")
     p.set_defaults(func=cmd_errors)
 
-    p = sub.add_parser("screenshot", help="save a PNG of the active tab")
+    p = sub.add_parser("screenshot", aliases=["shot"], help="save a PNG of the active (or --tab) tab")
     p.add_argument("out", nargs="?", help=f"output path (default {DEFAULT_SCREENSHOT})")
+    p.add_argument("--tab", help="tab id (must be the foreground tab, else 409)")
     p.set_defaults(func=cmd_screenshot)
+
+    p = sub.add_parser("snapshot", help="interactive elements (@e1, @e2, ...)")
+    p.add_argument("tab", help="tab id (UUID)")
+    p.add_argument("--json", action="store_true", help="raw JSON")
+    p.set_defaults(func=cmd_snapshot)
+
+    p = sub.add_parser("open", help="open an autopilot tab (background by default)")
+    p.add_argument("url", nargs="?", help="http(s) URL (default about:blank)")
+    p.add_argument("--foreground", action="store_true", help="switch to the new tab")
+    p.add_argument("--json", action="store_true", help="raw JSON")
+    p.set_defaults(func=cmd_open)
+
+    for name, func, help_text in (("close", cmd_close, "close an agent-opened autopilot tab"),
+                                  ("release", cmd_release, "hand a tab back to manual control")):
+        p = sub.add_parser(name, help=help_text)
+        p.add_argument("tab", help="tab id (UUID)")
+        p.add_argument("--json", action="store_true", help="raw JSON")
+        p.set_defaults(func=func)
+
+    def act_parser(name, func, help_text):
+        p = sub.add_parser(name, help=help_text)
+        p.add_argument("tab", help="tab id (UUID)")
+        p.add_argument("--json", action="store_true", help="raw JSON")
+        p.set_defaults(func=func)
+        return p
+
+    p = act_parser("nav", cmd_nav, "navigate an autopilot tab")
+    p.add_argument("url", help="http(s) URL")
+    act_parser("reload", cmd_simple_act, "reload an autopilot tab")
+    act_parser("back", cmd_simple_act, "go back")
+    act_parser("forward", cmd_simple_act, "go forward")
+    p = act_parser("click", cmd_click, "click an element")
+    p.add_argument("ref", help="element ref from snapshot, e.g. @e3")
+    p = act_parser("type", cmd_type, "type text into an element")
+    p.add_argument("ref", help="element ref from snapshot, e.g. @e1")
+    p.add_argument("text", help="text to type (max 4096 chars)")
+    p.add_argument("--clear", action="store_true", help="clear the field first")
+    p.add_argument("--submit", action="store_true", help="press Enter afterwards")
+    p = act_parser("press", cmd_press, "press a key")
+    p.add_argument("key", help="Enter, Tab, Escape, Backspace, Delete, Space, ArrowUp/Down/Left/Right, "
+                               "Home, End, PageUp, PageDown")
+    p = act_parser("scroll", cmd_scroll, "scroll the page or an element into view")
+    p.add_argument("--dx", type=int, default=0, help="horizontal pixels")
+    p.add_argument("--dy", type=int, default=0, help="vertical pixels (negative = up)")
+    p.add_argument("--ref", help="scroll this element into view, e.g. @e5")
+    p = act_parser("wait", cmd_wait, "wait N milliseconds (0-5000)")
+    p.add_argument("ms", type=int, help="milliseconds")
 
     p = sub.add_parser("pins", help="list UI pins (open by default)")
     p.add_argument("--all", action="store_true", help="include done and wontfix")

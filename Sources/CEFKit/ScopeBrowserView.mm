@@ -1368,21 +1368,44 @@ class ScopeClient : public CefClient,
   if (host == nullptr) {
     return NO;
   }
-  CefKeyEvent ev;
-  ev.windows_key_code = (int)windowsKeyCode;
-  ev.native_key_code = (int)nativeKeyCode;
-  ev.modifiers = modifiers;
-  ev.character = (char16_t)character;
-  ev.unmodified_character = (char16_t)character;
-  ev.type = KEYEVENT_RAWKEYDOWN;
-  host->SendKeyEvent(ev);
-  if (character != 0) {
-    ev.type = KEYEVENT_CHAR;
-    host->SendKeyEvent(ev);
+  // 使用 CDP Input.dispatchKeyEvent：在背景隱藏分頁與未聚焦視窗一樣生效，
+  // 不搶 macOS 視窗焦點、也不經過 NSApplication.sendEvent。
+  CefRefPtr<CefDictionaryValue> down = CefDictionaryValue::Create();
+  down->SetString("type", character != 0 ? "keyDown" : "rawKeyDown");
+  down->SetInt("windowsVirtualKeyCode", (int)windowsKeyCode);
+  down->SetInt("nativeVirtualKeyCode", (int)nativeKeyCode);
+  if (modifiers != 0) {
+    down->SetInt("modifiers", (int)modifiers);
   }
-  ev.type = KEYEVENT_KEYUP;
-  host->SendKeyEvent(ev);
-  return YES;
+  if (character != 0) {
+    NSString *ch = [NSString stringWithCharacters:&character length:1];
+    down->SetString("text", ch.UTF8String);
+    down->SetString("unmodifiedText", ch.UTF8String);
+  }
+  if (windowsKeyCode == 8) {
+    down->SetString("key", "Backspace");
+    down->SetString("code", "Backspace");
+    CefRefPtr<CefListValue> cmds = CefListValue::Create();
+    cmds->SetString(0, "deleteBackward");
+    down->SetList("commands", cmds);
+  } else if (windowsKeyCode == 46) {
+    down->SetString("key", "Delete");
+    down->SetString("code", "Delete");
+    CefRefPtr<CefListValue> cmds = CefListValue::Create();
+    cmds->SetString(0, "deleteForward");
+    down->SetList("commands", cmds);
+  }
+  const int downID = host->ExecuteDevToolsMethod(0, "Input.dispatchKeyEvent", down);
+
+  CefRefPtr<CefDictionaryValue> up = CefDictionaryValue::Create();
+  up->SetString("type", "keyUp");
+  up->SetInt("windowsVirtualKeyCode", (int)windowsKeyCode);
+  up->SetInt("nativeVirtualKeyCode", (int)nativeKeyCode);
+  if (modifiers != 0) {
+    up->SetInt("modifiers", (int)modifiers);
+  }
+  const int upID = host->ExecuteDevToolsMethod(0, "Input.dispatchKeyEvent", up);
+  return downID != 0 && upID != 0;
 }
 
 - (BOOL)sendTextInput:(NSString *)text {
@@ -1391,17 +1414,11 @@ class ScopeClient : public CefClient,
   if (host == nullptr) {
     return NO;
   }
-  CefKeyEvent ev;
-  ev.type = KEYEVENT_CHAR;
-  ev.modifiers = 0;
-  for (NSUInteger i = 0; i < text.length; i++) {
-    const unichar c = [text characterAtIndex:i];
-    ev.windows_key_code = (int)c;
-    ev.character = (char16_t)c;
-    ev.unmodified_character = (char16_t)c;
-    host->SendKeyEvent(ev);
-  }
-  return YES;
+  // 使用 CDP Input.insertText：整段 Unicode（含中文／emoji）原子提交，
+  // 在背景隱藏分頁與未聚焦視窗都正常觸發 Blink beforeinput／input。
+  CefRefPtr<CefDictionaryValue> params = CefDictionaryValue::Create();
+  params->SetString("text", text.UTF8String ?: "");
+  return host->ExecuteDevToolsMethod(0, "Input.insertText", params) != 0;
 }
 
 - (void)cefDidFindWithIdentifier:(NSInteger)identifier

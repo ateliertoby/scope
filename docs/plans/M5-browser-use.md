@@ -1,6 +1,6 @@
 # M5 — First-Class Browser Use（Autopilot Tabs + 原生操作）
 
-> 狀態：**進行中（2026-12-06）**
+> 狀態：**已完成（2026-12-06）** — M1 (`8185cff`)、M2 (`d41c3bd`)、M3 全數落地，538 單元測試全過，實機 `build/Scope.app` E2E 自驗（含背景分頁中文／emoji 輸入＋點擊＋截圖＋release 409 攔截）全過。
 > 前置：M4 完成（`v0.1.0`，490 單元測試全過，Agent Co-View 只讀 Bridge + 原生 Pin 落地）
 
 ## 目標
