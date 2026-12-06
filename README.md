@@ -67,6 +67,13 @@ While `Scope.app` is running, any terminal or coding agent can query live browse
 
 ## Docs
 
+- [CHANGELOG.md](CHANGELOG.md) — release notes and notable changes
 - [docs/SPEC.md](docs/SPEC.md) — original browser architecture & milestones M0–M3
 - [docs/plans/M4-agent-coview.md](docs/plans/M4-agent-coview.md) — Agent Co-View & Daily-Driver roadmap
 - [docs/plans/M4.md](docs/plans/M4.md) — paused Chromium self-build symbolization plan
+
+## License
+
+Dual-licensed under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+
+CEF (Chromium Embedded Framework) is fetched at build time by `scripts/fetch-cef.sh` and is licensed separately under its own BSD-3-Clause license.
