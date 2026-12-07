@@ -25,6 +25,8 @@ final class WindowManager {
 
     private var controllers: [BrowserWindowController] = []
     private weak var primary: BrowserWindowController?
+    /// 最近一次由 bridge 停靠的視窗（M6 M2）。
+    private weak var docked: BrowserWindowController?
     private var observers: [ObjectIdentifier: NSObjectProtocol] = [:]
 
     private init() {}
@@ -49,6 +51,30 @@ final class WindowManager {
             return key
         }
         return primary
+    }
+
+    /// Agent bridge 預設對著哪一個視窗：key window → 最近停靠的側邊視窗 → primary。
+    ///
+    /// 與 `frontController` 分開：停靠刻意不搶焦點，所以終端機在前景時 Scope
+    /// 沒有 key window，Agent 緊接著的 `open` 應該落在剛停靠的那一個；
+    /// 但服務選單（人類的動作）不應該因此改去側邊視窗。
+    var agentController: BrowserWindowController? {
+        if let key = NSApp.keyWindow?.windowController as? BrowserWindowController {
+            return key
+        }
+        if let docked, docked.window?.isVisible == true { return docked }
+        return primary
+    }
+
+    /// 擁有這個分頁的視窗的語境。分頁 ID 是全域唯一的，Agent 拿著 ID 就應該
+    /// 找得到，不論現在哪個視窗在前面。
+    func agentContext(forTab id: UUID) -> AgentContextProvider? {
+        controllers.first { $0.agentContext.store.tab(id: id) != nil }?.agentContext
+    }
+
+    /// 所有視窗加起來的 Autopilot 分頁數（配額是全 app 的，不是逐視窗）。
+    var autopilotTabCount: Int {
+        controllers.reduce(0) { $0 + $1.agentContext.store.tabs.filter { $0.control == .autopilot }.count }
     }
 
     /// 所有**可見**視窗的 frame（螢幕座標）。
@@ -96,6 +122,67 @@ final class WindowManager {
         controller.showWindow(nil)
         controller.openNewTab()
         controller.window?.makeKeyAndOrderFront(nil)
+    }
+
+    // MARK: - 停靠（M6 M2）
+
+    /// 把 Scope 放在錨點視窗（終端機／IDE）旁邊。全螢幕或沒有螢幕可用時回 nil。
+    ///
+    /// `willOpenTab`：呼叫者緊接著會在這個視窗開自己的分頁。這時新視窗不先開
+    /// 空白分頁，`viewport` 也只決定寬度 —— 不可以改到使用者正在看的那一頁。
+    func dockWindow(anchorPID: pid_t?, side: DockSide, width: CGFloat?, viewport: ViewportProfile?,
+                    newWindow: Bool, activate: Bool, willOpenTab: Bool = false)
+        -> (controller: BrowserWindowController, placement: DockPlacement)? {
+        let controller: BrowserWindowController
+        if newWindow {
+            controller = BrowserWindowController(mode: .secondary)
+            controllers.append(controller)
+            observeClose(of: controller)
+            controller.showWindow(nil)
+            if !willOpenTab { controller.openNewTab() }
+        } else {
+            guard let existing = agentController ?? primaryController else { return nil }
+            // 全螢幕的尺寸由系統管，搬不動。
+            guard existing.window?.styleMask.contains(.fullScreen) != true else { return nil }
+            controller = existing
+            if controller.window?.isVisible != true { controller.ensureVisible() }
+        }
+        guard let window = controller.window else { return nil }
+
+        let preferredWidth: CGFloat
+        if let width {
+            preferredWidth = width
+        } else if let viewport, !viewport.isDesktop {
+            preferredWidth = CGFloat(viewport.effectiveWidth)
+        } else {
+            preferredWidth = max(min(window.frame.width, 720), 420)
+        }
+
+        let placement: DockPlacement
+        if let anchor = WindowDocking.anchorFrame(forPID: anchorPID) {
+            placement = WindowDockPlanner.plan(anchor: anchor.frame, visibleScreen: anchor.screen.visibleFrame,
+                                               preferredWidth: preferredWidth, side: side)
+        } else if let visible = (window.screen ?? NSScreen.main)?.visibleFrame {
+            // 沒有錨點：靠螢幕邊。沒有東西可以被蓋住，所以不算 overlapped。
+            let edge = WindowDockPlanner.plan(anchor: visible, visibleScreen: visible,
+                                              preferredWidth: preferredWidth, side: side)
+            placement = DockPlacement(frame: edge.frame, side: edge.side, overlapped: false)
+        } else {
+            return nil
+        }
+
+        controller.prepareForDocking(viewport: viewport)
+        if let viewport, !willOpenTab { controller.applyViewportToActiveTab(viewport) }
+        window.setFrame(placement.frame, display: true)
+        if activate {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+        } else {
+            // 不搶終端機的鍵盤。
+            window.orderFrontRegardless()
+        }
+        docked = controller
+        return (controller, placement)
     }
 
     /// 把視窗放在放手的位置附近（置中，再夾進螢幕的可視範圍）。

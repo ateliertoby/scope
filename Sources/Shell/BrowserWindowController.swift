@@ -191,7 +191,11 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         observation: { [weak self] in self?.observation },
         window: { [weak self] in self?.window },
         content: { [weak self] in self?.rootView.contentContainer },
-        closeTab: { [weak self] id in self?.closeTab(id: id) }
+        closeTab: { [weak self] id in self?.closeTab(id: id) },
+        applyViewport: { [weak self] profile, tab, resizeWindow in
+            self?.applyViewport(profile, to: tab, resizeWindow: resizeWindow)
+        },
+        autopilotTabCount: { WindowManager.shared.autopilotTabCount }
     )
 
     /// 進入手機視口之前的視窗 frame。`nil` = 視窗現在不是被手機視口縮過的。
@@ -710,26 +714,52 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         refreshToolbar()
     }
 
+    func applyViewportToActiveTab(_ profile: ViewportProfile) {
+        guard let tab = store.activeTab else { return }
+        applyViewport(profile, to: tab, resizeWindow: false)
+    }
+
+    /// 停靠（M6 M2）之前：視窗的 frame 由停靠決定，這裡只更新「回到桌面時還原甚麼」。
+    /// 一定要在 `setFrame` 之前叫（手機視口要記住停靠前的 frame）。
+    func prepareForDocking(viewport: ViewportProfile?) {
+        guard let viewport else { return }
+        if viewport.isDesktop {
+            // 停靠的位置就是新的桌面位置，舊的作廢。
+            _ = endMobileFrame()
+        } else {
+            beginMobileFrame()
+        }
+    }
+
+    private func beginMobileFrame() {
+        guard let window, savedDesktopFrame == nil else { return }
+        savedDesktopFrame = window.frame
+        // 手機尺寸不可以寫進 autosave：視口本身不跨啟動保存，
+        // 否則在手機視口按 ⌘Q，下次啟動就是一個 393pt 寬的桌面視窗。
+        if mode == .primary { window.setFrameAutosaveName("") }
+    }
+
+    /// 回傳進入手機視口之前的 frame（沒有就 nil）。
+    private func endMobileFrame() -> NSRect? {
+        guard let frame = savedDesktopFrame else { return nil }
+        savedDesktopFrame = nil
+        // 設定 autosave name 可能會套用存檔的 frame，所以呼叫者要在這之後才 setFrame。
+        if mode == .primary { window?.setFrameAutosaveName(Self.frameAutosaveName) }
+        return frame
+    }
+
     private func fitWindow(to profile: ViewportProfile) {
         // 全螢幕的尺寸由系統管，只模擬、不動視窗。
         guard let window, !window.styleMask.contains(.fullScreen) else { return }
 
         if profile.isDesktop {
-            guard let frame = savedDesktopFrame else { return }
-            savedDesktopFrame = nil
-            // 次序：設定 autosave name 可能會套用存檔的 frame，所以先設定、後還原。
-            if mode == .primary { window.setFrameAutosaveName(Self.frameAutosaveName) }
+            guard let frame = endMobileFrame() else { return }
             window.setFrame(frame, display: true)
             return
         }
 
         guard let visible = (window.screen ?? NSScreen.main)?.visibleFrame else { return }
-        if savedDesktopFrame == nil {
-            savedDesktopFrame = window.frame
-            // 手機尺寸不可以寫進 autosave：視口本身不跨啟動保存，
-            // 否則在手機視口按 ⌘Q，下次啟動就是一個 393pt 寬的桌面視窗。
-            if mode == .primary { window.setFrameAutosaveName("") }
-        }
+        beginMobileFrame()
         let chromeHeight = window.frame.height - window.contentLayoutRect.height
             + TabStripView.height + NavigationToolbarView.height
         window.setFrame(

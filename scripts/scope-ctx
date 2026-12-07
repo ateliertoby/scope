@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""scope-ctx — 讀／操作 Scope 瀏覽器的即時語境（Agent Bridge 的 CLI，M4 M2 → M5 M2）。
+"""scope-ctx — 讀／操作 Scope 瀏覽器的即時語境（Agent Bridge 的 CLI，M4 M2 → M6 M2）。
 
 用法（<tab> = `scope-ctx tabs` 列出的完整 UUID）：
   讀取
@@ -14,8 +14,16 @@
 
   Autopilot 分頁
   scope-ctx open [url] [--foreground] [--json] 開 Agent 分頁（預設背景、about:blank）
+                 [--viewport V] [--landscape]  V = mobile|iphone|iphone-se|pixel|ipad|WxH|desktop
+                 [--side] [--new-window]       停靠在終端機旁邊（--new-window 用獨立視窗）再開；
+                                               不搶鍵盤，加 --foreground 才切去 Scope
+  scope-ctx viewport <tab> <V> [--landscape] [--no-resize]  切換手機／桌面視口
   scope-ctx close <tab> [--json]               關 Agent 自己開的 Autopilot 分頁
   scope-ctx release <tab> [--json]             把控制權交還給人
+
+  視窗
+  scope-ctx dock [--side auto|right|left] [--width N] [--viewport V] [--landscape]
+                 [--new-window] [--activate]   把 Scope 停靠在目前的終端機／IDE 旁邊
 
   動作（POST /tabs/<tab>/act，只對 Autopilot 分頁生效；都可加 --json）
   scope-ctx nav <tab> <url>                    導航（只收 http/https）
@@ -45,6 +53,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import sys
 import urllib.error
 import urllib.parse
@@ -196,6 +205,8 @@ def tab_tags(tab):
         tags.append("[autopilot]")
     elif tab.get("origin") == "agent":
         tags.append("[agent]")
+    if tab.get("viewportPreset", "desktop") != "desktop":
+        tags.append(f"[mobile: {one_line(tab.get('viewport', '?'), 40)}]")
     if tab.get("isHibernated"):
         tags.append("[hibernated]")
     if tab.get("isLoading"):
@@ -366,8 +377,74 @@ def cmd_snapshot(args):
 
 # --- Autopilot 分頁（M5 M1）---
 
+# --- 停靠與視口（M6 M2）---
+
+def detect_anchor_pid():
+    """由父行程往上找宿主 GUI app（終端機／IDE）的 PID；找不到回 None（Scope 會用最前面的視窗）。"""
+    # 由父行程開始：macOS 的 python3 自己就住在 Python.app/Contents/MacOS/ 裡。
+    pid = os.getppid()
+    for _ in range(12):
+        if pid <= 1:
+            return None
+        try:
+            out = subprocess.run(["/bin/ps", "-o", "ppid=,comm=", "-p", str(pid)], timeout=5,
+                                 capture_output=True, text=True, errors="replace").stdout
+        except (OSError, subprocess.SubprocessError):
+            return None
+        fields = out.strip().split(None, 1)
+        if len(fields) != 2 or not fields[0].isdigit():
+            return None
+        head, found, _ = fields[1].partition(".app/Contents/MacOS/")
+        # 略過 app 內層的 helper（VS Code 的 Code Helper.app、Python.framework）：它們沒有視窗。
+        if found and "/Contents/Frameworks/" not in head and ".framework/" not in head:
+            return pid
+        pid = int(fields[0])
+    return None
+
+
+def request_dock(**fields):
+    body = {key: value for key, value in fields.items() if value is not None}
+    anchor = detect_anchor_pid()
+    if anchor:
+        body["anchor_pid"] = anchor
+    return request("/window/dock", method="POST", body=body)
+
+
+def cmd_dock(args):
+    data = request_dock(side=args.side, width=args.width, viewport=args.viewport,
+                        landscape=args.landscape, new_window=args.new_window, activate=args.activate)
+    if args.json:
+        return dump(data)
+    frame = data.get("frame") or {}
+    print(f"docked {one_line(data.get('side', '?'), 8)} "
+          f"{frame.get('width', 0):.0f}x{frame.get('height', 0):.0f}"
+          + (" (overlapping)" if data.get("overlapped") else ""))
+
+
+def cmd_viewport(args):
+    data = request(f"/tabs/{tab_id(args.tab)}/viewport", method="POST",
+                   body={"viewport": args.viewport, "landscape": args.landscape,
+                         "resize_window": not args.no_resize})
+    if args.json:
+        return dump(data)
+    print(f"{one_line(data.get('tab_id', args.tab), 40)} viewport {one_line(data.get('viewport', '?'), 60)}")
+
+
 def cmd_open(args):
+    if args.side or args.new_window:
+        if not args.url:
+            raise CtxError("--side/--new-window need a URL (use `scope-ctx dock` to dock without one)")
+        data = request_dock(url=args.url, viewport=args.viewport, landscape=args.landscape,
+                            new_window=args.new_window, activate=args.foreground)
+        if args.json:
+            return dump(data)
+        print(one_line(data.get("tab_id", "?"), 40))
+        print(one_line(args.url, 300))
+        return
     body = {"background": not args.foreground}
+    if args.viewport:
+        body["viewport"] = args.viewport
+        body["landscape"] = args.landscape
     if args.url:
         body["url"] = args.url
     tab = request("/tabs", method="POST", body=body)
@@ -515,6 +592,12 @@ def main(argv=None):
                                      description="Read and drive live browsing context in Scope.")
     sub = parser.add_subparsers(dest="command", required=True)
 
+    viewport_help = "mobile, iphone, iphone-se, pixel, ipad, WxH or desktop"
+
+    def viewport_options(p):
+        p.add_argument("--viewport", help=viewport_help)
+        p.add_argument("--landscape", action="store_true", help="rotate the viewport")
+
     p = sub.add_parser("health", help="check the bridge")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_health)
@@ -551,9 +634,30 @@ def main(argv=None):
 
     p = sub.add_parser("open", help="open an autopilot tab (background by default)")
     p.add_argument("url", nargs="?", help="http(s) URL (default about:blank)")
-    p.add_argument("--foreground", action="store_true", help="switch to the new tab")
+    p.add_argument("--foreground", action="store_true",
+                   help="switch to the new tab (with --side/--new-window: also focus Scope)")
+    p.add_argument("--side", action="store_true", help="dock Scope beside this terminal first")
+    p.add_argument("--new-window", action="store_true", help="use a separate docked window")
+    viewport_options(p)
     p.add_argument("--json", action="store_true", help="raw JSON")
     p.set_defaults(func=cmd_open)
+
+    p = sub.add_parser("dock", help="dock Scope beside this terminal")
+    p.add_argument("--side", choices=["auto", "right", "left"], default="auto")
+    p.add_argument("--width", type=int, help="window width in points (360-2560)")
+    viewport_options(p)
+    p.add_argument("--new-window", action="store_true", help="use a separate window")
+    p.add_argument("--activate", action="store_true", help="also give Scope keyboard focus")
+    p.add_argument("--json", action="store_true", help="raw JSON")
+    p.set_defaults(func=cmd_dock)
+
+    p = sub.add_parser("viewport", help="set an autopilot tab's mobile/desktop viewport")
+    p.add_argument("tab", help="tab id (UUID)")
+    p.add_argument("viewport", help=viewport_help)
+    p.add_argument("--landscape", action="store_true", help="rotate the viewport")
+    p.add_argument("--no-resize", action="store_true", help="keep the window size")
+    p.add_argument("--json", action="store_true", help="raw JSON")
+    p.set_defaults(func=cmd_viewport)
 
     for name, func, help_text in (("close", cmd_close, "close an agent-opened autopilot tab"),
                                   ("release", cmd_release, "hand a tab back to manual control")):

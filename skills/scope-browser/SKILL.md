@@ -47,6 +47,16 @@ If Scope is not running, ask the user to open `Scope.app` (or launch it with `op
    ```
 5. Close your temporary agent tab when done: `scope-ctx close "$TAB"`.
 
+#### Side-by-side & mobile
+Dock Scope beside the terminal (keyboard focus stays in the terminal) and emulate a real mobile device:
+```bash
+TAB=$(scope-ctx open http://localhost:5173 --side --viewport mobile | head -1)
+# add --new-window to leave the user's existing Scope window untouched
+scope-ctx viewport "$TAB" ipad --landscape   # or iphone | iphone-se | pixel | 390x844 | desktop
+scope-ctx dock --side left --width 480       # just move the window, no new tab
+```
+`viewport` needs an `autopilot` tab (`409` on `manual`); `dock --viewport` applies to the window's current tab.
+
 ### B. UI Pin Review (`⌥⇧I`)
 When the user pins elements or regions on a page:
 ```bash
@@ -69,7 +79,8 @@ When `curl` or headless fetch hits login, 2FA, anti-bot/CAPTCHA, or heavy client
 ## 4. Command Quick Reference
 
 - **Inspect**: `health`, `tabs`, `active`, `read <tab>`, `errors [tab]`, `snapshot <tab>`, `shot [out.png] [--tab <tab>]`
-- **Tabs**: `open [url] [--foreground]`, `release <tab>`, `close <tab>`
+- **Tabs**: `open [url] [--foreground] [--side] [--new-window] [--viewport V] [--landscape]`, `viewport <tab> V [--landscape] [--no-resize]`, `release <tab>`, `close <tab>`
+- **Window**: `dock [--side auto|right|left] [--width N] [--viewport V] [--landscape] [--new-window] [--activate]`
 - **Act** (Autopilot only): `nav <tab> <url>`, `reload <tab>`, `back <tab>`, `forward <tab>`, `click <tab> @eN`, `type <tab> @eN <text> [--clear] [--submit]`, `press <tab> <key>`, `scroll <tab> [--dx N] [--dy N] [--ref @eN]`, `wait <tab> <ms>`
 - **Pins**: `pins [--all] [--url URL]`, `pin-done <id> [note]`, `pin-wontfix <id> [note]`, `pin-shot <id> [out.png]`
 - Add `--json` to any command for raw JSON output.

@@ -30,7 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // 永遠問「現在前面那個視窗」：Agent 要的是使用者眼前的分頁。
         let bridge = AgentBridgeServer(config: .resolve()) {
-            WindowManager.shared.frontController?.agentContext
+            WindowManager.shared.agentController?.agentContext
         }
         bridge.start()
         agentBridge = bridge

@@ -345,12 +345,15 @@ public enum BridgeSecurity {
         //    - `POST /tabs`、`POST /tabs/:id/release`（M5：開 Autopilot 分頁、交還控制權）
         //    - `DELETE /tabs/:id`（M5：關 Agent 自己的 Autopilot 分頁）
         //    - `POST /tabs/:id/act`（M5 M2：結構化動作，只對 Autopilot 分頁生效）
+        //    - `POST /tabs/:id/viewport`（M6 M2：視口，只對 Autopilot 分頁生效）
+        //    - `POST /window/dock`（M6 M2：把視窗停靠在終端機旁邊）
         let route = BridgeRoute(method: request.method, path: request.path)
         let allowed: Bool
         switch (request.method, route) {
         case ("GET", _): allowed = true
         case ("PATCH", .patchPin): allowed = true
-        case ("POST", .createTab), ("POST", .releaseTab), ("POST", .actTab): allowed = true
+        case ("POST", .createTab), ("POST", .releaseTab), ("POST", .actTab),
+             ("POST", .viewportTab), ("POST", .dockWindow): allowed = true
         case ("DELETE", .deleteTab): allowed = true
         default: allowed = false
         }
@@ -487,7 +490,22 @@ public enum BridgeRoute: Sendable, Equatable {
     case tabSnapshot(UUID)
     /// M5 M2：`POST /tabs/:id/act`（結構化動作）
     case actTab(UUID)
+    /// M6 M2：`POST /tabs/:id/viewport`
+    case viewportTab(UUID)
+    /// M6 M2：`POST /window/dock`
+    case dockWindow
     case notFound
+
+    /// 這條路由指名的分頁（沒有就 nil）。
+    public var tabID: UUID? {
+        switch self {
+        case .tabContext(let id), .tabErrors(let id), .tabScreenshot(let id), .deleteTab(let id),
+             .releaseTab(let id), .tabSnapshot(let id), .actTab(let id), .viewportTab(let id):
+            return id
+        default:
+            return nil
+        }
+    }
 
     /// GET 的路由（M2 的介面，保留給既有呼叫者）。
     public init(path: String) {
@@ -523,6 +541,10 @@ public enum BridgeRoute: Sendable, Equatable {
                 self = .releaseTab(id)
             } else if let id = tabID(count: 3, suffix: "act") {
                 self = .actTab(id)
+            } else if let id = tabID(count: 3, suffix: "viewport") {
+                self = .viewportTab(id)
+            } else if normalized == "/window/dock" {
+                self = .dockWindow
             } else {
                 self = .notFound
             }
@@ -612,10 +634,21 @@ public struct BridgeCreateTabRequest: Sendable, Equatable {
 
     public let url: URL
     public let background: Bool
+    /// M6 M2：機型名／`WxH`／`desktop`。`nil` = 不指定。
+    public let viewport: String?
+    public let landscape: Bool
 
-    public init(url: URL = BridgeCreateTabRequest.blank, background: Bool = true) {
+    public init(url: URL = BridgeCreateTabRequest.blank, background: Bool = true,
+                viewport: String? = nil, landscape: Bool = false) {
         self.url = url
         self.background = background
+        self.viewport = viewport
+        self.landscape = landscape
+    }
+
+    /// `parse` 已經驗過，所以 `viewport != nil` 時一定有值。
+    public var profile: ViewportProfile? {
+        viewport.flatMap { ViewportProfile.parse($0, landscape: landscape) }
     }
 
     public enum ParseError: Error, Equatable {
@@ -644,7 +677,14 @@ public struct BridgeCreateTabRequest: Sendable, Equatable {
             }
             background = number.boolValue
         }
-        return BridgeCreateTabRequest(url: url, background: background)
+        do {
+            let fields = BridgeBodyFields(object)
+            return BridgeCreateTabRequest(url: url, background: background,
+                                          viewport: try fields.viewport("viewport"),
+                                          landscape: try fields.bool("landscape"))
+        } catch BridgeBodyError.malformed(let message) {
+            throw ParseError.malformed(message)
+        }
     }
 
     /// scheme 白名單（不分大小寫）。回 nil = 拒絕。
@@ -671,6 +711,204 @@ public struct BridgeCreateTabRequest: Sendable, Equatable {
         default:
             return nil
         }
+    }
+}
+
+// MARK: - 視口與停靠（M6 M2）
+
+public enum BridgeBodyError: Error, Equatable {
+    case malformed(String)
+}
+
+/// JSON body 的嚴格取值：欄位可省，但型別不對或明確 `null` 一律拒絕。
+/// 多個名字是同一欄位的別名，第一個出現的算數。
+struct BridgeBodyFields {
+    private let object: [String: Any]
+
+    init(_ object: [String: Any]) { self.object = object }
+
+    /// 空 body = `{}`。
+    init(data: Data) throws {
+        if data.isEmpty {
+            object = [:]
+        } else if let value = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            object = value
+        } else {
+            throw BridgeBodyError.malformed("body must be a JSON object")
+        }
+    }
+
+    private func value(_ names: [String]) throws -> (name: String, raw: Any)? {
+        // 別名也要驗 null：不可以靠另一個名字矇混過去。
+        for name in names where object[name] is NSNull {
+            throw BridgeBodyError.malformed("\(name) must not be null")
+        }
+        return names.lazy.compactMap { name in object[name].map { (name, $0) } }.first
+    }
+
+    func string(_ names: String...) throws -> String? { try string(names) }
+
+    private func string(_ names: [String]) throws -> String? {
+        guard let (name, raw) = try value(names) else { return nil }
+        guard let string = raw as? String else { throw BridgeBodyError.malformed("\(name) must be a string") }
+        return string
+    }
+
+    /// 預設 `default`。`1`／`0` 不算 bool（見 `BridgeCreateTabRequest.parse`）。
+    func bool(_ names: String..., default fallback: Bool = false) throws -> Bool {
+        guard let (name, raw) = try value(names) else { return fallback }
+        guard let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
+            throw BridgeBodyError.malformed("\(name) must be a boolean")
+        }
+        return number.boolValue
+    }
+
+    func int(_ names: String..., range: ClosedRange<Int>) throws -> Int? {
+        guard let (name, raw) = try value(names) else { return nil }
+        guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              let int = Int(exactly: number.doubleValue)
+        else { throw BridgeBodyError.malformed("\(name) must be an integer") }
+        guard range.contains(int) else {
+            throw BridgeBodyError.malformed("\(name) must be within \(range.lowerBound)...\(range.upperBound)")
+        }
+        return int
+    }
+
+    /// `ViewportProfile.parse` 認得的字串，原樣返回。
+    func viewport(_ names: String...) throws -> String? {
+        guard let string = try string(names) else { return nil }
+        guard ViewportProfile.parse(string) != nil else {
+            let range = ViewportProfile.dimensionRange
+            throw BridgeBodyError.malformed(
+                "viewport must be desktop, mobile, iphone, iphone-se, pixel, ipad or WxH "
+                    + "(\(range.lowerBound)...\(range.upperBound))")
+        }
+        return string
+    }
+}
+
+/// `POST /tabs/:id/viewport` 的 body。
+public struct BridgeViewportRequest: Sendable, Equatable {
+    public let profile: ViewportProfile
+    public let resizeWindow: Bool
+
+    public static func parse(_ body: Data) throws -> BridgeViewportRequest {
+        let fields = try BridgeBodyFields(data: body)
+        guard let viewport = try fields.viewport("viewport", "preset"),
+              let profile = ViewportProfile.parse(viewport, landscape: try fields.bool("landscape"))
+        else { throw BridgeBodyError.malformed("viewport is required") }
+        return BridgeViewportRequest(
+            profile: profile,
+            resizeWindow: try fields.bool("resize_window", "resizeWindow", default: true))
+    }
+}
+
+/// `POST /tabs/:id/viewport` 成功時的回應。寬高是旋轉後的；桌面是 0。
+public struct BridgeViewportResult: Codable, Sendable, Equatable {
+    public let ok: Bool
+    public let tabID: String
+    public let viewport: String
+    public let preset: String
+    public let width: Int
+    public let height: Int
+    public let mobile: Bool
+    public let landscape: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case ok, viewport, preset, width, height, mobile, landscape
+        case tabID = "tab_id"
+    }
+
+    public init(tabID: UUID, profile: ViewportProfile) {
+        self.ok = true
+        self.tabID = tabID.uuidString
+        self.viewport = profile.label
+        self.preset = profile.preset.rawValue
+        self.width = profile.effectiveWidth
+        self.height = profile.effectiveHeight
+        self.mobile = profile.isMobile
+        self.landscape = profile.isLandscape
+    }
+}
+
+/// `POST /window/dock` 的 body。整個 body 可省（= `{}`）。
+public struct BridgeWindowDockRequest: Sendable, Equatable {
+    public static let widthRange = 360...2560
+
+    public let anchorPID: Int?
+    public let side: DockSide
+    public let width: Int?
+    public let viewport: String?
+    public let landscape: Bool
+    public let newWindow: Bool
+    public let activate: Bool
+    /// 停靠後在那個視窗開一個前景 Autopilot 分頁。只收 http(s)。
+    public let url: URL?
+
+    /// `parse` 已經驗過，所以 `viewport != nil` 時一定有值。
+    public var profile: ViewportProfile? {
+        viewport.flatMap { ViewportProfile.parse($0, landscape: landscape) }
+    }
+
+    public static func parse(_ body: Data) throws -> BridgeWindowDockRequest {
+        let fields = try BridgeBodyFields(data: body)
+        var side = DockSide.auto
+        if let raw = try fields.string("side") {
+            guard let value = DockSide(rawValue: raw) else {
+                throw BridgeBodyError.malformed("side must be auto, right or left")
+            }
+            side = value
+        }
+        var url: URL?
+        if let raw = try fields.string("url") {
+            guard let value = BridgeCreateTabRequest.allowedURL(raw), value.scheme?.lowercased() != "about" else {
+                throw BridgeBodyError.malformed("url must be http(s) with a host")
+            }
+            url = value
+        }
+        return BridgeWindowDockRequest(
+            // 上限是 `pid_t`（Int32）：之後會直接轉型。
+            anchorPID: try fields.int("anchor_pid", "anchorPID", range: 0...Int(Int32.max)),
+            side: side,
+            width: try fields.int("width", range: widthRange),
+            viewport: try fields.viewport("viewport"),
+            landscape: try fields.bool("landscape"),
+            newWindow: try fields.bool("new_window", "newWindow"),
+            activate: try fields.bool("activate"),
+            url: url)
+    }
+}
+
+/// `POST /window/dock` 成功時的回應。`frame` 是 AppKit 座標（左下原點）。
+public struct BridgeWindowDockResult: Codable, Sendable, Equatable {
+    public struct Frame: Codable, Sendable, Equatable {
+        public let x: Double
+        public let y: Double
+        public let width: Double
+        public let height: Double
+    }
+
+    public let ok: Bool
+    public let side: DockSide
+    public let overlapped: Bool
+    public let newWindow: Bool
+    public let frame: Frame
+    public let tabID: String?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, side, overlapped, frame
+        case newWindow = "new_window"
+        case tabID = "tab_id"
+    }
+
+    public init(placement: DockPlacement, newWindow: Bool, tabID: String?) {
+        self.ok = true
+        self.side = placement.side
+        self.overlapped = placement.overlapped
+        self.newWindow = newWindow
+        self.frame = Frame(x: placement.frame.minX, y: placement.frame.minY,
+                           width: placement.frame.width, height: placement.frame.height)
+        self.tabID = tabID
     }
 }
 
@@ -899,7 +1137,7 @@ public struct BridgePinResult: Sendable, Codable, Equatable {
 public struct BridgeHealth: Sendable, Codable, Equatable {
     public let ok: Bool
     public let version: String
-    public init(ok: Bool = true, version: String = "m5-m2") {
+    public init(ok: Bool = true, version: String = "m6-m2") {
         self.ok = ok
         self.version = version
     }
@@ -918,10 +1156,15 @@ public struct BridgeTabInfo: Sendable, Codable, Equatable {
     public let control: TabControl
     /// M5：`"user" | "agent"`。
     public let origin: TabOrigin
+    /// M6：視口的顯示名，例如 `"iPhone 16 (393×852)"`；桌面是 `"desktop"`。
+    public let viewport: String
+    /// M6：`ViewportPreset` 的 rawValue。
+    public let viewportPreset: String
 
     public init(id: UUID, index: Int, title: String, url: String, isActive: Bool,
                 isLoading: Bool, isHibernated: Bool, scrollY: Double?,
-                control: TabControl = .manual, origin: TabOrigin = .user) {
+                control: TabControl = .manual, origin: TabOrigin = .user,
+                viewport: String = "desktop", viewportPreset: String = "desktop") {
         self.id = id.uuidString
         self.index = index
         self.title = title
@@ -932,6 +1175,8 @@ public struct BridgeTabInfo: Sendable, Codable, Equatable {
         self.scrollY = scrollY
         self.control = control
         self.origin = origin
+        self.viewport = viewport
+        self.viewportPreset = viewportPreset
     }
 }
 

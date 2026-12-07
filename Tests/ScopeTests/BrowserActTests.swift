@@ -340,8 +340,8 @@ struct BrowserActTests {
 
         #expect(String(decoding: BridgeHTTPResponse.error(status: 422, message: "x").serialized(), as: UTF8.self)
             .hasPrefix("HTTP/1.1 422 Unprocessable Entity\r\n"))
-        #expect(BridgeHealth().version == "m5-m2")
-        #expect(AgentBridgeServer.version == "m5-m2")
+        #expect(BridgeHealth().version == "m6-m2")
+        #expect(AgentBridgeServer.version == "m6-m2")
         #expect(AgentBridgeServer.connectionTimeout >= 10)
     }
 

@@ -65,6 +65,10 @@ final class AgentContextProvider {
     /// M5：關分頁。殼層傳它自己的關閉流程（最後一個分頁要順便關視窗）；
     /// `nil` = 直接 `store.close`。
     private let closeTabHook: (@MainActor (UUID) -> Void)?
+    /// M6：套用視口（殼層要順便調整視窗與工具列）。`nil` = 只改分頁與引擎。
+    private let applyViewportHook: (@MainActor (ViewportProfile, TabModel, Bool) -> Void)?
+    /// M6：全 app 的 Autopilot 分頁數（`--new-window` 不可以繞過配額）。`nil` = 只數自己。
+    private let autopilotTabCountHook: (@MainActor () -> Int)?
 
     init(store: TabStore,
          scrolls: ScrollRegistry,
@@ -73,7 +77,9 @@ final class AgentContextProvider {
          content: @escaping () -> NSView?,
          pins: PinCoordinator = .shared,
          createAgentTab: (@MainActor (URL, Bool) -> TabModel)? = nil,
-         closeTab: (@MainActor (UUID) -> Void)? = nil) {
+         closeTab: (@MainActor (UUID) -> Void)? = nil,
+         applyViewport: (@MainActor (ViewportProfile, TabModel, Bool) -> Void)? = nil,
+         autopilotTabCount: (@MainActor () -> Int)? = nil) {
         self.store = store
         self.scrolls = scrolls
         self.observation = observation
@@ -82,6 +88,8 @@ final class AgentContextProvider {
         self.pins = pins
         self.createAgentTabHook = createAgentTab
         self.closeTabHook = closeTab
+        self.applyViewportHook = applyViewport
+        self.autopilotTabCountHook = autopilotTabCount
     }
 
     // MARK: - 收集
@@ -120,7 +128,9 @@ final class AgentContextProvider {
                       isHibernated: tab.surface is any DormantSurface,
                       scrollY: tab.hibernated?.scrollY ?? scrolls.value(for: tab.id),
                       control: tab.control,
-                      origin: tab.origin)
+                      origin: tab.origin,
+                      viewport: tab.viewport.label,
+                      viewportPreset: tab.viewport.preset.rawValue)
     }
 
     private func tabInfo(id: UUID) -> (TabModel, BridgeTabInfo)? {
@@ -227,26 +237,65 @@ final class AgentContextProvider {
     // MARK: - Autopilot 分頁（M5 M1）
 
     /// 開一個 Agent 的 Autopilot 分頁。`background == true` 時不搶前景。
-    func createTab(url: URL, background: Bool) -> Result<BridgeTabInfo, TabControlError> {
-        let liveAutopilot = store.tabs.filter { $0.control == .autopilot }.count
-        guard liveAutopilot < Self.maxAutopilotTabs else {
-            return .failure(.quotaExceeded("too many autopilot tabs (max \(Self.maxAutopilotTabs))"))
+    /// `resizeWindow`：前景分頁套用 `viewport` 時要不要連視窗一起調整（停靠時不要）。
+    func createTab(url: URL, background: Bool, viewport: ViewportProfile? = nil,
+                   resizeWindow: Bool = true) -> Result<BridgeTabInfo, TabControlError> {
+        if let error = autopilotQuotaError { return .failure(error) }
+        let resize = resizeWindow && !background
+        let tab: TabModel
+        if let createAgentTabHook {
+            tab = createAgentTabHook(url, background)
+            if let viewport { applyViewport(viewport, to: tab, resizeWindow: resize) }
+        } else {
+            tab = defaultCreateAgentTab(url: url, background: background) { tab in
+                if let viewport { self.applyViewport(viewport, to: tab, resizeWindow: resize) }
+            }
         }
-        let tab = createAgentTabHook?(url, background) ?? defaultCreateAgentTab(url: url, background: background)
         let index = store.index(of: tab.id) ?? max(store.count - 1, 0)
         return .success(info(tab, index: index))
     }
 
+    /// 不可以再開 Autopilot 分頁的原因；`nil` = 可以。
+    var autopilotQuotaError: TabControlError? {
+        let own = store.tabs.filter { $0.control == .autopilot }.count
+        guard max(own, autopilotTabCountHook?() ?? 0) >= Self.maxAutopilotTabs else { return nil }
+        return .quotaExceeded("too many autopilot tabs (max \(Self.maxAutopilotTabs))")
+    }
+
+    private func applyViewport(_ profile: ViewportProfile, to tab: TabModel, resizeWindow: Bool) {
+        if let applyViewportHook {
+            applyViewportHook(profile, tab, resizeWindow)
+        } else {
+            tab.viewport = profile
+            tab.surface.setViewportEmulation(profile.emulation)
+        }
+    }
+
+    /// 改一個 Autopilot 分頁的視口（M6 M2）。manual 分頁 409：人類正在看的版面不可以突然變。
+    func setViewport(id: UUID, profile: ViewportProfile,
+                     resizeWindow: Bool) -> Result<BridgeViewportResult, TabControlError> {
+        guard let tab = store.tab(id: id) else { return .failure(.notFound) }
+        guard tab.control == .autopilot else {
+            return .failure(.controlRequired("tab is in manual control"))
+        }
+        applyViewport(profile, to: tab, resizeWindow: resizeWindow)
+        return .success(BridgeViewportResult(tabID: id, profile: profile))
+    }
+
     /// 內建的建立流程。
+    ///
+    /// `beforeLoad`：視口要在載入之前套用，第一個請求才有對的 UA。
     ///
     /// 背景分頁要**立刻**掛進容器（隱藏）：CEF 的 browser 要等 view 進了視窗
     /// （`viewDidMoveToWindow`）才會建立；不掛的話，Agent 開了一個背景分頁之後
     /// 讀到的永遠是「還沒有引擎」，直到人類剛好切過去為止。
-    private func defaultCreateAgentTab(url: URL, background: Bool) -> TabModel {
+    private func defaultCreateAgentTab(url: URL, background: Bool,
+                                       beforeLoad: (TabModel) -> Void) -> TabModel {
         let tab = store.newTab(url: url, select: !background, origin: .agent, control: .autopilot)
         if background, let container = content() as? ContentContainerView {
             container.installHidden(tab: tab)
         }
+        beforeLoad(tab)
         if url.absoluteString != BridgeCreateTabRequest.blank.absoluteString {
             tab.surface.load(url)
         }

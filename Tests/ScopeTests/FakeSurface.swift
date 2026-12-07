@@ -142,4 +142,14 @@ final class FakeSurface: NSView, ContentSurface {
         inputLog.append("text:\(text)")
         return true
     }
+
+    // MARK: - 視口（M6）
+
+    /// 依序收到的視口設定（`nil` = 清除）。
+    private(set) var viewportEmulations: [ViewportEmulation?] = []
+
+    func setViewportEmulation(_ emulation: ViewportEmulation?) {
+        viewportEmulations.append(emulation)
+        inputLog.append("viewport:\(emulation.map { "\($0.width)x\($0.height)" } ?? "none")")
+    }
 }

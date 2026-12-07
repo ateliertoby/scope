@@ -6,7 +6,8 @@ import Network
 /// 本機 Agent Bridge（M4 M2）：`127.0.0.1:19222`，Bearer token。
 /// 寫操作只有：M3 的 `PATCH /pins/:id`（只改 pin 的 status／note），與 M5 M1 的
 /// `POST /tabs`、`POST /tabs/:id/release`、`DELETE /tabs/:id`（只碰 Autopilot 分頁），
-/// 以及 M5 M2 的 `POST /tabs/:id/act`（結構化動作，只對 Autopilot 分頁生效）。
+/// M5 M2 的 `POST /tabs/:id/act`（結構化動作，只對 Autopilot 分頁生效），以及 M6 M2 的
+/// `POST /tabs/:id/viewport`（同樣只對 Autopilot 分頁）與 `POST /window/dock`（搬視窗）。
 ///
 /// 這一層**只搬 bytes**：解析、驗證、回應格式全部在 `Browser/BridgeHTTP.swift`
 /// （可以不開 socket 就測）。這裡做的是 socket 生命週期、逾時、併發上限，
@@ -26,10 +27,29 @@ final class AgentBridgeServer {
     /// M5 M2：`act` 的 `wait` 最長 5 秒、`type` 最多兩趟 JS，10 秒確保不會跟 socket 逾時賽跑。
     static let connectionTimeout: TimeInterval = 10
 
-    static let version = "m5-m2"
+    static let version = "m6-m2"
 
     let config: BridgeConfig
     private let provider: () -> AgentContextProvider?
+
+    /// 分頁 ID → 擁有它的視窗（不一定是前面那一個）。找不到就退回 `provider`。
+    var tabProvider: @MainActor (UUID) -> AgentContextProvider? = {
+        WindowManager.shared.agentContext(forTab: $0)
+    }
+
+    /// 停靠視窗；回被停靠視窗的語境與位置。可注入：測試不搬真的視窗。
+    var dockWindow: @MainActor (BridgeWindowDockRequest)
+        -> (provider: AgentContextProvider, placement: DockPlacement)? = { request in
+            WindowManager.shared.dockWindow(
+                anchorPID: request.anchorPID.map { pid_t($0) },
+                side: request.side,
+                width: request.width.map { CGFloat($0) },
+                viewport: request.profile,
+                newWindow: request.newWindow,
+                activate: request.activate,
+                willOpenTab: request.url != nil
+            ).map { ($0.controller.agentContext, $0.placement) }
+        }
 
     private var listener: NWListener?
     private var connections: [ObjectIdentifier: Connection] = [:]
@@ -268,7 +288,7 @@ final class AgentBridgeServer {
         if route == .notFound {
             return completion(.error(status: 404, message: "not found"))
         }
-        guard let provider = provider() else {
+        guard let provider = route.tabID.flatMap({ tabProvider($0) }) ?? provider() else {
             return completion(.error(status: 503, message: "no browser window"))
         }
 
@@ -303,12 +323,37 @@ final class AgentBridgeServer {
             } catch {
                 return completion(.error(status: 400, message: "invalid body"))
             }
-            switch provider.createTab(url: body.url, background: body.background) {
+            switch provider.createTab(url: body.url, background: body.background, viewport: body.profile) {
             case .success(let info):
                 completion(.json(status: 201, body: info))
             case .failure(let error):
                 completion(.error(status: error.status, message: error.message))
             }
+        case .viewportTab(let id):
+            let body: BridgeViewportRequest
+            do {
+                body = try BridgeViewportRequest.parse(request.body)
+            } catch BridgeBodyError.malformed(let message) {
+                return completion(.error(status: 400, message: message))
+            } catch {
+                return completion(.error(status: 400, message: "invalid body"))
+            }
+            switch provider.setViewport(id: id, profile: body.profile, resizeWindow: body.resizeWindow) {
+            case .success(let payload):
+                completion(.json(body: payload))
+            case .failure(let error):
+                completion(.error(status: error.status, message: error.message))
+            }
+        case .dockWindow:
+            let body: BridgeWindowDockRequest
+            do {
+                body = try BridgeWindowDockRequest.parse(request.body)
+            } catch BridgeBodyError.malformed(let message) {
+                return completion(.error(status: 400, message: message))
+            } catch {
+                return completion(.error(status: 400, message: "invalid body"))
+            }
+            completion(dock(body, provider: provider))
         case .tabContext(let id):
             provider.tabContext(id: id) { context in
                 guard let context else {
@@ -402,5 +447,27 @@ final class AgentBridgeServer {
         case .health, .notFound:
             break
         }
+    }
+
+    private func dock(_ body: BridgeWindowDockRequest, provider: AgentContextProvider) -> BridgeHTTPResponse {
+        // 配額要在動視窗之前查：否則被拒的請求會留下一個空的新視窗。
+        if body.url != nil, let error = provider.autopilotQuotaError {
+            return .error(status: error.status, message: error.message)
+        }
+        guard let docked = dockWindow(body) else {
+            return .error(status: 503, message: "window cannot be docked (full screen or unavailable)")
+        }
+        var tabID: String?
+        if let url = body.url {
+            switch docked.provider.createTab(url: url, background: false, viewport: body.profile,
+                                             resizeWindow: false) {
+            case .success(let info):
+                tabID = info.id
+            case .failure(let error):
+                return .error(status: error.status, message: error.message)
+            }
+        }
+        return .json(body: BridgeWindowDockResult(placement: docked.placement, newWindow: body.newWindow,
+                                                  tabID: tabID))
     }
 }
