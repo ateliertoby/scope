@@ -320,6 +320,25 @@ final class AgentContextProvider {
         return .success(id)
     }
 
+    /// 視窗裡只有唯一一個尚未使用的空白分頁（例如冷啟動剛開起來）。
+    var lonelyBlankTabID: UUID? {
+        guard store.tabs.count == 1, let only = store.tabs.first,
+              only.url.absoluteString == BridgeCreateTabRequest.blank.absoluteString,
+              !only.isLoading,
+              only.control == .manual else { return nil }
+        return only.id
+    }
+
+    /// 關掉被替換掉的冷啟動空白分頁（必須在已建立新分頁之後才叫，不會令視窗關掉）。
+    func closeInitialBlankTab(id: UUID) {
+        guard store.tabs.count > 1 else { return }
+        if let closeTabHook {
+            closeTabHook(id)
+        } else {
+            store.close(id)
+        }
+    }
+
     /// Agent 主動交還控制權（`control = .manual`）。已經是 manual 也回 200（冪等）。
     func releaseTab(id: UUID) -> Result<BridgeTabInfo, TabControlError> {
         guard store.setControl(.manual, for: id) != nil, let (_, meta) = tabInfo(id: id) else {

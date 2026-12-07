@@ -460,10 +460,14 @@ final class AgentBridgeServer {
         }
         var tabID: String?
         if let url = body.url {
+            let lonelyBlankID = docked.provider.lonelyBlankTabID
             switch docked.provider.createTab(url: url, background: false, viewport: body.profile,
                                              resizeWindow: false) {
             case .success(let info):
                 tabID = info.id
+                if let lonelyBlankID {
+                    docked.provider.closeInitialBlankTab(id: lonelyBlankID)
+                }
             case .failure(let error):
                 return .error(status: error.status, message: error.message)
             }
