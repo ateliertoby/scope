@@ -407,6 +407,10 @@ def request_dock(**fields):
     anchor = detect_anchor_pid()
     if anchor:
         body["anchor_pid"] = anchor
+    # 沙箱裡的 shell 跑不了 ps；macOS 給每個 GUI 終端機／IDE 的子行程都設了這個變數。
+    bundle_id = os.environ.get("__CFBundleIdentifier")
+    if bundle_id:
+        body["anchor_bundle_id"] = bundle_id
     return request("/window/dock", method="POST", body=body)
 
 

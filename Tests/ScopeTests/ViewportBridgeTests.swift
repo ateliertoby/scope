@@ -230,18 +230,20 @@ struct ViewportBridgeTests {
     @Test("dock：解析（預設值、snake／camel 別名）")
     func dockParse() throws {
         let empty = try BridgeWindowDockRequest.parse(Data())
-        #expect(empty == BridgeWindowDockRequest(anchorPID: nil, side: .auto, width: nil, viewport: nil,
+        #expect(empty == BridgeWindowDockRequest(anchorPID: nil, anchorBundleID: nil, side: .auto,
+                                                 width: nil, viewport: nil,
                                                  landscape: false, newWindow: false, activate: false, url: nil))
         let full = try BridgeWindowDockRequest.parse(Data("""
-            {"anchor_pid":42,"side":"left","width":480,"viewport":"ipad","landscape":true,
+            {"anchor_pid":42,"anchor_bundle_id":"com.mitchellh.ghostty","side":"left","width":480,"viewport":"ipad","landscape":true,
              "new_window":true,"activate":true,"url":"http://localhost:5173/"}
             """.utf8))
-        #expect(full == BridgeWindowDockRequest(anchorPID: 42, side: .left, width: 480, viewport: "ipad",
+        #expect(full == BridgeWindowDockRequest(anchorPID: 42, anchorBundleID: "com.mitchellh.ghostty",
+                                                side: .left, width: 480, viewport: "ipad",
                                                 landscape: true, newWindow: true, activate: true,
                                                 url: URL(string: "http://localhost:5173/")))
         #expect(full.profile == .preset(.ipad, landscape: true))
-        let camel = try BridgeWindowDockRequest.parse(Data(#"{"anchorPID":7,"newWindow":true}"#.utf8))
-        #expect(camel.anchorPID == 7 && camel.newWindow)
+        let camel = try BridgeWindowDockRequest.parse(Data(#"{"anchorPID":7,"anchorBundleID":"a.b","newWindow":true}"#.utf8))
+        #expect(camel.anchorPID == 7 && camel.anchorBundleID == "a.b" && camel.newWindow)
     }
 
     @Test("dock：壞的 body 400，不動視窗", arguments: [
@@ -251,6 +253,8 @@ struct ViewportBridgeTests {
         #"{"width":true}"#, #"{"width":null}"#,
         #"{"viewport":"nokia"}"#, #"{"viewport":null}"#,
         #"{"anchor_pid":-1}"#, #"{"anchor_pid":4294967296}"#, #"{"anchor_pid":1e300}"#, #"{"anchor_pid":null}"#,
+        #"{"anchor_bundle_id":null}"#, #"{"anchor_bundle_id":42}"#, #"{"anchor_bundle_id":["a.b"]}"#,
+        #"{"anchorBundleID":null}"#, #"{"anchor_bundle_id":"a.b","anchorBundleID":null}"#,
         #"{"new_window":1}"#, #"{"new_window":null}"#, #"{"activate":"yes"}"#, #"{"landscape":null}"#,
         #"{"url":"file:///etc/passwd"}"#, #"{"url":"javascript:alert(1)"}"#, #"{"url":"about:blank"}"#,
         #"{"url":""}"#, #"{"url":null}"#,

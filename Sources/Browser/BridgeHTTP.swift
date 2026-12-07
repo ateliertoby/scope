@@ -836,6 +836,8 @@ public struct BridgeWindowDockRequest: Sendable, Equatable {
     public static let widthRange = 360...2560
 
     public let anchorPID: Int?
+    /// 錨點 app 的 bundle id。沙箱裡的 shell 查不到 PID（`ps` 被擋）時靠它。
+    public let anchorBundleID: String?
     public let side: DockSide
     public let width: Int?
     public let viewport: String?
@@ -869,6 +871,7 @@ public struct BridgeWindowDockRequest: Sendable, Equatable {
         return BridgeWindowDockRequest(
             // 上限是 `pid_t`（Int32）：之後會直接轉型。
             anchorPID: try fields.int("anchor_pid", "anchorPID", range: 0...Int(Int32.max)),
+            anchorBundleID: try fields.string("anchor_bundle_id", "anchorBundleID"),
             side: side,
             width: try fields.int("width", range: widthRange),
             viewport: try fields.viewport("viewport"),

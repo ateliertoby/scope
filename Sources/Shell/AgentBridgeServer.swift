@@ -42,6 +42,7 @@ final class AgentBridgeServer {
         -> (provider: AgentContextProvider, placement: DockPlacement)? = { request in
             WindowManager.shared.dockWindow(
                 anchorPID: request.anchorPID.map { pid_t($0) },
+                anchorBundleID: request.anchorBundleID,
                 side: request.side,
                 width: request.width.map { CGFloat($0) },
                 viewport: request.profile,

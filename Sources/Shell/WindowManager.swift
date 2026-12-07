@@ -130,8 +130,9 @@ final class WindowManager {
     ///
     /// `willOpenTab`：呼叫者緊接著會在這個視窗開自己的分頁。這時新視窗不先開
     /// 空白分頁，`viewport` 也只決定寬度 —— 不可以改到使用者正在看的那一頁。
-    func dockWindow(anchorPID: pid_t?, side: DockSide, width: CGFloat?, viewport: ViewportProfile?,
-                    newWindow: Bool, activate: Bool, willOpenTab: Bool = false)
+    func dockWindow(anchorPID: pid_t?, anchorBundleID: String? = nil, side: DockSide, width: CGFloat?,
+                    viewport: ViewportProfile?, newWindow: Bool, activate: Bool,
+                    willOpenTab: Bool = false)
         -> (controller: BrowserWindowController, placement: DockPlacement)? {
         let controller: BrowserWindowController
         if newWindow {
@@ -159,7 +160,7 @@ final class WindowManager {
         }
 
         let placement: DockPlacement
-        if let anchor = WindowDocking.anchorFrame(forPID: anchorPID) {
+        if let anchor = WindowDocking.anchorFrame(forPID: anchorPID, bundleID: anchorBundleID) {
             placement = WindowDockPlanner.plan(anchor: anchor.frame, visibleScreen: anchor.screen.visibleFrame,
                                                preferredWidth: preferredWidth, side: side)
         } else if let visible = (window.screen ?? NSScreen.main)?.visibleFrame {

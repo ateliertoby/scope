@@ -1069,8 +1069,14 @@ struct ScopeViewportEmulation {
   settings.background_color = 0xFFFFFFFF;
 
   // 有排隊的網址就直接用它開，避免「先 about:blank 再導航」的兩次載入。
+  //
+  // 例外是視口模擬：CDP 要等 `OnAfterCreated` 才送得出，快的頁面（localhost）
+  // 那時已經用桌面 UA 建好 document。所以先開空白頁，網址留在 `_pendingURL`，
+  // 由 `cefDidCreateBrowser` 套用模擬之後才載入。
   std::string initialURL = "about:blank";
-  if (_pendingURL.length > 0) {
+  const BOOL deferForViewport =
+      _viewport.active && ![_pendingURL isEqualToString:@"about:blank"];
+  if (_pendingURL.length > 0 && !deferForViewport) {
     initialURL = _pendingURL.UTF8String;
     _pendingURL = nil;
   }
@@ -1138,7 +1144,7 @@ struct ScopeViewportEmulation {
     [self applyViewportEmulation];
   }
 
-  // 建立時已經帶著初始網址，所以這裡通常沒有東西要送。
+  // 建立時通常已經帶著初始網址；有視口模擬的分頁則是在這裡才第一次導航。
   if (_pendingURL.length > 0) {
     NSString *url = _pendingURL;
     _pendingURL = nil;
