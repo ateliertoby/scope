@@ -34,6 +34,8 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
 
     private static let blankURL = URL(string: "about:blank")!
 
+    private static let frameAutosaveName = "ScopeMainWindow"
+
     private let mode: WindowMode
     private let store: TabStore
     private let surfaceFactory: SurfaceFactory
@@ -192,6 +194,11 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         closeTab: { [weak self] id in self?.closeTab(id: id) }
     )
 
+    /// 進入手機視口之前的視窗 frame。`nil` = 視窗現在不是被手機視口縮過的。
+    private var savedDesktopFrame: NSRect?
+    /// ⌥⌘M 由桌面切過去時用哪一個機型（上一次用過的）。
+    private var lastMobileProfile: ViewportProfile = .preset(.iphone)
+
     private var tabStrip: TabStripView { rootView.tabStrip }
     private var container: ContentContainerView { rootView.contentContainer }
 
@@ -219,12 +226,13 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         window.titlebarAppearsTransparent = true
         window.titlebarSeparatorStyle = .none
         window.isReleasedWhenClosed = false
-        window.minSize = NSSize(width: 640, height: 420)
+        window.minSize = NSSize(width: ViewportWindowSizing.minimumWidth,
+                                height: ViewportWindowSizing.minimumHeight)
         window.center()
         // 只有主視窗記住位置。secondary 若也記，第二個視窗會疊在主視窗上，
         // 而使用者會以為「拖出來的新視窗開了但裡面是空白」。
         if mode == .primary {
-            window.setFrameAutosaveName("ScopeMainWindow")
+            window.setFrameAutosaveName(Self.frameAutosaveName)
         }
 
         self.mode = mode
@@ -383,6 +391,17 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         rootView.toolbar.onToggleAutopilot = { [weak self] in
             guard let self, let tab = self.store.activeTab else { return }
             self.store.setControl(tab.control == .autopilot ? .manual : .autopilot, for: tab.id)
+        }
+
+        // M6 M1：手機視口。
+        rootView.toolbar.onToggleViewport = { [weak self] in self?.toggleMobileViewport(nil) }
+        rootView.toolbar.onSelectViewportPreset = { [weak self] profile in
+            guard let self, let tab = self.store.activeTab else { return }
+            self.applyViewport(profile, to: tab)
+        }
+        rootView.toolbar.onToggleViewportLandscape = { [weak self] in
+            guard let self, let tab = self.store.activeTab, !tab.viewport.isDesktop else { return }
+            self.applyViewport(tab.viewport.toggledLandscape(), to: tab)
         }
 
         rootView.findBar.onQueryChange = { [weak self] text in
@@ -667,8 +686,57 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
             isLoading: store.activeTab?.isLoading ?? false,
             isPinModeActive: surface.map { PinCoordinator.shared.isActive($0) } ?? false,
             isObservationVisible: rootView.isObservationPanelVisible,
-            isAutopilot: store.activeTab?.control == .autopilot
+            isAutopilot: store.activeTab?.control == .autopilot,
+            viewport: store.activeTab?.viewport ?? .desktop
         )
+    }
+
+    // MARK: - 手機視口（M6 M1）
+
+    /// ⌥⌘M：目前分頁在桌面與（上一次用過的）手機視口之間切換。
+    @objc func toggleMobileViewport(_ sender: Any?) {
+        guard let tab = store.activeTab else { return NSSound.beep() }
+        applyViewport(tab.viewport.isDesktop ? lastMobileProfile : .desktop, to: tab)
+    }
+
+    /// 把視口套用到一個分頁。只有前景分頁才動視窗。
+    func applyViewport(_ profile: ViewportProfile, to tab: TabModel, resizeWindow: Bool = true) {
+        tab.viewport = profile
+        if !profile.isDesktop { lastMobileProfile = profile }
+        tab.surface.setViewportEmulation(profile.emulation)
+        if resizeWindow, tab.id == store.activeID {
+            fitWindow(to: profile)
+        }
+        refreshToolbar()
+    }
+
+    private func fitWindow(to profile: ViewportProfile) {
+        // 全螢幕的尺寸由系統管，只模擬、不動視窗。
+        guard let window, !window.styleMask.contains(.fullScreen) else { return }
+
+        if profile.isDesktop {
+            guard let frame = savedDesktopFrame else { return }
+            savedDesktopFrame = nil
+            // 次序：設定 autosave name 可能會套用存檔的 frame，所以先設定、後還原。
+            if mode == .primary { window.setFrameAutosaveName(Self.frameAutosaveName) }
+            window.setFrame(frame, display: true)
+            return
+        }
+
+        guard let visible = (window.screen ?? NSScreen.main)?.visibleFrame else { return }
+        if savedDesktopFrame == nil {
+            savedDesktopFrame = window.frame
+            // 手機尺寸不可以寫進 autosave：視口本身不跨啟動保存，
+            // 否則在手機視口按 ⌘Q，下次啟動就是一個 393pt 寬的桌面視窗。
+            if mode == .primary { window.setFrameAutosaveName("") }
+        }
+        let chromeHeight = window.frame.height - window.contentLayoutRect.height
+            + TabStripView.height + NavigationToolbarView.height
+        window.setFrame(
+            ViewportWindowSizing.targetWindowFrame(current: window.frame, visibleScreen: visible,
+                                                   chromeHeight: chromeHeight, viewport: profile,
+                                                   anchorLeftEdge: true),
+            display: true)
     }
 
     /// M5 M1：人類即時 Takeover。由 `ScopeApplication.sendEvent` 呼叫；
@@ -821,6 +889,9 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     /// 診斷用：選單驗證看到的狀態。選單 dump 要靠它才分得清
     /// 「狀態錯了」與「dump 沒有重新驗證」。
     var debugCommandState: BrowserCommandState { state }
+
+    /// 測試用：目前分頁。
+    var debugActiveTab: TabModel? { store.activeTab }
 
     /// 診斷用：目前分頁的內容層。焦點測試要比對 first responder 是否在它裡面。
     var debugActiveSurface: (any ContentSurface)? { store.activeTab?.surface }
@@ -1248,6 +1319,9 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
             return state.canReopenClosedTab
         case #selector(reloadPage(_:)):
             return state.canReload
+        case #selector(toggleMobileViewport(_:)):
+            menuItem.state = store.activeTab?.viewport.isDesktop == false ? .on : .off
+            return store.activeTab != nil
         case #selector(stopLoading(_:)):
             return store.activeTab?.isLoading == true
         case #selector(goBack(_:)):
@@ -1771,6 +1845,10 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         guard store.wake(id: id, makeSurface: { _ in engine }) else {
             finishWake(id, outcome: .abandoned("store 拒絕喚醒"))
             return
+        }
+        // 新引擎不知道這個分頁本來是手機視口。要在載入之前，第一個請求才有對的 UA。
+        if let emulation = tab.viewport.emulation {
+            engine.setViewportEmulation(emulation)
         }
         wake.surface = engine
         wake.trace.record(.engineCreated, at: Date())

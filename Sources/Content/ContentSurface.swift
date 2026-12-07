@@ -1,5 +1,26 @@
 import AppKit
 
+/// 手機視口模擬的參數（M6 M1）。寬高是**已旋轉**的 CSS px。
+public struct ViewportEmulation: Sendable, Equatable {
+    public let width: Int
+    public let height: Int
+    public let deviceScaleFactor: Double
+    public let isMobile: Bool
+    /// 空字串 = 不覆寫 UA。
+    public let userAgent: String
+    public let touchEnabled: Bool
+
+    public init(width: Int, height: Int, deviceScaleFactor: Double,
+                isMobile: Bool, userAgent: String, touchEnabled: Bool) {
+        self.width = width
+        self.height = height
+        self.deviceScaleFactor = deviceScaleFactor
+        self.isMobile = isMobile
+        self.userAgent = userAgent
+        self.touchEnabled = touchEnabled
+    }
+}
+
 /// 內容層回報給殼層的事件。
 ///
 /// M0 由 `StubSurface` 假裝發出；M1 之後由 `CEFSurface` 從 CEF 的
@@ -212,6 +233,9 @@ public protocol ContentSurface: AnyObject {
     /// 沒有引擎的 surface（stub、休眠卡片）預設什麼都不做 —— 那裡沒有 DOM 可檢查。
     func showDevTools()
 
+    /// 套用手機視口模擬；`nil` = 回復桌面。實作要負責「未就緒就排隊」。
+    func setViewportEmulation(_ emulation: ViewportEmulation?)
+
     // MARK: Agent 原生輸入（M5 M2）
     //
     // 合成輸入直接交給引擎（CEF 的 `CefBrowserHost`），**不經** `NSApplication.sendEvent`，
@@ -251,6 +275,7 @@ public extension ContentSurface {
     func stopFinding() {}
     func cancelDownload(id: UInt32) {}
     func showDevTools() {}
+    func setViewportEmulation(_ emulation: ViewportEmulation?) {}
 
     /// 預設**沒有引擎可以收**：沒有實作的 surface（stub、休眠卡片）絕不假裝成功。
     func sendMouseClick(x: Int, y: Int, clickCount: Int) -> Bool { false }

@@ -143,6 +143,9 @@ enum MainMenu {
         menu.addItem(named("開發者工具", #selector(BrowserWindowController.showDevTools(_:)), "i", [.command, .option]))
         // ⌥⇧I：與 tools/ui-pin-vite 同一個鍵。任何網頁都可以指元素／框範圍寫批註。
         menu.addItem(named("批註模式（指／框）", #selector(BrowserWindowController.togglePinMode(_:)), "i", [.option, .shift]))
+        menu.addItem(.separator())
+        // ⌥⌘M：桌面 ↔ 手機視口。機型在工具列按鈕的右鍵選單。
+        menu.addItem(named("手機檢視", #selector(BrowserWindowController.toggleMobileViewport(_:)), "m", [.command, .option]))
         // 全螢幕刻意不放自己的項目：AppKit 會自動為「檢視」選單注入一個，
         // 兩者並存會出現兩個全螢幕。系統注入那個會隨 zh-Hant 在地化變中文。
 

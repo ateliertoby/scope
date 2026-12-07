@@ -33,6 +33,10 @@ public final class TabModel: Identifiable {
     /// 開啟來源。
     public let origin: TabOrigin
 
+    /// 視口（M6 M1）。住在分頁而不是 surface 上：休眠會換掉 surface，
+    /// 醒來之後要由這裡再套用一次。
+    public var viewport: ViewportProfile
+
     /// 這個分頁自己的頁內搜尋狀態（⌘F）。
     ///
     /// 放在 tab 上而不是 find bar 上：find bar 只有一個，但它顯示的是
@@ -63,6 +67,7 @@ public final class TabModel: Identifiable {
         hibernated: HibernatedState? = nil,
         control: TabControl = .manual,
         origin: TabOrigin = .user,
+        viewport: ViewportProfile = .desktop,
         surface: any ContentSurface
     ) {
         self.id = id
@@ -72,6 +77,7 @@ public final class TabModel: Identifiable {
         self.hibernated = hibernated
         self.control = control
         self.origin = origin
+        self.viewport = viewport
         self.surface = surface
     }
 

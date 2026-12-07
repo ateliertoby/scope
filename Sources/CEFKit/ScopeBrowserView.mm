@@ -887,6 +887,17 @@ class ScopeClient : public CefClient,
 
 // MARK: - view 的實作
 
+/// 想要的視口模擬（不論 browser 建立了沒有）。
+struct ScopeViewportEmulation {
+  bool active = false;
+  int width = 0;
+  int height = 0;
+  double scale = 0;
+  bool mobile = false;
+  bool touch = false;
+  std::string userAgent;
+};
+
 @implementation ScopeBrowserView {
   CefRefPtr<ScopeClient> _client;
   BOOL _browserCreated;
@@ -911,6 +922,9 @@ class ScopeClient : public CefClient,
 
   /// 有人在 browser 建立之前就要了焦點。`OnAfterCreated` 之後補做。
   BOOL _pendingFocus;
+
+  /// 視口模擬。browser 建立之前設定的，由 `OnAfterCreated` 補做。
+  ScopeViewportEmulation _viewport;
 
   /// 診斷查詢的回程：`console.log('SCOPE:<token>:<payload>')`。
   NSInteger _probeToken;
@@ -1119,6 +1133,11 @@ class ScopeClient : public CefClient,
   [self adoptCefSubviews];
   [self notifyWasResized];
 
+  // 要在任何導航之前：第一個請求就應該帶手機 UA。
+  if (_viewport.active) {
+    [self applyViewportEmulation];
+  }
+
   // 建立時已經帶著初始網址，所以這裡通常沒有東西要送。
   if (_pendingURL.length > 0) {
     NSString *url = _pendingURL;
@@ -1220,6 +1239,70 @@ class ScopeClient : public CefClient,
       ? CefPoint((int)point.x, (int)point.y) : CefPoint();
   SCOPETRACE("ShowDevTools inspect=%d,%d", inspect.x, inspect.y);
   browser->GetHost()->ShowDevTools(windowInfo, nullptr, settings, inspect);
+}
+
+// MARK: - 視口模擬（M6 M1）
+
+- (void)setViewportEmulationWidth:(NSInteger)width
+                           height:(NSInteger)height
+                deviceScaleFactor:(double)scale
+                           mobile:(BOOL)mobile
+                        userAgent:(NSString *)userAgent
+                            touch:(BOOL)touch {
+  _viewport.active = true;
+  _viewport.width = (int)width;
+  _viewport.height = (int)height;
+  _viewport.scale = scale;
+  _viewport.mobile = mobile;
+  _viewport.touch = touch;
+  _viewport.userAgent = userAgent.UTF8String ?: "";
+  [self applyViewportEmulation];
+}
+
+- (void)clearViewportEmulation {
+  if (!_viewport.active) {
+    // 從來沒有模擬過：不要為了「清空」而開一個 CDP session。
+    return;
+  }
+  _viewport = ScopeViewportEmulation();
+  [self applyViewportEmulation];
+}
+
+/// 把 `_viewport` 送給引擎。browser 未建立就不做，`cefDidCreateBrowser` 會補。
+- (void)applyViewportEmulation {
+  CefRefPtr<CefBrowser> browser = [self browser];
+  CefRefPtr<CefBrowserHost> host = browser != nullptr ? browser->GetHost() : nullptr;
+  if (host == nullptr || _closing) {
+    return;
+  }
+  SCOPETRACE("視口模擬 active=%d %dx%d", _viewport.active ? 1 : 0, _viewport.width, _viewport.height);
+
+  CefRefPtr<CefDictionaryValue> metrics = CefDictionaryValue::Create();
+  if (_viewport.active) {
+    metrics->SetInt("width", _viewport.width);
+    metrics->SetInt("height", _viewport.height);
+    metrics->SetDouble("deviceScaleFactor", _viewport.scale);
+    metrics->SetBool("mobile", _viewport.mobile);
+    metrics->SetInt("screenWidth", _viewport.width);
+    metrics->SetInt("screenHeight", _viewport.height);
+    host->ExecuteDevToolsMethod(0, "Emulation.setDeviceMetricsOverride", metrics);
+  } else {
+    host->ExecuteDevToolsMethod(0, "Emulation.clearDeviceMetricsOverride", metrics);
+  }
+
+  // 空字串 = 取消覆寫。
+  CefRefPtr<CefDictionaryValue> agent = CefDictionaryValue::Create();
+  agent->SetString("userAgent", _viewport.userAgent);
+  host->ExecuteDevToolsMethod(0, "Emulation.setUserAgentOverride", agent);
+
+  CefRefPtr<CefDictionaryValue> touch = CefDictionaryValue::Create();
+  touch->SetBool("enabled", _viewport.touch);
+  if (_viewport.touch) {
+    touch->SetInt("maxTouchPoints", 5);
+  }
+  host->ExecuteDevToolsMethod(0, "Emulation.setTouchEmulationEnabled", touch);
+
+  host->WasResized();
 }
 
 - (void)stopLoading {

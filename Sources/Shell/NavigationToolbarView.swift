@@ -1,4 +1,5 @@
 import AppKit
+import Browser
 
 /// 導覽工具列：tab strip 正下方的一條固定列（上一頁／下一頁／重新載入、網址欄、
 /// 批註模式、用量面板）。
@@ -8,17 +9,27 @@ import AppKit
 ///
 /// 與 `BrowserRootView`／`TabStripView` 一樣用明確 frame，不用 Auto Layout。
 @MainActor
-final class NavigationToolbarView: NSView {
+final class NavigationToolbarView: NSView, NSMenuDelegate {
 
     static let height: CGFloat = 38
 
-    private enum Metrics {
-        static let buttonSize = NSSize(width: 28, height: 26)
-        static let edgeInset: CGFloat = 8
-        static let buttonGap: CGFloat = 2
-        /// 按鈕群與網址欄之間的距離。
-        static let omniboxGap: CGFloat = 8
+    private struct Metrics {
         static let omniboxHeight: CGFloat = 28
+        /// 比這窄就用 `compact`（手機視口的視窗寬 360–412）。
+        static let compactWidth: CGFloat = 480
+        /// 比這窄連「下一頁」也收起（⌘] 與選單仍然有效）。
+        static let hideForwardWidth: CGFloat = 400
+
+        let buttonSize: NSSize
+        let edgeInset: CGFloat
+        let buttonGap: CGFloat
+        /// 按鈕群與網址欄之間的距離。
+        let omniboxGap: CGFloat
+
+        static let regular = Metrics(buttonSize: NSSize(width: 28, height: 26),
+                                     edgeInset: 8, buttonGap: 2, omniboxGap: 8)
+        static let compact = Metrics(buttonSize: NSSize(width: 24, height: 26),
+                                     edgeInset: 4, buttonGap: 1, omniboxGap: 4)
     }
 
     let omnibox: OmniboxView
@@ -31,6 +42,12 @@ final class NavigationToolbarView: NSView {
     /// M5 M1：Handover（交給 Agent）／Takeover（拿回來）。
     var onToggleAutopilot: (() -> Void)?
 
+    /// M6 M1：桌面 ↔ 手機視口，以及右鍵選單的機型／旋轉。
+    var onToggleViewport: (() -> Void)?
+    var onSelectViewportPreset: ((ViewportProfile) -> Void)?
+    var onToggleViewportLandscape: (() -> Void)?
+
+    static let viewportToolTip = "切換手機視口（⌥⌘M）— 右鍵選擇機型"
     static let handoverToolTip = "交給 Agent 駕駛（Handover）"
     static let takeoverToolTip = "Agent 駕駛中 — 點擊或按 Esc 接管（Takeover）"
 
@@ -45,7 +62,10 @@ final class NavigationToolbarView: NSView {
         symbol: NSImage(systemSymbolName: "steeringwheel", accessibilityDescription: nil) != nil
             ? "steeringwheel" : "cpu",
         label: "Agent 駕駛", toolTip: NavigationToolbarView.handoverToolTip)
+    private let viewportButton = ToolbarIconButton(symbol: "iphone", label: "手機檢視",
+                                                   toolTip: NavigationToolbarView.viewportToolTip)
     private let separator = NSView()
+    private var viewport: ViewportProfile = .desktop
 
     private var isLoading = false
 
@@ -62,11 +82,16 @@ final class NavigationToolbarView: NSView {
             (pinButton, #selector(pinTapped)),
             (usageButton, #selector(usageTapped)),
             (controlButton, #selector(controlTapped)),
+            (viewportButton, #selector(viewportTapped)),
         ] {
             button.target = self
             button.action = action
             addSubview(button)
         }
+        // 有 `menu` 的 view，右鍵由 AppKit 自動彈出；內容在打開之前才重建。
+        let viewportMenu = NSMenu()
+        viewportMenu.delegate = self
+        viewportButton.menu = viewportMenu
         addSubview(omnibox)
         addSubview(separator)
         updateColors()
@@ -80,7 +105,8 @@ final class NavigationToolbarView: NSView {
 
     /// 同步按鈕狀態。殼層每次分頁／載入／面板狀態變了就呼叫一次（冪等）。
     func update(canGoBack: Bool, canGoForward: Bool, isLoading: Bool,
-                isPinModeActive: Bool, isObservationVisible: Bool, isAutopilot: Bool = false) {
+                isPinModeActive: Bool, isObservationVisible: Bool, isAutopilot: Bool = false,
+                viewport: ViewportProfile = .desktop) {
         backButton.isEnabled = canGoBack
         forwardButton.isEnabled = canGoForward
         if isLoading != self.isLoading || reloadButton.image == nil {
@@ -93,6 +119,11 @@ final class NavigationToolbarView: NSView {
         usageButton.isActive = isObservationVisible
         controlButton.isActive = isAutopilot
         controlButton.toolTip = isAutopilot ? Self.takeoverToolTip : Self.handoverToolTip
+        self.viewport = viewport
+        viewportButton.isActive = !viewport.isDesktop
+        viewportButton.toolTip = viewport.isDesktop
+            ? Self.viewportToolTip
+            : "手機視口：\(viewport.label) — 點擊切回桌面（⌥⌘M），右鍵選擇機型"
     }
 
     /// 診斷／測試用：切換鈕現在的狀態。
@@ -100,25 +131,62 @@ final class NavigationToolbarView: NSView {
         (controlButton.isActive, controlButton.toolTip)
     }
 
+    /// 診斷／測試用：視口按鈕現在的狀態。
+    var debugViewportButtonState: (isActive: Bool, toolTip: String?) {
+        (viewportButton.isActive, viewportButton.toolTip)
+    }
+
+    // MARK: - 視口選單
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        menu.autoenablesItems = false
+        for preset in ViewportPreset.allCases where preset != .custom {
+            let item = NSMenuItem(title: preset == .desktop ? "桌面版" : preset.displayName,
+                                  action: #selector(viewportPresetChosen(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = preset.rawValue
+            item.state = preset == viewport.preset ? .on : .off
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        let rotate = NSMenuItem(title: viewport.isLandscape ? "旋轉為直向" : "旋轉為橫向",
+                                action: #selector(viewportRotateChosen), keyEquivalent: "")
+        rotate.target = self
+        rotate.isEnabled = !viewport.isDesktop
+        menu.addItem(rotate)
+    }
+
+    @objc private func viewportPresetChosen(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let preset = ViewportPreset(rawValue: raw) else { return }
+        // 換機型保留目前的方向。
+        onSelectViewportPreset?(.preset(preset, landscape: viewport.isLandscape))
+    }
+
+    @objc private func viewportRotateChosen() { onToggleViewportLandscape?() }
+
     override func layout() {
         super.layout()
-        let size = Metrics.buttonSize
+        let metrics = bounds.width < Metrics.compactWidth ? Metrics.compact : Metrics.regular
+        let size = metrics.buttonSize
+        forwardButton.isHidden = bounds.width < Metrics.hideForwardWidth
         let buttonY = ((bounds.height - size.height) / 2).rounded()
 
-        var x = Metrics.edgeInset
-        for button in [backButton, forwardButton, reloadButton] {
+        var x = metrics.edgeInset
+        for button in [backButton, forwardButton, reloadButton] where !button.isHidden {
             button.frame = NSRect(x: x, y: buttonY, width: size.width, height: size.height)
-            x += size.width + Metrics.buttonGap
+            x += size.width + metrics.buttonGap
         }
-        let omniboxMinX = x - Metrics.buttonGap + Metrics.omniboxGap
+        let omniboxMinX = x - metrics.buttonGap + metrics.omniboxGap
 
-        var right = bounds.width - Metrics.edgeInset
-        for button in [usageButton, pinButton, controlButton] {
+        var right = bounds.width - metrics.edgeInset
+        for button in [usageButton, pinButton, controlButton, viewportButton] {
             right -= size.width
             button.frame = NSRect(x: right, y: buttonY, width: size.width, height: size.height)
-            right -= Metrics.buttonGap
+            right -= metrics.buttonGap
         }
-        let omniboxMaxX = right + Metrics.buttonGap - Metrics.omniboxGap
+        let omniboxMaxX = right + metrics.buttonGap - metrics.omniboxGap
 
         omnibox.frame = NSRect(
             x: omniboxMinX,
@@ -148,6 +216,7 @@ final class NavigationToolbarView: NSView {
     @objc private func pinTapped() { onTogglePinMode?() }
     @objc private func usageTapped() { onToggleObservationPanel?() }
     @objc private func controlTapped() { onToggleAutopilot?() }
+    @objc private func viewportTapped() { onToggleViewport?() }
 }
 
 /// 工具列的圖示按鈕：無邊框，滑過時有淡底色，`isActive` 時用強調色。

@@ -202,6 +202,22 @@ public final class CEFSurface: NSObject, ContentSurface {
         browserView.showDevTools()
     }
 
+    // MARK: - 視口模擬（M6 M1）
+
+    public func setViewportEmulation(_ emulation: ViewportEmulation?) {
+        guard !isClosed else { return }
+        guard let emulation else {
+            browserView.clearViewportEmulation()
+            return
+        }
+        browserView.setViewportEmulationWidth(emulation.width,
+                                              height: emulation.height,
+                                              deviceScaleFactor: emulation.deviceScaleFactor,
+                                              mobile: emulation.isMobile,
+                                              userAgent: emulation.userAgent,
+                                              touch: emulation.touchEnabled)
+    }
+
     // MARK: - C2：頁內搜尋
 
     /// `findNext == false` 開一個新搜尋（CEF 會由頁面開頭掃起），

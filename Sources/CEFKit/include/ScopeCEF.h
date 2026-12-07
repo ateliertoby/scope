@@ -221,6 +221,17 @@ extern NSString *const ScopeContextMenuKeyY;
 /// 同上，並檢查 `point`（view 座標，CEF 的 `inspect_element_at`）那個元素。
 - (void)showDevToolsInspectingPoint:(NSPoint)point;
 
+/// 手機視口模擬（M6 M1，CDP `Emulation.*`）。browser 未建立時先記下，
+/// `OnAfterCreated` 補做。`userAgent` 空字串 = 不覆寫。
+- (void)setViewportEmulationWidth:(NSInteger)width
+                           height:(NSInteger)height
+                deviceScaleFactor:(double)scale
+                           mobile:(BOOL)mobile
+                        userAgent:(NSString *)userAgent
+                            touch:(BOOL)touch;
+/// 回復桌面視口。
+- (void)clearViewportEmulation;
+
 /// 非同步關閉。收到 `scopeBrowserDidClose:` 之後才算真的結束。
 - (void)closeBrowser;
 
