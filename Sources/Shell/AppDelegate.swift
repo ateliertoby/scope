@@ -18,10 +18,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         windowController = controller
 
         // 從 shell 的 `open` 啟動時，macOS 不一定會把 app 帶到前景，視窗就開在
-        // 別的視窗後面 —— 開發期非常容易被誤判成「app 冇開到」。所以開發版強制拉前。
+        // 別的視窗後面 —— 開發期非常容易被誤判成「app 冇開到」。所以開發版強制拉前；
+        // 但若由 `scope-ctx` 自動冷啟動（`--background`），刻意不搶終端機鍵盤焦點。
         #if DEBUG
-        NSApp.activate(ignoringOtherApps: true)
-        controller.window?.orderFrontRegardless()
+        if !CommandLine.arguments.contains("--background") {
+            NSApp.activate(ignoringOtherApps: true)
+            controller.window?.orderFrontRegardless()
+        }
         #endif
 
         // 里程碑量測點：`showWindow` 之後 window 已經在畫面上（不一定已繪製完，

@@ -44,6 +44,8 @@
 環境變數：
   SCOPE_BRIDGE_PORT        預設 19222
   SCOPE_BRIDGE_TOKEN_PATH  預設 ~/.config/scope/bridge-token
+  SCOPE_APP_PATH           自動冷啟動時優先使用的 Scope.app 路徑
+  SCOPE_NO_AUTO_LAUNCH     設為任意非空值時停用 open／dock 自動冷啟動
 
 只用 Python 3 標準庫。輸出刻意精簡（給 Agent 讀，省 token）；要原始 JSON 加 --json。
 """
@@ -55,6 +57,7 @@ import re
 import stat
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -402,6 +405,54 @@ def detect_anchor_pid():
     return None
 
 
+def find_app_bundle():
+    candidates = []
+    override = os.environ.get("SCOPE_APP_PATH", "").strip()
+    if override:
+        candidates.append(os.path.expanduser(override))
+    repo_root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    candidates.append(os.path.join(repo_root, "build", "Scope.app"))
+    candidates.append("/Applications/Scope.app")
+    for path in candidates:
+        if os.path.isdir(path):
+            return path
+    return None
+
+
+def probe_health():
+    try:
+        request("/health", timeout=1.0)
+        return True
+    except CtxError:
+        return False
+
+
+def ensure_running(activate=False, timeout=10.0):
+    """Bridge 不在線時自動冷啟動 Scope.app，等 /health 就緒再繼續。"""
+    if probe_health():
+        return
+    if os.environ.get("SCOPE_NO_AUTO_LAUNCH"):
+        return
+    app = find_app_bundle()
+    if not app:
+        return
+    cmd = ["open"]
+    if not activate:
+        cmd.append("-g")
+    cmd.append(app)
+    if not activate:
+        cmd.extend(["--args", "--background"])
+    try:
+        subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        return
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if probe_health():
+            return
+        time.sleep(0.15)
+
+
 def request_dock(**fields):
     body = {key: value for key, value in fields.items() if value is not None}
     anchor = detect_anchor_pid()
@@ -415,6 +466,7 @@ def request_dock(**fields):
 
 
 def cmd_dock(args):
+    ensure_running(activate=args.activate)
     data = request_dock(side=args.side, width=args.width, viewport=args.viewport,
                         landscape=args.landscape, new_window=args.new_window, activate=args.activate)
     if args.json:
@@ -438,6 +490,7 @@ def cmd_open(args):
     if args.side or args.new_window:
         if not args.url:
             raise CtxError("--side/--new-window need a URL (use `scope-ctx dock` to dock without one)")
+        ensure_running(activate=args.foreground)
         data = request_dock(url=args.url, viewport=args.viewport, landscape=args.landscape,
                             new_window=args.new_window, activate=args.foreground)
         if args.json:
@@ -445,6 +498,7 @@ def cmd_open(args):
         print(one_line(data.get("tab_id", "?"), 40))
         print(one_line(args.url, 300))
         return
+    ensure_running(activate=args.foreground)
     body = {"background": not args.foreground}
     if args.viewport:
         body["viewport"] = args.viewport
