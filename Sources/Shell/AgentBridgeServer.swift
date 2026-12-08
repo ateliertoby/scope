@@ -324,7 +324,8 @@ final class AgentBridgeServer {
             } catch {
                 return completion(.error(status: 400, message: "invalid body"))
             }
-            switch provider.createTab(url: body.url, background: body.background, viewport: body.profile) {
+            switch provider.createTab(url: body.url, background: body.background, viewport: body.profile,
+                                      control: body.control) {
             case .success(let info):
                 completion(.json(status: 201, body: info))
             case .failure(let error):
@@ -462,7 +463,7 @@ final class AgentBridgeServer {
         if let url = body.url {
             let lonelyBlankID = docked.provider.lonelyBlankTabID
             switch docked.provider.createTab(url: url, background: false, viewport: body.profile,
-                                             resizeWindow: false) {
+                                             resizeWindow: false, control: body.control) {
             case .success(let info):
                 tabID = info.id
                 if let lonelyBlankID {

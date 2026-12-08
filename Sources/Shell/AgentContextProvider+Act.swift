@@ -6,7 +6,7 @@ import Content
 //
 // 權限邊界：
 // - 快照是唯讀的，任何活著的分頁都可以（前景、背景）。
-// - 動作**只**對 `control == .autopilot`、而且有引擎（非休眠）的分頁執行，否則 409。
+// - 動作**只**對 Agent 駕駛中（`control.isAgentControlled`）、而且有引擎（非休眠）的分頁執行，否則 409。
 // - 所有非同步動作（先跑定位 JS 才點擊／打字、`wait`）在回呼裡**重新檢查**控制權：
 //   人類在中途 Takeover，動作立刻作廢（409），不會在人類手上補一下點擊。
 // - 合成輸入直接走 `ContentSurface.send*`（→ `CefBrowserHost`），不經
@@ -140,7 +140,7 @@ extension AgentContextProvider {
     /// 動作的前置條件：分頁在（404）、由 Agent 駕駛（409）、有引擎（409）。
     private func drivableTab(_ id: UUID) -> Result<TabModel, TabControlError> {
         guard let tab = store.tab(id: id) else { return .failure(.notFound) }
-        guard tab.control == .autopilot else { return .failure(.controlRequired("tab is in manual control")) }
+        guard tab.control.isAgentControlled else { return .failure(.controlRequired("tab is in manual control")) }
         guard !(tab.surface is any DormantSurface) else {
             return .failure(.controlRequired("tab is hibernated"))
         }
@@ -152,7 +152,7 @@ extension AgentContextProvider {
     /// surface 也要是同一個：中途被休眠（或換了引擎）的話，定位到的座標屬於舊頁面。
     private func stillDriving(_ id: UUID, surface: any ContentSurface) -> TabControlError? {
         guard let tab = store.tab(id: id) else { return .notFound }
-        guard tab.control == .autopilot else { return .controlRequired("aborted: user took over") }
+        guard tab.control.isAgentControlled else { return .controlRequired("aborted: user took over") }
         guard tab.surface === surface, !(tab.surface is any DormantSurface) else {
             return .controlRequired("aborted: tab was hibernated")
         }

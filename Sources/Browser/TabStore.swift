@@ -103,7 +103,8 @@ public final class TabStore {
     // MARK: - 新增
 
     /// `origin`／`control` 的預設值令既有呼叫者（人類開的分頁）完全不變；
-    /// 只有 Agent bridge 的 `POST /tabs` 會傳 `.agent`／`.autopilot`。
+    /// 只有 Agent bridge 的 `POST /tabs`／`POST /window/dock` 會傳 `.agent` 與
+    /// `.autopilot`／`.fsd`。
     @discardableResult
     public func newTab(url: URL, select: Bool = true,
                        origin: TabOrigin = .user, control: TabControl = .manual) -> TabModel {
@@ -135,11 +136,11 @@ public final class TabStore {
     ///
     /// **只在真的變了才通知**：人類每一下點擊內容區都可能走到這裡（Takeover 檢查），
     /// 無條件通知會令分頁列與工具列每次點擊都整條重畫。
-    /// 回 `nil` 代表分頁不在了。
+    /// 回 `nil` 代表分頁不在了。人類開的分頁不可以設成 `fsd`：不改、不通知。
     @discardableResult
     public func setControl(_ control: TabControl, for id: UUID) -> TabModel? {
         guard let tab = tab(id: id) else { return nil }
-        if tab.control != control {
+        if tab.control != control, tab.origin.allows(control) {
             tab.control = control
             notify()
         }

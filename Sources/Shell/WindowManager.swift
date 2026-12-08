@@ -72,9 +72,9 @@ final class WindowManager {
         controllers.first { $0.agentContext.store.tab(id: id) != nil }?.agentContext
     }
 
-    /// 所有視窗加起來的 Autopilot 分頁數（配額是全 app 的，不是逐視窗）。
+    /// 所有視窗加起來由 Agent 駕駛（Co-Pilot + FSD）的分頁數（配額是全 app 的，不是逐視窗）。
     var autopilotTabCount: Int {
-        controllers.reduce(0) { $0 + $1.agentContext.store.tabs.filter { $0.control == .autopilot }.count }
+        controllers.reduce(0) { $0 + $1.agentContext.store.tabs.filter { $0.control.isAgentControlled }.count }
     }
 
     /// 所有**可見**視窗的 frame（螢幕座標）。

@@ -50,6 +50,8 @@ final class NavigationToolbarView: NSView, NSMenuDelegate {
     static let viewportToolTip = "切換手機視口（⌥⌘M）— 右鍵選擇機型"
     static let handoverToolTip = "交給 Agent 駕駛（Handover）"
     static let takeoverToolTip = "Agent 駕駛中 — 點擊或按 Esc 接管（Takeover）"
+    static let fsdToolTip = "FSD 全自動中 — 連按兩下此掣或連按兩下 Esc 接管"
+    static let fsdArmedToolTip = "再按一次即可接管控制權（Takeover）"
 
     private let backButton = ToolbarIconButton(symbol: "chevron.left", label: "上一頁", toolTip: "上一頁（⌘[）")
     private let forwardButton = ToolbarIconButton(symbol: "chevron.right", label: "下一頁", toolTip: "下一頁（⌘]）")
@@ -58,10 +60,18 @@ final class NavigationToolbarView: NSView, NSMenuDelegate {
     private let usageButton = ToolbarIconButton(symbol: "gauge.with.dots.needle.33percent",
                                                 label: "用量面板", toolTip: "用量面板（⌘⇧E）")
     /// `steeringwheel` 要 macOS 13 的 SF Symbols；沒有就用 `cpu`。
+    private static let driveSymbol = firstAvailableSymbol("steeringwheel", fallback: "cpu")
+    private static let fsdSymbol = firstAvailableSymbol("lock.shield", fallback: driveSymbol)
+
+    private static func firstAvailableSymbol(_ name: String, fallback: String) -> String {
+        NSImage(systemSymbolName: name, accessibilityDescription: nil) != nil ? name : fallback
+    }
+
     private let controlButton = ToolbarIconButton(
-        symbol: NSImage(systemSymbolName: "steeringwheel", accessibilityDescription: nil) != nil
-            ? "steeringwheel" : "cpu",
+        symbol: NavigationToolbarView.driveSymbol,
         label: "Agent 駕駛", toolTip: NavigationToolbarView.handoverToolTip)
+    /// 按鈕現在畫的是 FSD 圖示。
+    private var showsFSDSymbol = false
     private let viewportButton = ToolbarIconButton(symbol: "iphone", label: "手機檢視",
                                                    toolTip: NavigationToolbarView.viewportToolTip)
     private let separator = NSView()
@@ -105,8 +115,8 @@ final class NavigationToolbarView: NSView, NSMenuDelegate {
 
     /// 同步按鈕狀態。殼層每次分頁／載入／面板狀態變了就呼叫一次（冪等）。
     func update(canGoBack: Bool, canGoForward: Bool, isLoading: Bool,
-                isPinModeActive: Bool, isObservationVisible: Bool, isAutopilot: Bool = false,
-                viewport: ViewportProfile = .desktop) {
+                isPinModeActive: Bool, isObservationVisible: Bool, control: TabControl = .manual,
+                fsdTakeoverArmed: Bool = false, viewport: ViewportProfile = .desktop) {
         backButton.isEnabled = canGoBack
         forwardButton.isEnabled = canGoForward
         if isLoading != self.isLoading || reloadButton.image == nil {
@@ -117,8 +127,7 @@ final class NavigationToolbarView: NSView, NSMenuDelegate {
         }
         pinButton.isActive = isPinModeActive
         usageButton.isActive = isObservationVisible
-        controlButton.isActive = isAutopilot
-        controlButton.toolTip = isAutopilot ? Self.takeoverToolTip : Self.handoverToolTip
+        updateControlButton(control, fsdTakeoverArmed: fsdTakeoverArmed)
         self.viewport = viewport
         viewportButton.isActive = !viewport.isDesktop
         viewportButton.toolTip = viewport.isDesktop
@@ -126,9 +135,35 @@ final class NavigationToolbarView: NSView, NSMenuDelegate {
             : "手機視口：\(viewport.label) — 點擊切回桌面（⌥⌘M），右鍵選擇機型"
     }
 
+    private func updateControlButton(_ control: TabControl, fsdTakeoverArmed: Bool) {
+        let isFSD = control == .fsd
+        if isFSD != showsFSDSymbol {
+            showsFSDSymbol = isFSD
+            controlButton.setSymbol(isFSD ? Self.fsdSymbol : Self.driveSymbol,
+                                    label: isFSD ? "FSD 全自動駕駛" : "Agent 駕駛")
+        }
+        controlButton.isActive = control.isAgentControlled
+        switch control {
+        case .manual:
+            controlButton.activeTintColor = .controlAccentColor
+            controlButton.toolTip = Self.handoverToolTip
+        case .autopilot:
+            controlButton.activeTintColor = .controlAccentColor
+            controlButton.toolTip = Self.takeoverToolTip
+        case .fsd:
+            controlButton.activeTintColor = fsdTakeoverArmed ? .systemOrange : .systemPurple
+            controlButton.toolTip = fsdTakeoverArmed ? Self.fsdArmedToolTip : Self.fsdToolTip
+        }
+    }
+
     /// 診斷／測試用：切換鈕現在的狀態。
-    var debugAutopilotButtonState: (isActive: Bool, toolTip: String?) {
-        (controlButton.isActive, controlButton.toolTip)
+    var debugAutopilotButtonState: (isActive: Bool, toolTip: String?, tint: NSColor?) {
+        (controlButton.isActive, controlButton.toolTip, controlButton.contentTintColor)
+    }
+
+    /// 測試用：按一下切換鈕（走真的 target／action）。
+    func debugClickAutopilotButton() {
+        controlButton.sendAction(controlButton.action, to: controlButton.target)
     }
 
     /// 診斷／測試用：視口按鈕現在的狀態。
@@ -219,12 +254,17 @@ final class NavigationToolbarView: NSView, NSMenuDelegate {
     @objc private func viewportTapped() { onToggleViewport?() }
 }
 
-/// 工具列的圖示按鈕：無邊框，滑過時有淡底色，`isActive` 時用強調色。
+/// 工具列的圖示按鈕：無邊框，滑過時有淡底色，`isActive` 時用 `activeTintColor`。
 @MainActor
 private final class ToolbarIconButton: NSButton {
 
     var isActive = false {
         didSet { if isActive != oldValue { applyStyle() } }
+    }
+
+    /// `isActive` 時的顏色。
+    var activeTintColor: NSColor = .controlAccentColor {
+        didSet { if activeTintColor != oldValue { applyStyle() } }
     }
 
     private var isHovering = false
@@ -292,7 +332,7 @@ private final class ToolbarIconButton: NSButton {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let background: NSColor
             if isActive {
-                background = NSColor.controlAccentColor.withAlphaComponent(isHighlighted ? 0.28 : 0.18)
+                background = activeTintColor.withAlphaComponent(isHighlighted ? 0.28 : 0.18)
             } else if isEnabled && isHighlighted {
                 background = NSColor.labelColor.withAlphaComponent(0.12)
             } else if isEnabled && isHovering {
@@ -302,7 +342,7 @@ private final class ToolbarIconButton: NSButton {
             }
             layer?.backgroundColor = background.cgColor
         }
-        contentTintColor = isActive ? .controlAccentColor
+        contentTintColor = isActive ? activeTintColor
             : (isEnabled ? .secondaryLabelColor : .tertiaryLabelColor)
     }
 }

@@ -61,7 +61,7 @@ final class AgentContextProvider {
 
     /// M5：建立一個 Agent 的 Autopilot 分頁。`nil` = 用內建實作
     /// （`TabStore.newTab` + 背景時 `installHidden` + 載入）。
-    private let createAgentTabHook: (@MainActor (URL, Bool) -> TabModel)?
+    private let createAgentTabHook: (@MainActor (URL, Bool, TabControl) -> TabModel)?
     /// M5：關分頁。殼層傳它自己的關閉流程（最後一個分頁要順便關視窗）；
     /// `nil` = 直接 `store.close`。
     private let closeTabHook: (@MainActor (UUID) -> Void)?
@@ -76,7 +76,7 @@ final class AgentContextProvider {
          window: @escaping () -> NSWindow?,
          content: @escaping () -> NSView?,
          pins: PinCoordinator = .shared,
-         createAgentTab: (@MainActor (URL, Bool) -> TabModel)? = nil,
+         createAgentTab: (@MainActor (URL, Bool, TabControl) -> TabModel)? = nil,
          closeTab: (@MainActor (UUID) -> Void)? = nil,
          applyViewport: (@MainActor (ViewportProfile, TabModel, Bool) -> Void)? = nil,
          autopilotTabCount: (@MainActor () -> Int)? = nil) {
@@ -237,17 +237,19 @@ final class AgentContextProvider {
     // MARK: - Autopilot 分頁（M5 M1）
 
     /// 開一個 Agent 的 Autopilot 分頁。`background == true` 時不搶前景。
+    /// `control`：`.autopilot`（Co-Pilot）或 `.fsd`，兩者共用同一個配額。
     /// `resizeWindow`：前景分頁套用 `viewport` 時要不要連視窗一起調整（停靠時不要）。
     func createTab(url: URL, background: Bool, viewport: ViewportProfile? = nil,
-                   resizeWindow: Bool = true) -> Result<BridgeTabInfo, TabControlError> {
+                   resizeWindow: Bool = true,
+                   control: TabControl = .autopilot) -> Result<BridgeTabInfo, TabControlError> {
         if let error = autopilotQuotaError { return .failure(error) }
         let resize = resizeWindow && !background
         let tab: TabModel
         if let createAgentTabHook {
-            tab = createAgentTabHook(url, background)
+            tab = createAgentTabHook(url, background, control)
             if let viewport { applyViewport(viewport, to: tab, resizeWindow: resize) }
         } else {
-            tab = defaultCreateAgentTab(url: url, background: background) { tab in
+            tab = defaultCreateAgentTab(url: url, background: background, control: control) { tab in
                 if let viewport { self.applyViewport(viewport, to: tab, resizeWindow: resize) }
             }
         }
@@ -257,7 +259,7 @@ final class AgentContextProvider {
 
     /// 不可以再開 Autopilot 分頁的原因；`nil` = 可以。
     var autopilotQuotaError: TabControlError? {
-        let own = store.tabs.filter { $0.control == .autopilot }.count
+        let own = store.tabs.filter { $0.control.isAgentControlled }.count
         guard max(own, autopilotTabCountHook?() ?? 0) >= Self.maxAutopilotTabs else { return nil }
         return .quotaExceeded("too many autopilot tabs (max \(Self.maxAutopilotTabs))")
     }
@@ -275,7 +277,7 @@ final class AgentContextProvider {
     func setViewport(id: UUID, profile: ViewportProfile,
                      resizeWindow: Bool) -> Result<BridgeViewportResult, TabControlError> {
         guard let tab = store.tab(id: id) else { return .failure(.notFound) }
-        guard tab.control == .autopilot else {
+        guard tab.control.isAgentControlled else {
             return .failure(.controlRequired("tab is in manual control"))
         }
         applyViewport(profile, to: tab, resizeWindow: resizeWindow)
@@ -289,9 +291,9 @@ final class AgentContextProvider {
     /// 背景分頁要**立刻**掛進容器（隱藏）：CEF 的 browser 要等 view 進了視窗
     /// （`viewDidMoveToWindow`）才會建立；不掛的話，Agent 開了一個背景分頁之後
     /// 讀到的永遠是「還沒有引擎」，直到人類剛好切過去為止。
-    private func defaultCreateAgentTab(url: URL, background: Bool,
+    private func defaultCreateAgentTab(url: URL, background: Bool, control: TabControl,
                                        beforeLoad: (TabModel) -> Void) -> TabModel {
-        let tab = store.newTab(url: url, select: !background, origin: .agent, control: .autopilot)
+        let tab = store.newTab(url: url, select: !background, origin: .agent, control: control)
         if background, let container = content() as? ContentContainerView {
             container.installHidden(tab: tab)
         }
@@ -309,7 +311,7 @@ final class AgentContextProvider {
     func deleteTab(id: UUID) -> Result<UUID, TabControlError> {
         guard let tab = store.tab(id: id) else { return .failure(.notFound) }
         guard tab.origin == .agent else { return .failure(.forbidden("cannot close user tab")) }
-        guard tab.control == .autopilot else {
+        guard tab.control.isAgentControlled else {
             return .failure(.controlRequired("tab is in manual control"))
         }
         if let closeTabHook {

@@ -203,6 +203,11 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     /// ⌥⌘M 由桌面切過去時用哪一個機型（上一次用過的）。
     private var lastMobileProfile: ViewportProfile = .preset(.iphone)
 
+    /// FSD 分頁「連按兩下才接管」的狀態。測試會換上自己的時鐘。
+    var fsdTakeoverGate = FSDTakeoverGate()
+    /// 時限到了把按鈕由橙色變回紫色。
+    private var fsdDisarmWork: DispatchWorkItem?
+
     private var tabStrip: TabStripView { rootView.tabStrip }
     private var container: ContentContainerView { rootView.contentContainer }
 
@@ -393,8 +398,7 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         rootView.toolbar.onToggleObservationPanel = { [weak self] in self?.toggleObservationPanel(nil) }
         // M5 M1：Handover／Takeover 切換鈕。
         rootView.toolbar.onToggleAutopilot = { [weak self] in
-            guard let self, let tab = self.store.activeTab else { return }
-            self.store.setControl(tab.control == .autopilot ? .manual : .autopilot, for: tab.id)
+            self?.controlButtonClicked()
         }
 
         // M6 M1：手機視口。
@@ -612,6 +616,10 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
             }
             rootView.omnibox.dismiss()
         }
+        // 切走了、關掉了、已經不是 FSD：按過的第一下作廢。
+        if store.activeID != lastActiveID || store.activeTab?.control != .fsd {
+            disarmFSDTakeover()
+        }
         refreshToolbar()
 
         // 焦點只跟著「分頁切換」，不跟著每一次狀態更新（見 focusedTabID 的註解）。
@@ -690,7 +698,8 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
             isLoading: store.activeTab?.isLoading ?? false,
             isPinModeActive: surface.map { PinCoordinator.shared.isActive($0) } ?? false,
             isObservationVisible: rootView.isObservationPanelVisible,
-            isAutopilot: store.activeTab?.control == .autopilot,
+            control: store.activeTab?.control ?? .manual,
+            fsdTakeoverArmed: store.activeTab.map { fsdTakeoverGate.isArmed(for: $0.id) } ?? false,
             viewport: store.activeTab?.viewport ?? .desktop
         )
     }
@@ -770,9 +779,9 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     }
 
     /// M5 M1：人類即時 Takeover。由 `ScopeApplication.sendEvent` 呼叫；
-    /// 回 `true` = 事件已被吃掉（`Esc` 緊急煞車）。判斷全在 `AutopilotTakeover`。
+    /// 回 `true` = 事件已被吃掉（`Esc`，或 FSD 的誤觸）。判斷全在 `AutopilotTakeover`。
     func handleUserInputTakeover(for event: NSEvent) -> Bool {
-        guard let tab = store.activeTab, tab.control == .autopilot else { return false }
+        guard let tab = store.activeTab, tab.control.isAgentControlled else { return false }
         let content = rootView.contentContainer
         let isPointer = event.type == .leftMouseDown || event.type == .rightMouseDown
             || event.type == .otherMouseDown || event.type == .scrollWheel
@@ -780,12 +789,64 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
             type: event.type,
             keyCode: event.type == .keyDown ? event.keyCode : 0,
             modifiers: event.modifierFlags,
-            isAutopilot: true,
+            isRepeat: event.type == .keyDown && event.isARepeat,
+            control: tab.control,
             clickInContent: isPointer && AutopilotTakeover.isClick(event, inside: content),
-            focusInContent: !isPointer && AutopilotTakeover.isFocus(in: window, inside: content))
-        guard case .takeover(let consume) = decision else { return false }
-        store.setControl(.manual, for: tab.id)
-        return consume
+            focusInContent: !isPointer && AutopilotTakeover.isFocus(in: window, inside: content),
+            fsdTakeoverArmed: fsdTakeoverGate.isArmed(for: tab.id))
+        switch decision {
+        case .ignore:
+            return false
+        case .swallow:
+            return true
+        case .armTakeover:
+            armFSDTakeover(.escape, for: tab.id)
+            return true
+        case .takeover(let consume):
+            store.setControl(.manual, for: tab.id)
+            return consume
+        }
+    }
+
+    // MARK: - 駕駛切換鈕與 FSD 接管確認
+
+    private func controlButtonClicked() {
+        guard let tab = store.activeTab else { return }
+        switch tab.control {
+        case .manual:
+            store.setControl(.autopilot, for: tab.id)
+        case .autopilot:
+            store.setControl(.manual, for: tab.id)
+        case .fsd:
+            if fsdTakeoverGate.isArmed(for: tab.id) {
+                // `storeDidChange` 會順便 disarm。
+                store.setControl(.manual, for: tab.id)
+            } else {
+                armFSDTakeover(.toolbar, for: tab.id)
+            }
+        }
+    }
+
+    private func armFSDTakeover(_ source: FSDTakeoverGate.Source, for id: UUID) {
+        disarmFSDTakeover()
+        fsdTakeoverGate.arm(source, for: id)
+        // 用這一下自己的時限（Esc 1.0 秒、按鈕 1.5 秒）：按鈕仍是橙色就代表再按一下仍有效。
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.disarmFSDTakeover()
+                self?.refreshToolbar()
+            }
+        }
+        fsdDisarmWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + source.timeout, execute: work)
+        refreshToolbar()
+    }
+
+    /// 冪等；不重畫工具列（呼叫者自己決定）。
+    private func disarmFSDTakeover() {
+        fsdDisarmWork?.cancel()
+        fsdDisarmWork = nil
+        fsdTakeoverGate.disarm()
     }
 
     private func closeTab(id: UUID) {
@@ -2410,7 +2471,7 @@ extension BrowserWindowController: HibernationWorker {
             guard pendingWakes[tab.id] == nil else { continue }
             // M5 M1：Agent 正在駕駛的分頁不可以休眠 —— 它通常在背景，
             // 而休眠會令 Agent 下一個讀取只拿到 `jsAvailable: false`。
-            guard tab.control != .autopilot else { continue }
+            guard !tab.control.isAgentControlled else { continue }
 
             let isActive = tab.id == store.activeID
             // 沒有活動記錄 = 剛剛才建 = 0 秒。這一格刻意不是 `nil`：

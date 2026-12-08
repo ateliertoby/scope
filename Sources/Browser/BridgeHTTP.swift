@@ -629,6 +629,7 @@ public struct BridgePinPatch: Sendable, Equatable {
 ///   `javascript:`、`data:`、`ftp:`…… 一律 400 —— Agent 開的分頁不可以
 ///   讀本機檔案或在新分頁裡執行任意腳本。
 /// - `background`：預設 `true`（不搶人類的前景分頁），只收 JSON bool。
+/// - `control`：`"autopilot"`（預設）或 `"fsd"`。
 public struct BridgeCreateTabRequest: Sendable, Equatable {
     public static let blank = URL(string: "about:blank")!
 
@@ -637,13 +638,15 @@ public struct BridgeCreateTabRequest: Sendable, Equatable {
     /// M6 M2：機型名／`WxH`／`desktop`。`nil` = 不指定。
     public let viewport: String?
     public let landscape: Bool
+    public let control: TabControl
 
     public init(url: URL = BridgeCreateTabRequest.blank, background: Bool = true,
-                viewport: String? = nil, landscape: Bool = false) {
+                viewport: String? = nil, landscape: Bool = false, control: TabControl = .autopilot) {
         self.url = url
         self.background = background
         self.viewport = viewport
         self.landscape = landscape
+        self.control = control
     }
 
     /// `parse` 已經驗過，所以 `viewport != nil` 時一定有值。
@@ -681,7 +684,8 @@ public struct BridgeCreateTabRequest: Sendable, Equatable {
             let fields = BridgeBodyFields(object)
             return BridgeCreateTabRequest(url: url, background: background,
                                           viewport: try fields.viewport("viewport"),
-                                          landscape: try fields.bool("landscape"))
+                                          landscape: try fields.bool("landscape"),
+                                          control: try fields.agentControl("control"))
         } catch BridgeBodyError.malformed(let message) {
             throw ParseError.malformed(message)
         }
@@ -785,6 +789,15 @@ struct BridgeBodyFields {
         }
         return string
     }
+
+    /// Agent 開分頁用的駕駛模式。預設 `.autopilot`；`manual` 不收（那不是 Agent 的分頁）。
+    func agentControl(_ names: String...) throws -> TabControl {
+        guard let string = try string(names) else { return .autopilot }
+        guard let control = TabControl(rawValue: string), control.isAgentControlled else {
+            throw BridgeBodyError.malformed("control must be autopilot or fsd")
+        }
+        return control
+    }
 }
 
 /// `POST /tabs/:id/viewport` 的 body。
@@ -844,8 +857,10 @@ public struct BridgeWindowDockRequest: Sendable, Equatable {
     public let landscape: Bool
     public let newWindow: Bool
     public let activate: Bool
-    /// 停靠後在那個視窗開一個前景 Autopilot 分頁。只收 http(s)。
+    /// 停靠後在那個視窗開一個前景 Agent 分頁。只收 http(s)。
     public let url: URL?
+    /// 那個分頁的駕駛模式（沒有 `url` 時沒有作用）。
+    public var control: TabControl = .autopilot
 
     /// `parse` 已經驗過，所以 `viewport != nil` 時一定有值。
     public var profile: ViewportProfile? {
@@ -878,7 +893,8 @@ public struct BridgeWindowDockRequest: Sendable, Equatable {
             landscape: try fields.bool("landscape"),
             newWindow: try fields.bool("new_window", "newWindow"),
             activate: try fields.bool("activate"),
-            url: url)
+            url: url,
+            control: try fields.agentControl("control"))
     }
 }
 
@@ -1155,7 +1171,7 @@ public struct BridgeTabInfo: Sendable, Codable, Equatable {
     public let isLoading: Bool
     public let isHibernated: Bool
     public let scrollY: Double?
-    /// M5：`"manual" | "autopilot"`。
+    /// M5：`"manual" | "autopilot" | "fsd"`。
     public let control: TabControl
     /// M5：`"user" | "agent"`。
     public let origin: TabOrigin

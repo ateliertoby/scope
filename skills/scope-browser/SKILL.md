@@ -1,6 +1,6 @@
 ---
 name: scope-browser
-description: Use the local Scope macOS browser via `scope-ctx` to co-browse with the user, verify web apps end-to-end (open localhost in a background Autopilot tab, snapshot interactive `@eN` refs, click/type/scroll, inspect console/network errors and screenshots), review/resolve `⌥⇧I` UI pins, or hand off login/CAPTCHA/JS-gated web pages to the user in a real browser.
+description: Use the local Scope macOS browser via `scope-ctx` to co-browse with the user, verify web apps end-to-end (open localhost in a background Co-Pilot or `--fsd` tab, snapshot interactive `@eN` refs, click/type/scroll, inspect console/network errors and screenshots), review/resolve `⌥⇧I` UI pins, or hand off login/CAPTCHA/JS-gated web pages to the user in a real browser.
 ---
 
 # Scope Browser (`scope-ctx`)
@@ -13,23 +13,32 @@ Scope is a native macOS browser with a local authenticated HTTP bridge (`127.0.0
 scope-ctx health
 ```
 
-If Scope is not running, ask the user to open `Scope.app` (or launch it with `open -a Scope` if installed) and re-check `scope-ctx health`.
+You rarely need this: `scope-ctx open` and `scope-ctx dock` auto-launch Scope in the background if it isn't running. Other commands don't. If `health` still fails after an `open`/`dock` (app not found, or `SCOPE_NO_AUTO_LAUNCH` is set), ask the user to open `Scope.app`.
 
-## 2. Core Mental Model: Autopilot Handover / Takeover
+## 2. Core Mental Model: Who Is Driving
 
-- Every tab is either **`manual`** (human driving) or **`autopilot`** (agent driving).
+- Every tab is in one of three control modes:
+
+  | Mode | Driver | User input in the page | How the user takes over |
+  |---|---|---|---|
+  | `manual` | Human | Normal | (already driving) |
+  | `autopilot`: **Co-Pilot**, default | Agent | Takes over immediately | Any click, scroll or keystroke in the page, or one `Esc` |
+  | `fsd`: **FSD**, `open --fsd` | Agent | Swallowed; your run continues | `Esc` twice within 1s, or the toolbar button twice within 1.5s |
+
+- **Use `--fsd` for automated E2E tests and multi-step verification**, so a user who is watching can't abort the run with a stray scroll or click. Use the default Co-Pilot for collaborative browsing, or whenever the user may want to step in.
+- FSD only exists on tabs you open with `--fsd`; a user's own tab can only be handed over as `autopilot`.
 - **Read commands** (`tabs`, `active`, `read <tab>`, `errors [tab]`, `snapshot <tab>`, `pins`, `pin-shot`) work on any tab.
-- **Write commands** (`click`, `type`, `press`, `scroll`, `nav`, `reload`, `back`, `forward`, `wait`, `close`) ONLY work on **`autopilot`** tabs. On a `manual` tab, the bridge returns `HTTP 409: tab is in manual control`.
+- **Write commands** (`click`, `type`, `press`, `scroll`, `nav`, `reload`, `back`, `forward`, `wait`, `close`) ONLY work on **`autopilot`** or **`fsd`** tabs. On a `manual` tab, the bridge returns `HTTP 409: tab is in manual control`.
 - `scope-ctx open <url>` opens a **background** `autopilot` tab by default so you never steal the user's focus.
-- The user can take over any foreground `autopilot` tab instantly by clicking, scrolling, typing, or pressing `Esc`. When you finish operating a user's tab, always call `scope-ctx release <tab>`.
+- A `409` mid-run means the user took over, and in FSD that was deliberate: stop and ask, don't reopen the tab to carry on. When you finish operating a user's tab, always call `scope-ctx release <tab>` (works the same for `autopilot` and `fsd`).
 
 ## 3. Workflows
 
 ### A. Web App Self-Verification (Co-Dev)
 1. Start the project's dev server (e.g. `http://localhost:5173`).
-2. Open a background Autopilot tab and wait for load:
+2. Open a background FSD tab (protected from accidental user input) and wait for load:
    ```bash
-   TAB=$(scope-ctx open http://localhost:5173 | head -1)
+   TAB=$(scope-ctx open http://localhost:5173 --fsd | head -1)
    scope-ctx wait "$TAB" 1200
    ```
 3. Inspect interactive elements, exercise flows, and verify zero runtime errors:
@@ -55,7 +64,7 @@ TAB=$(scope-ctx open http://localhost:5173 --side --viewport mobile | head -1)
 scope-ctx viewport "$TAB" ipad --landscape   # or iphone | iphone-se | pixel | 390x844 | desktop
 scope-ctx dock --side left --width 480       # just move the window, no new tab
 ```
-`viewport` needs an `autopilot` tab (`409` on `manual`); `dock --viewport` applies to the window's current tab.
+`viewport` needs an `autopilot` or `fsd` tab (`409` on `manual`); `dock --viewport` applies to the window's current tab.
 
 ### B. UI Pin Review (`⌥⇧I`)
 When the user pins elements or regions on a page:
@@ -79,8 +88,8 @@ When `curl` or headless fetch hits login, 2FA, anti-bot/CAPTCHA, or heavy client
 ## 4. Command Quick Reference
 
 - **Inspect**: `health`, `tabs`, `active`, `read <tab>`, `errors [tab]`, `snapshot <tab>`, `shot [out.png] [--tab <tab>]`
-- **Tabs**: `open [url] [--foreground] [--side] [--new-window] [--viewport V] [--landscape]`, `viewport <tab> V [--landscape] [--no-resize]`, `release <tab>`, `close <tab>`
+- **Tabs**: `open [url] [--foreground] [--side] [--new-window] [--fsd] [--viewport V] [--landscape]`, `viewport <tab> V [--landscape] [--no-resize]`, `release <tab>`, `close <tab>`
 - **Window**: `dock [--side auto|right|left] [--width N] [--viewport V] [--landscape] [--new-window] [--activate]`
-- **Act** (Autopilot only): `nav <tab> <url>`, `reload <tab>`, `back <tab>`, `forward <tab>`, `click <tab> @eN`, `type <tab> @eN <text> [--clear] [--submit]`, `press <tab> <key>`, `scroll <tab> [--dx N] [--dy N] [--ref @eN]`, `wait <tab> <ms>`
+- **Act** (`autopilot` / `fsd` tabs only): `nav <tab> <url>`, `reload <tab>`, `back <tab>`, `forward <tab>`, `click <tab> @eN`, `type <tab> @eN <text> [--clear] [--submit]`, `press <tab> <key>`, `scroll <tab> [--dx N] [--dy N] [--ref @eN]`, `wait <tab> <ms>`
 - **Pins**: `pins [--all] [--url URL]`, `pin-done <id> [note]`, `pin-wontfix <id> [note]`, `pin-shot <id> [out.png]`
 - Add `--json` to any command for raw JSON output.

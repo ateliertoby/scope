@@ -5,10 +5,16 @@ import Observation
 /// 誰在駕駛這個分頁（M5 M1）。
 ///
 /// - `manual`：人類駕駛。Agent 只可以讀，任何寫操作一律 `409`。
-/// - `autopilot`：Agent 駕駛。人類一碰內容區或按 `Esc` 即刻切回 `manual`。
+/// - `autopilot`：Co-Pilot，Agent 駕駛。人類一碰內容區或按 `Esc` 即刻切回 `manual`。
+/// - `fsd`：Full Self-Driving，Agent 跑自動測試／多步驟流程。人類在內容區的誤觸會被吃掉；
+///   要連按兩下 `Esc` 或工具列按鈕才接管。**只限** Agent 開的分頁（`TabOrigin.allows`）。
 public enum TabControl: String, Sendable, Codable, Equatable {
     case manual
     case autopilot
+    case fsd
+
+    /// Agent 正在駕駛（Co-Pilot 或 FSD）。
+    public var isAgentControlled: Bool { self != .manual }
 }
 
 /// 分頁由誰開的（M5 M1）。**建立後不變**：人類 Takeover 只改 `control`，
@@ -16,6 +22,11 @@ public enum TabControl: String, Sendable, Codable, Equatable {
 public enum TabOrigin: String, Sendable, Codable, Equatable {
     case user
     case agent
+
+    /// 人類開的分頁不可以進入 `fsd`：那會令人類在自己的分頁上失去「一碰就接管」。
+    public func allows(_ control: TabControl) -> Bool {
+        control != .fsd || self == .agent
+    }
 }
 
 @Observable
@@ -28,7 +39,7 @@ public final class TabModel: Identifiable {
     public var isLoading: Bool
 
     /// 駕駛權。只應經 `TabStore.setControl` 改（它負責通知分頁列與工具列重畫）。
-    public var control: TabControl
+    public internal(set) var control: TabControl
 
     /// 開啟來源。
     public let origin: TabOrigin
@@ -75,7 +86,7 @@ public final class TabModel: Identifiable {
         self.title = title.isEmpty ? Self.defaultTitle(for: url) : title
         self.isLoading = isLoading
         self.hibernated = hibernated
-        self.control = control
+        self.control = origin.allows(control) ? control : .manual
         self.origin = origin
         self.viewport = viewport
         self.surface = surface

@@ -12,20 +12,23 @@
                                                --tab 只對前景分頁有效，否則 409）
   scope-ctx snapshot <tab> [--json]            互動元素快照（@e1、@e2……）
 
-  Autopilot 分頁
+  Agent 分頁（Scope 未開的話，open／dock 會在背景自動冷啟動它）
+  兩種駕駛模式：Co-Pilot（autopilot，預設）—— 人類一碰頁面或按 Esc 即接管；
+                FSD（--fsd）—— 人類的誤觸會被吃掉，連按兩下 Esc／工具列按鈕才接管。
   scope-ctx open [url] [--foreground] [--json] 開 Agent 分頁（預設背景、about:blank）
                  [--viewport V] [--landscape]  V = mobile|iphone|iphone-se|pixel|ipad|WxH|desktop
                  [--side] [--new-window]       停靠在終端機旁邊（--new-window 用獨立視窗）再開；
                                                不搶鍵盤，加 --foreground 才切去 Scope
+                 [--fsd]                       用 FSD 模式開（自動測試／多步驟流程）
   scope-ctx viewport <tab> <V> [--landscape] [--no-resize]  切換手機／桌面視口
-  scope-ctx close <tab> [--json]               關 Agent 自己開的 Autopilot 分頁
+  scope-ctx close <tab> [--json]               關 Agent 自己開、仍在駕駛的分頁
   scope-ctx release <tab> [--json]             把控制權交還給人
 
   視窗
   scope-ctx dock [--side auto|right|left] [--width N] [--viewport V] [--landscape]
                  [--new-window] [--activate]   把 Scope 停靠在目前的終端機／IDE 旁邊
 
-  動作（POST /tabs/<tab>/act，只對 Autopilot 分頁生效；都可加 --json）
+  動作（POST /tabs/<tab>/act，只對 [autopilot]／[fsd] 分頁生效；都可加 --json）
   scope-ctx nav <tab> <url>                    導航（只收 http/https）
   scope-ctx reload|back|forward <tab>
   scope-ctx click <tab> <@eN>
@@ -204,8 +207,8 @@ def element_ref(raw):
 
 def tab_tags(tab):
     tags = []
-    if tab.get("control") == "autopilot":
-        tags.append("[autopilot]")
+    if tab.get("control") in ("autopilot", "fsd"):
+        tags.append(f"[{tab['control']}]")
     elif tab.get("origin") == "agent":
         tags.append("[agent]")
     if tab.get("viewportPreset", "desktop") != "desktop":
@@ -492,7 +495,8 @@ def cmd_open(args):
             raise CtxError("--side/--new-window need a URL (use `scope-ctx dock` to dock without one)")
         ensure_running(activate=args.foreground)
         data = request_dock(url=args.url, viewport=args.viewport, landscape=args.landscape,
-                            new_window=args.new_window, activate=args.foreground)
+                            new_window=args.new_window, activate=args.foreground,
+                            control="fsd" if args.fsd else None)
         if args.json:
             return dump(data)
         print(one_line(data.get("tab_id", "?"), 40))
@@ -505,6 +509,8 @@ def cmd_open(args):
         body["landscape"] = args.landscape
     if args.url:
         body["url"] = args.url
+    if args.fsd:
+        body["control"] = "fsd"
     tab = request("/tabs", method="POST", body=body)
     if args.json:
         return dump(tab)
@@ -646,8 +652,31 @@ def cmd_pin_shot(args):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="scope-ctx",
-                                     description="Read and drive live browsing context in Scope.")
+    auto_launch = ("If Scope is not running, it is cold-started in the background first\n"
+                   "(SCOPE_APP_PATH picks the app; SCOPE_NO_AUTO_LAUNCH=1 disables this).")
+    modes = """driving modes:
+  autopilot (default)  Co-Pilot: any click, scroll or keystroke in the page, or a
+                       single Esc, immediately hands control back to the user
+  fsd (open --fsd)     Full Self-Driving: accidental user input in the page is
+                       swallowed; the user takes over with Esc twice within 1s or
+                       two clicks on the toolbar button within 1.5s
+"""
+    parser = argparse.ArgumentParser(
+        prog="scope-ctx", formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Read and drive live browsing context in Scope.",
+        epilog=modes + """
+common usage:
+  scope-ctx open URL                       background autopilot tab
+  scope-ctx open URL --fsd                 tab protected from accidental user input (E2E runs)
+  scope-ctx open URL --side                dock Scope beside this terminal and open there
+  scope-ctx open URL --side --new-window   same, in a separate window
+  scope-ctx open URL --viewport mobile     emulate a device (add --landscape to rotate)
+  scope-ctx dock [--side left]             only dock the window, no new tab
+  scope-ctx viewport TAB ipad              change an agent-driven tab's viewport
+
+auto cold-start (open and dock):
+""" + "".join(f"  {line}\n" for line in auto_launch.splitlines())
+        + "\nRun `scope-ctx COMMAND --help` for a command's options.")
     sub = parser.add_subparsers(dest="command", required=True)
 
     viewport_help = "mobile, iphone, iphone-se, pixel, ipad, WxH or desktop"
@@ -690,18 +719,28 @@ def main(argv=None):
     p.add_argument("--json", action="store_true", help="raw JSON")
     p.set_defaults(func=cmd_snapshot)
 
-    p = sub.add_parser("open", help="open an autopilot tab (background by default)")
+    p = sub.add_parser("open", help="open an agent-driven tab (background by default; --fsd, --side, "
+                                    "--new-window, --viewport); auto-launches Scope",
+                       formatter_class=argparse.RawDescriptionHelpFormatter,
+                       description="Open an agent-driven tab (background by default) and print its id.\n\n"
+                                   + auto_launch,
+                       epilog=modes)
     p.add_argument("url", nargs="?", help="http(s) URL (default about:blank)")
     p.add_argument("--foreground", action="store_true",
                    help="switch to the new tab (with --side/--new-window: also focus Scope)")
-    p.add_argument("--side", action="store_true", help="dock Scope beside this terminal first")
-    p.add_argument("--new-window", action="store_true", help="use a separate docked window")
+    p.add_argument("--side", action="store_true", help="dock Scope beside this terminal first (needs a URL)")
+    p.add_argument("--new-window", action="store_true", help="use a separate docked window (needs a URL)")
+    p.add_argument("--fsd", action="store_true",
+                   help="Full Self-Driving: accidental user input can't disturb the page or abort the run")
     viewport_options(p)
     p.add_argument("--json", action="store_true", help="raw JSON")
     p.set_defaults(func=cmd_open)
 
-    p = sub.add_parser("dock", help="dock Scope beside this terminal")
-    p.add_argument("--side", choices=["auto", "right", "left"], default="auto")
+    p = sub.add_parser("dock", help="dock Scope beside this terminal; auto-launches Scope",
+                       formatter_class=argparse.RawDescriptionHelpFormatter,
+                       description="Dock the Scope window beside this terminal or IDE.\n\n" + auto_launch)
+    p.add_argument("--side", choices=["auto", "right", "left"], default="auto",
+                   help="which side of the terminal (default auto)")
     p.add_argument("--width", type=int, help="window width in points (360-2560)")
     viewport_options(p)
     p.add_argument("--new-window", action="store_true", help="use a separate window")
@@ -709,7 +748,7 @@ def main(argv=None):
     p.add_argument("--json", action="store_true", help="raw JSON")
     p.set_defaults(func=cmd_dock)
 
-    p = sub.add_parser("viewport", help="set an autopilot tab's mobile/desktop viewport")
+    p = sub.add_parser("viewport", help="set an agent-driven tab's mobile/desktop viewport")
     p.add_argument("tab", help="tab id (UUID)")
     p.add_argument("viewport", help=viewport_help)
     p.add_argument("--landscape", action="store_true", help="rotate the viewport")
@@ -717,7 +756,7 @@ def main(argv=None):
     p.add_argument("--json", action="store_true", help="raw JSON")
     p.set_defaults(func=cmd_viewport)
 
-    for name, func, help_text in (("close", cmd_close, "close an agent-opened autopilot tab"),
+    for name, func, help_text in (("close", cmd_close, "close a tab you opened and still drive"),
                                   ("release", cmd_release, "hand a tab back to manual control")):
         p = sub.add_parser(name, help=help_text)
         p.add_argument("tab", help="tab id (UUID)")
@@ -731,9 +770,9 @@ def main(argv=None):
         p.set_defaults(func=func)
         return p
 
-    p = act_parser("nav", cmd_nav, "navigate an autopilot tab")
+    p = act_parser("nav", cmd_nav, "navigate an agent-driven tab")
     p.add_argument("url", help="http(s) URL")
-    act_parser("reload", cmd_simple_act, "reload an autopilot tab")
+    act_parser("reload", cmd_simple_act, "reload an agent-driven tab")
     act_parser("back", cmd_simple_act, "go back")
     act_parser("forward", cmd_simple_act, "go forward")
     p = act_parser("click", cmd_click, "click an element")

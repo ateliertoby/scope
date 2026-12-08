@@ -55,7 +55,7 @@ final class TabStripView: NSView {
     private var pills: [UUID: NSView] = [:]
     private var labels: [UUID: NSTextField] = [:]
     private var closers: [UUID: NSButton] = [:]
-    /// M5 M1：Autopilot 分頁標題前的 accent 小圓點。
+    /// Agent 駕駛中的分頁標題前的小圓點（Co-Pilot：accent；FSD：紫色）。
     private var autopilotDots: [UUID: NSView] = [:]
     private var computedFrames: [UUID: NSRect] = [:]
 
@@ -89,7 +89,32 @@ final class TabStripView: NSView {
         static let autopilotBorderWidth: CGFloat = 1
     }
 
-    static let autopilotToolTipSuffix = "（Agent 駕駛中）"
+    static let autopilotToolTipSuffix = " — Agent 駕駛中（點擊內容或按 Esc 接管）"
+    static let fsdToolTipSuffix = " — FSD 全自動中（連按兩下 Esc 接管）"
+
+    static func toolTip(title: String, control: TabControl) -> String {
+        switch control {
+        case .manual: return title
+        case .autopilot: return title + autopilotToolTipSuffix
+        case .fsd: return title + fsdToolTipSuffix
+        }
+    }
+
+    /// 圓點與邊框的顏色；`nil` = 人類駕駛，不顯示。
+    static func indicatorColor(for control: TabControl) -> NSColor? {
+        switch control {
+        case .manual: return nil
+        case .autopilot: return .controlAccentColor
+        case .fsd: return .systemPurple
+        }
+    }
+
+    /// 測試用：一個分頁現在的圓點、邊框與提示。
+    func debugIndicator(for id: UUID) -> (dot: CGColor?, border: CGColor?, borderWidth: CGFloat, toolTip: String?) {
+        let dot = autopilotDots[id].flatMap { $0.isHidden ? nil : $0.layer?.backgroundColor }
+        let pill = pills[id]
+        return (dot, pill?.layer?.borderColor, pill?.layer?.borderWidth ?? 0, pill?.toolTip)
+    }
 
     init() {
         super.init(frame: .zero)
@@ -159,9 +184,8 @@ final class TabStripView: NSView {
             }
             labels[tab.id]?.stringValue = tab.title
             labels[tab.id]?.font = .systemFont(ofSize: 12, weight: tab.id == activeID ? .medium : .regular)
-            let isAutopilot = tab.control == .autopilot
-            pills[tab.id]?.toolTip = isAutopilot ? tab.title + Self.autopilotToolTipSuffix : tab.title
-            autopilotDots[tab.id]?.isHidden = !isAutopilot
+            pills[tab.id]?.toolTip = Self.toolTip(title: tab.title, control: tab.control)
+            autopilotDots[tab.id]?.isHidden = !tab.control.isAgentControlled
         }
         self.tabs = tabs
 
@@ -213,13 +237,11 @@ final class TabStripView: NSView {
         // layer 顏色是 `CGColor`，不跟外觀自動更新：要在目前外觀下解析一次，
         // 而 `viewDidChangeEffectiveAppearance` 會再叫這裡。
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            let accent = NSColor.controlAccentColor
             for tab in tabs {
-                let isAutopilot = tab.control == .autopilot
-                pills[tab.id]?.layer?.borderWidth = isAutopilot ? Metrics.autopilotBorderWidth : 0
-                pills[tab.id]?.layer?.borderColor = isAutopilot
-                    ? accent.withAlphaComponent(0.65).cgColor : nil
-                autopilotDots[tab.id]?.layer?.backgroundColor = accent.cgColor
+                let color = Self.indicatorColor(for: tab.control)
+                pills[tab.id]?.layer?.borderWidth = color != nil ? Metrics.autopilotBorderWidth : 0
+                pills[tab.id]?.layer?.borderColor = color?.withAlphaComponent(0.65).cgColor
+                autopilotDots[tab.id]?.layer?.backgroundColor = color?.cgColor
             }
         }
         for tab in tabs {
@@ -259,9 +281,8 @@ final class TabStripView: NSView {
             computedFrames[tab.id] = frame
             pills[tab.id]?.frame = frame
 
-            // Autopilot：標題讓出圓點的位置，不會疊在一起。
-            let isAutopilot = tab.control == .autopilot
-            let dotShift = isAutopilot ? Metrics.autopilotDotSize + Metrics.autopilotDotGap : 0
+            // Agent 駕駛中：標題讓出圓點的位置，不會疊在一起。
+            let dotShift = tab.control.isAgentControlled ? Metrics.autopilotDotSize + Metrics.autopilotDotGap : 0
             autopilotDots[tab.id]?.frame = NSRect(
                 x: Metrics.labelInset,
                 y: ((pillHeight - Metrics.autopilotDotSize) / 2).rounded(),

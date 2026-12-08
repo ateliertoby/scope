@@ -530,7 +530,7 @@ struct AutopilotTests {
         func decide(_ type: NSEvent.EventType, key: UInt16 = 0, mods: NSEvent.ModifierFlags = [],
                     autopilot: Bool = true, click: Bool = false, focus: Bool = false)
             -> AutopilotTakeover.Decision {
-            AutopilotTakeover.decide(type: type, keyCode: key, modifiers: mods, isAutopilot: autopilot,
+            AutopilotTakeover.decide(type: type, keyCode: key, modifiers: mods, control: autopilot ? .autopilot : .manual,
                                      clickInContent: click, focusInContent: focus)
         }
         // Esc：不論焦點在哪都是緊急煞車。
@@ -594,7 +594,7 @@ struct AutopilotTests {
         #expect(toolbar.debugAutopilotButtonState.toolTip == "交給 Agent 駕駛（Handover）")
 
         toolbar.update(canGoBack: false, canGoForward: false, isLoading: false,
-                       isPinModeActive: false, isObservationVisible: false, isAutopilot: true)
+                       isPinModeActive: false, isObservationVisible: false, control: .autopilot)
         #expect(toolbar.debugAutopilotButtonState.isActive == true)
         #expect(toolbar.debugAutopilotButtonState.toolTip == "Agent 駕駛中 — 點擊或按 Esc 接管（Takeover）")
 
@@ -610,13 +610,13 @@ struct AutopilotTests {
     func reviewHardening() throws {
         // 1. 中鍵與滾輪在內容區觸發 Takeover，非內容區忽略。
         #expect(AutopilotTakeover.decide(type: .otherMouseDown, keyCode: 0, modifiers: [],
-                                         isAutopilot: true, clickInContent: true, focusInContent: false)
+                                         control: .autopilot, clickInContent: true, focusInContent: false)
             == .takeover(consume: false))
         #expect(AutopilotTakeover.decide(type: .scrollWheel, keyCode: 0, modifiers: [],
-                                         isAutopilot: true, clickInContent: true, focusInContent: false)
+                                         control: .autopilot, clickInContent: true, focusInContent: false)
             == .takeover(consume: false))
         #expect(AutopilotTakeover.decide(type: .scrollWheel, keyCode: 0, modifiers: [],
-                                         isAutopilot: true, clickInContent: false, focusInContent: false)
+                                         control: .autopilot, clickInContent: false, focusInContent: false)
             == .ignore)
 
         // 2. POST /tabs 明確傳 null 必須回 400（不靜默回退預設值）。
