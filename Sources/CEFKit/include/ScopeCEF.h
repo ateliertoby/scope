@@ -378,6 +378,22 @@ typedef NS_ENUM(NSInteger, ScopeConsoleLevel) {
 @property (nonatomic, copy, nullable) void (^consoleMessageHandler)
     (NSInteger level, NSString *message, NSString *source, NSInteger line);
 
+#pragma mark CDP（M7 M1）
+
+/// 背景 CDP 事件（`CefDevToolsMessageObserver`，不開 DevTools 視窗）。
+///
+/// 只轉發 `Runtime.exceptionThrown`、`Runtime.consoleAPICalled`、`Network.requestWillBeSent`、
+/// `Network.responseReceived`、`Network.loadingFinished`、`Network.loadingFailed`；
+/// `params` 是 CDP 的 UTF-8 JSON 原始 bytes（解析在 Swift 那一層）。在 UI 執行緒（＝主執行緒）呼叫。
+@property (nonatomic, copy, nullable) void (^devToolsEventHandler)(NSString *method, NSData *params);
+
+/// 執行一個 CDP 方法（`ExecuteDevToolsMethod`）。成功回 `result` 的 JSON 字串；
+/// 失敗、逾時、browser 關閉一律回 nil。`completion` 一定在主執行緒被呼叫一次。
+- (void)executeDevToolsMethod:(NSString *)method
+                   paramsJSON:(nullable NSString *)paramsJSON
+                      timeout:(NSTimeInterval)timeout
+                   completion:(void (^)(NSString * _Nullable resultJSON))completion;
+
 #pragma mark 批註模式（M4 M3）
 
 /// 注入的批註 overlay 用 `console.log('SCOPE:PIN:<json>')` 送出的 payload（`PIN:` 之後的部分）。

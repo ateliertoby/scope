@@ -143,6 +143,25 @@ final class FakeSurface: NSView, ContentSurface {
         return true
     }
 
+    // MARK: - CDP（M7 M1）
+
+    var onDevToolsEvent: (@MainActor (String, Data) -> Void)?
+
+    /// 回答 CDP 方法：`(method, paramsJSON) -> resultJSON`。`nil`（預設）= 一律失敗。
+    var devToolsHandler: ((String, String?) -> String?)?
+    private(set) var devToolsCalls: [(method: String, params: String?)] = []
+
+    func executeDevToolsMethod(_ method: String, paramsJSON: String?, timeout: TimeInterval,
+                               completion: @escaping @MainActor (String?) -> Void) {
+        devToolsCalls.append((method, paramsJSON))
+        completion(devToolsHandler?(method, paramsJSON))
+    }
+
+    /// 測試用：假裝引擎送來一個 CDP 事件。
+    func emitDevTools(_ method: String, _ params: [String: Any]) {
+        onDevToolsEvent?(method, try! JSONSerialization.data(withJSONObject: params))
+    }
+
     // MARK: - 視口（M6）
 
     /// 依序收到的視口設定（`nil` = 清除）。

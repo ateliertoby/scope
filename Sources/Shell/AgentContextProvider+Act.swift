@@ -32,14 +32,20 @@ extension AgentContextProvider {
     }
 
     /// 執行一個結構化動作。`completion` 一定會被呼叫一次。
+    ///
+    /// M7 M1：成功時附上動作期間新冒出來的錯誤（`newErrors`）。會引發頁面活動的動作
+    /// 先等 `actErrorSettleDelay`（點擊之後的 fetch 失敗、handler 拋錯通常在這個時間內出現）。
     func act(id: UUID, action: BridgeActRequest,
-             completion: @escaping @MainActor (Result<BridgeActResult, TabControlError>) -> Void) {
+             completion done: @escaping @MainActor (Result<BridgeActResult, TabControlError>) -> Void) {
         let tab: TabModel
         switch drivableTab(id) {
         case .success(let value): tab = value
-        case .failure(let error): return completion(.failure(error))
+        case .failure(let error): return done(.failure(error))
         }
         let surface = tab.surface
+        let completion = attachingNewErrors(
+            id: id, cursors: devTools.currentCursors(for: id),
+            settle: action.triggersPageActivity ? actErrorSettleDelay : 0, done)
 
         func succeed() {
             completion(.success(BridgeActResult(tabID: id, action: action.name, url: tab.url.absoluteString)))
@@ -136,6 +142,27 @@ extension AgentContextProvider {
     }
 
     // MARK: - 內部
+
+    /// 包一層 completion：成功時（settle 之後）附上游標之後的新錯誤。失敗原樣立刻回。
+    /// 分頁在 settle 期間被關掉：`deltaErrors` 回 nil，動作本身仍然算成功。
+    private func attachingNewErrors(
+        id: UUID, cursors: (consoleSeq: UInt64, networkSeq: UInt64), settle: TimeInterval,
+        _ done: @escaping @MainActor (Result<BridgeActResult, TabControlError>) -> Void
+    ) -> @MainActor (Result<BridgeActResult, TabControlError>) -> Void {
+        { @MainActor [weak self] result in
+            guard case .success(let payload) = result else { return done(result) }
+            let deliver = { @MainActor in
+                var payload = payload
+                payload.newErrors = self?.devTools.deltaErrors(for: id, sinceConsoleSeq: cursors.consoleSeq,
+                                                               sinceNetworkSeq: cursors.networkSeq)
+                done(.success(payload))
+            }
+            guard settle > 0 else { return deliver() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + settle) {
+                MainActor.assumeIsolated { deliver() }
+            }
+        }
+    }
 
     /// 動作的前置條件：分頁在（404）、由 Agent 駕駛（409）、有引擎（409）。
     private func drivableTab(_ id: UUID) -> Result<TabModel, TabControlError> {

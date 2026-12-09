@@ -318,6 +318,7 @@ struct FSDModeTests {
         let store = makeStore()
         let provider = AgentContextProvider(store: store, scrolls: ScrollRegistry(), observation: { nil },
                                             window: { nil }, content: { nil })
+        provider.actErrorSettleDelay = 0  // M7：act 同步完成（newErrors 的 settle 另有測試）
         let config = BridgeConfig(enabled: false, port: 0, tokenPath: URL(fileURLWithPath: "/dev/null"),
                                   disabledReason: "test")
         let server = AgentBridgeServer(config: config) { provider }

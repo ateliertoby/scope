@@ -8,6 +8,7 @@ import Network
 /// `POST /tabs`、`POST /tabs/:id/release`、`DELETE /tabs/:id`（只碰 Autopilot 分頁），
 /// M5 M2 的 `POST /tabs/:id/act`（結構化動作，只對 Autopilot 分頁生效），以及 M6 M2 的
 /// `POST /tabs/:id/viewport`（同樣只對 Autopilot 分頁）與 `POST /window/dock`（搬視窗）。
+/// M7 M1 的 `console`／`network`／`network/:reqId/body` 全部唯讀。
 ///
 /// 這一層**只搬 bytes**：解析、驗證、回應格式全部在 `Browser/BridgeHTTP.swift`
 /// （可以不開 socket 就測）。這裡做的是 socket 生命週期、逾時、併發上限，
@@ -27,7 +28,7 @@ final class AgentBridgeServer {
     /// M5 M2：`act` 的 `wait` 最長 5 秒、`type` 最多兩趟 JS，10 秒確保不會跟 socket 逾時賽跑。
     static let connectionTimeout: TimeInterval = 10
 
-    static let version = "m6-m2"
+    static let version = "m7-m1"
 
     let config: BridgeConfig
     private let provider: () -> AgentContextProvider?
@@ -388,6 +389,41 @@ final class AgentBridgeServer {
                 completion(.json(body: info))
             case .failure(let error):
                 completion(.error(status: error.status, message: error.message))
+            }
+        case .activeConsole, .tabConsole:
+            let query: BridgeConsoleQuery
+            do {
+                query = try BridgeConsoleQuery.parse(request.queryItems)
+            } catch BridgeBodyError.malformed(let message) {
+                return completion(.error(status: 400, message: message))
+            } catch {
+                return completion(.error(status: 400, message: "invalid query"))
+            }
+            guard let payload = provider.consolePayload(tabID: route.tabID, query: query) else {
+                return completion(route.tabID == nil ? .error(status: 503, message: "no active tab")
+                                                     : .error(status: 404, message: "no such tab"))
+            }
+            completion(.json(body: payload))
+        case .activeNetwork, .tabNetwork:
+            let query: BridgeNetworkQuery
+            do {
+                query = try BridgeNetworkQuery.parse(request.queryItems)
+            } catch BridgeBodyError.malformed(let message) {
+                return completion(.error(status: 400, message: message))
+            } catch {
+                return completion(.error(status: 400, message: "invalid query"))
+            }
+            guard let payload = provider.networkPayload(tabID: route.tabID, query: query) else {
+                return completion(route.tabID == nil ? .error(status: 503, message: "no active tab")
+                                                     : .error(status: 404, message: "no such tab"))
+            }
+            completion(.json(body: payload))
+        case .tabNetworkBody(let id, let requestID):
+            provider.networkBody(tabID: id, requestID: requestID) { payload in
+                guard let payload else {
+                    return completion(.error(status: 404, message: "no such tab or request \(requestID)"))
+                }
+                completion(.json(body: payload))
             }
         case .tabSnapshot(let id):
             provider.tabSnapshot(id: id) { payload in

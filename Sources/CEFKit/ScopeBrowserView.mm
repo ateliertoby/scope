@@ -7,6 +7,7 @@
 #include "include/cef_browser.h"
 #include "include/cef_client.h"
 #include "include/cef_context_menu_handler.h"
+#include "include/cef_devtools_message_observer.h"
 #include "include/cef_display_handler.h"
 #include "include/cef_download_handler.h"
 #include "include/cef_find_handler.h"
@@ -14,7 +15,9 @@
 #include "include/cef_jsdialog_handler.h"
 #include "include/cef_life_span_handler.h"
 #include "include/cef_load_handler.h"
+#include "include/cef_parser.h"
 #include "include/cef_process_message.h"
+#include "include/cef_registration.h"
 #include "include/cef_request.h"
 #include "include/cef_request_handler.h"
 #include "include/cef_resource_request_handler.h"
@@ -164,6 +167,8 @@ void HandshakeLog(NSString *line) {
 - (void)scheduleViewTeardown;
 /// `console.log('SCOPE:<token>:<payload>')` 的回程。
 - (void)cefProbeResult:(NSString *)message;
+- (void)cefDevToolsMethodResult:(int)messageID resultJSON:(nullable NSString *)json;
+- (void)cefDevToolsAgentDetached;
 /// 頁面彈出 JS 對話盒（`OnJSDialog`）。由我們自己畫，理由見實作。
 - (void)cefShowJSDialogOfType:(NSInteger)type
                       message:(NSString *)message
@@ -885,6 +890,65 @@ class ScopeClient : public CefClient,
   IMPLEMENT_REFCOUNTING(ScopeClient);
 };
 
+// MARK: - CDP 觀察者（M7 M1）
+
+/// 背景收 CDP 事件與方法結果。不開 DevTools 視窗、不影響人類自己開的那一個。
+///
+/// 只持有 view 的 weak 引用（理由同 `ScopeClient`）。事件在這裡就先過濾：
+/// `Network.dataReceived` 之類的高頻事件不值得複製 bytes 再丟給 Swift 解析。
+class ScopeDevToolsObserver : public CefDevToolsMessageObserver {
+ public:
+  explicit ScopeDevToolsObserver(ScopeBrowserView *view) : view_(view) {}
+
+  void OnDevToolsMethodResult(CefRefPtr<CefBrowser> browser,
+                              int message_id,
+                              bool success,
+                              const void *result,
+                              size_t result_size) override {
+    CEF_REQUIRE_UI_THREAD();
+    NSString *json = nil;
+    if (success) {
+      json = result != nullptr
+                 ? [[NSString alloc] initWithBytes:result length:result_size encoding:NSUTF8StringEncoding]
+                 : @"{}";
+    }
+    [view_ cefDevToolsMethodResult:message_id resultJSON:json];
+  }
+
+  void OnDevToolsEvent(CefRefPtr<CefBrowser> browser,
+                       const CefString &method,
+                       const void *params,
+                       size_t params_size) override {
+    CEF_REQUIRE_UI_THREAD();
+    static const std::set<std::string> forwarded = {
+        "Runtime.exceptionThrown",   "Runtime.consoleAPICalled", "Network.requestWillBeSent",
+        "Network.responseReceived",  "Network.loadingFinished",  "Network.loadingFailed",
+    };
+    const std::string name = method.ToString();
+    if (forwarded.count(name) == 0) {
+      return;
+    }
+    ScopeBrowserView *view = view_;
+    void (^handler)(NSString *, NSData *) = view.devToolsEventHandler;
+    if (handler == nil) {
+      return;
+    }
+    NSData *data = params != nullptr ? [NSData dataWithBytes:params length:params_size] : [NSData data];
+    handler([NSString stringWithUTF8String:name.c_str()] ?: @"", data);
+  }
+
+  void OnDevToolsAgentDetached(CefRefPtr<CefBrowser> browser) override {
+    CEF_REQUIRE_UI_THREAD();
+    // 事件訂閱隨之取消；下一次導航開始時重新 enable。
+    [view_ cefDevToolsAgentDetached];
+  }
+
+ private:
+  __weak ScopeBrowserView *view_;
+
+  IMPLEMENT_REFCOUNTING(ScopeDevToolsObserver);
+};
+
 // MARK: - view 的實作
 
 /// 想要的視口模擬（不論 browser 建立了沒有）。
@@ -926,6 +990,12 @@ struct ScopeViewportEmulation {
   /// 視口模擬。browser 建立之前設定的，由 `OnAfterCreated` 補做。
   ScopeViewportEmulation _viewport;
 
+  /// M7 M1：CDP 觀察者的註冊（放手 = 取消註冊）與待答的方法呼叫（message id → 回呼）。
+  CefRefPtr<CefRegistration> _devToolsRegistration;
+  NSMutableDictionary<NSNumber *, void (^)(NSString *)> *_devToolsCallbacks;
+  /// agent 曾經 detach：事件訂閱已失效，要重新 enable。
+  BOOL _devToolsNeedsEnable;
+
   /// 診斷查詢的回程：`console.log('SCOPE:<token>:<payload>')`。
   NSInteger _probeToken;
   NSMutableDictionary<NSNumber *, void (^)(NSString *)> *_probeCallbacks;
@@ -953,6 +1023,7 @@ struct ScopeViewportEmulation {
     self.wantsLayer = YES;
     self.autoresizesSubviews = YES;
     _probeCallbacks = [NSMutableDictionary dictionary];
+    _devToolsCallbacks = [NSMutableDictionary dictionary];
     _jsDialogCount = 0;
   }
   return self;
@@ -1138,6 +1209,9 @@ struct ScopeViewportEmulation {
 
   [self adoptCefSubviews];
   [self notifyWasResized];
+
+  // M7 M1：要在任何導航之前，第一個請求與第一個錯誤才收得到。
+  [self startDevToolsObserver];
 
   // 要在任何導航之前：第一個請求就應該帶手機 UA。
   if (_viewport.active) {
@@ -1416,6 +1490,97 @@ struct ScopeViewportEmulation {
   browser->GetHost()->StopFinding(clearSelection ? true : false);
 }
 
+// MARK: - CDP（M7 M1）
+
+- (void)startDevToolsObserver {
+  CefRefPtr<CefBrowser> browser = [self browser];
+  CefRefPtr<CefBrowserHost> host = browser != nullptr ? browser->GetHost() : nullptr;
+  if (host == nullptr || _devToolsRegistration != nullptr) {
+    return;
+  }
+  _devToolsRegistration = host->AddDevToolsMessageObserver(new ScopeDevToolsObserver(self));
+  [self enableDevToolsDomains];
+}
+
+/// `Runtime.enable` + 帶固定緩衝上限的 `Network.enable`（body 只在這個上限內可取回，
+/// 不破壞 G5 的記憶體紀律）。
+- (void)enableDevToolsDomains {
+  CefRefPtr<CefBrowser> browser = [self browser];
+  CefRefPtr<CefBrowserHost> host = browser != nullptr ? browser->GetHost() : nullptr;
+  if (host == nullptr || _devToolsRegistration == nullptr) {
+    return;
+  }
+  _devToolsNeedsEnable = NO;
+  host->ExecuteDevToolsMethod(0, "Runtime.enable", nullptr);
+  CefRefPtr<CefDictionaryValue> network = CefDictionaryValue::Create();
+  network->SetInt("maxTotalBufferSize", 2097152);
+  network->SetInt("maxResourceBufferSize", 262144);
+  host->ExecuteDevToolsMethod(0, "Network.enable", network);
+}
+
+- (void)cefDevToolsAgentDetached {
+  _devToolsNeedsEnable = YES;
+  [self failPendingDevToolsCallbacks];
+}
+
+- (void)executeDevToolsMethod:(NSString *)method
+                   paramsJSON:(NSString *)paramsJSON
+                      timeout:(NSTimeInterval)timeout
+                   completion:(void (^)(NSString *))completion {
+  CefRefPtr<CefBrowser> browser = [self browser];
+  CefRefPtr<CefBrowserHost> host = browser != nullptr ? browser->GetHost() : nullptr;
+  if (host == nullptr || _closing || _devToolsRegistration == nullptr) {
+    completion(nil);
+    return;
+  }
+  CefRefPtr<CefDictionaryValue> params;
+  if (paramsJSON.length > 0) {
+    CefRefPtr<CefValue> value = CefParseJSON(CefString(paramsJSON.UTF8String ?: ""), JSON_PARSER_RFC);
+    if (value == nullptr || value->GetType() != VTYPE_DICTIONARY) {
+      completion(nil);
+      return;
+    }
+    params = value->GetDictionary();
+  }
+  const int messageID = host->ExecuteDevToolsMethod(0, CefString(method.UTF8String ?: ""), params);
+  if (messageID == 0) {
+    completion(nil);
+    return;
+  }
+  NSNumber *key = @(messageID);
+  _devToolsCallbacks[key] = [completion copy];
+
+  // 沒有回覆也要有回覆（agent detach 時結果不會送達）。
+  __weak ScopeBrowserView *weakSelf = self;
+  const NSTimeInterval wait = MAX(0.05, timeout);
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * NSEC_PER_SEC)),
+                 dispatch_get_main_queue(), ^{
+                   [weakSelf cefDevToolsMethodResult:messageID resultJSON:nil];
+                 });
+}
+
+/// 回呼只會被叫一次：結果、逾時、關閉三者誰先到誰算。
+- (void)cefDevToolsMethodResult:(int)messageID resultJSON:(NSString *)json {
+  NSNumber *key = @(messageID);
+  void (^callback)(NSString *) = _devToolsCallbacks[key];
+  if (callback == nil) {
+    return;
+  }
+  [_devToolsCallbacks removeObjectForKey:key];
+  callback(json);
+}
+
+- (void)failPendingDevToolsCallbacks {
+  if (_devToolsCallbacks.count == 0) {
+    return;
+  }
+  NSArray<void (^)(NSString *)> *pending = _devToolsCallbacks.allValues;
+  [_devToolsCallbacks removeAllObjects];
+  for (void (^callback)(NSString *) in pending) {
+    callback(nil);
+  }
+}
+
 // MARK: - Agent 原生輸入（M5 M2）
 
 - (BOOL)sendMouseClickAtX:(NSInteger)x y:(NSInteger)y clickCount:(NSInteger)clickCount {
@@ -1642,6 +1807,10 @@ struct ScopeViewportEmulation {
     _identifierOnCreate = 0;
   }
 
+  // M7 M1：取消 CDP 觀察者；還在等結果的呼叫一律回 nil（不會再有答案）。
+  _devToolsRegistration = nullptr;
+  [self failPendingDevToolsCallbacks];
+
   if (_client != nullptr) {
     _client->browser_ = nullptr;
   }
@@ -1657,6 +1826,9 @@ struct ScopeViewportEmulation {
 // MARK: - 事件轉發
 
 - (void)cefDidStartLoading {
+  if (_devToolsNeedsEnable) {
+    [self enableDevToolsDomains];
+  }
   [self.delegate scopeBrowserDidStartLoading:self];
 }
 

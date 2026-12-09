@@ -46,6 +46,8 @@ final class NavigationToolbarView: NSView, NSMenuDelegate {
     var onToggleViewport: (() -> Void)?
     var onSelectViewportPreset: ((ViewportProfile) -> Void)?
     var onToggleViewportLandscape: (() -> Void)?
+    /// M7 M1：錯誤徽章 → 這個分頁的原生 DevTools。
+    var onOpenDevTools: (() -> Void)?
 
     static let viewportToolTip = "切換手機視口（⌥⌘M）— 右鍵選擇機型"
     static let handoverToolTip = "交給 Agent 駕駛（Handover）"
@@ -74,6 +76,8 @@ final class NavigationToolbarView: NSView, NSMenuDelegate {
     private var showsFSDSymbol = false
     private let viewportButton = ToolbarIconButton(symbol: "iphone", label: "手機檢視",
                                                    toolTip: NavigationToolbarView.viewportToolTip)
+    /// M7 M1：`⚠ N`。沒有錯誤時隱藏而且不佔位置。
+    private let errorPill = ErrorPillButton()
     private let separator = NSView()
     private var viewport: ViewportProfile = .desktop
 
@@ -99,6 +103,10 @@ final class NavigationToolbarView: NSView, NSMenuDelegate {
             addSubview(button)
         }
         // 有 `menu` 的 view，右鍵由 AppKit 自動彈出；內容在打開之前才重建。
+        errorPill.target = self
+        errorPill.action = #selector(errorPillTapped)
+        errorPill.isHidden = true
+        addSubview(errorPill)
         let viewportMenu = NSMenu()
         viewportMenu.delegate = self
         viewportButton.menu = viewportMenu
@@ -116,7 +124,8 @@ final class NavigationToolbarView: NSView, NSMenuDelegate {
     /// 同步按鈕狀態。殼層每次分頁／載入／面板狀態變了就呼叫一次（冪等）。
     func update(canGoBack: Bool, canGoForward: Bool, isLoading: Bool,
                 isPinModeActive: Bool, isObservationVisible: Bool, control: TabControl = .manual,
-                fsdTakeoverArmed: Bool = false, viewport: ViewportProfile = .desktop) {
+                fsdTakeoverArmed: Bool = false, viewport: ViewportProfile = .desktop,
+                errorCount: Int = 0) {
         backButton.isEnabled = canGoBack
         forwardButton.isEnabled = canGoForward
         if isLoading != self.isLoading || reloadButton.image == nil {
@@ -133,6 +142,33 @@ final class NavigationToolbarView: NSView, NSMenuDelegate {
         viewportButton.toolTip = viewport.isDesktop
             ? Self.viewportToolTip
             : "手機視口：\(viewport.label) — 點擊切回桌面（⌥⌘M），右鍵選擇機型"
+        setErrorCount(errorCount)
+    }
+
+    /// 只更新錯誤徽章（CDP 事件很頻繁，不必每次都重刷整條工具列）。
+    func setErrorCount(_ count: Int) {
+        let label = count > 0 ? Self.errorPillLabel(count) : ""
+        let hidden = count <= 0
+        guard hidden != errorPill.isHidden || label != errorPill.label else { return }
+        errorPill.isHidden = hidden
+        errorPill.label = label
+        errorPill.toolTip = hidden ? nil : "頁面有 \(count) 個錯誤 — 點擊打開 DevTools（⌥⌘I）"
+        needsLayout = true
+    }
+
+    /// `2`、`99`、`99+`。
+    static func errorPillLabel(_ count: Int) -> String {
+        count > 99 ? "99+" : String(count)
+    }
+
+    /// 診斷／測試用：錯誤徽章現在的狀態。
+    var debugErrorPillState: (isHidden: Bool, label: String, toolTip: String?, width: CGFloat) {
+        (errorPill.isHidden, errorPill.label, errorPill.toolTip, errorPill.frame.width)
+    }
+
+    /// 測試用：按一下錯誤徽章（走真的 target／action）。
+    func debugClickErrorPill() {
+        errorPill.sendAction(errorPill.action, to: errorPill.target)
     }
 
     private func updateControlButton(_ control: TabControl, fsdTakeoverArmed: Bool) {
@@ -221,6 +257,12 @@ final class NavigationToolbarView: NSView, NSMenuDelegate {
             button.frame = NSRect(x: right, y: buttonY, width: size.width, height: size.height)
             right -= metrics.buttonGap
         }
+        if !errorPill.isHidden {
+            let width = errorPill.intrinsicContentSize.width
+            right -= width
+            errorPill.frame = NSRect(x: right, y: buttonY, width: width, height: size.height)
+            right -= metrics.buttonGap
+        }
         let omniboxMaxX = right + metrics.buttonGap - metrics.omniboxGap
 
         omnibox.frame = NSRect(
@@ -252,6 +294,58 @@ final class NavigationToolbarView: NSView, NSMenuDelegate {
     @objc private func usageTapped() { onToggleObservationPanel?() }
     @objc private func controlTapped() { onToggleAutopilot?() }
     @objc private func viewportTapped() { onToggleViewport?() }
+    @objc private func errorPillTapped() { onOpenDevTools?() }
+}
+
+/// 工具列的錯誤徽章：紅色三角形 + 數字，淡紅底的膠囊。
+@MainActor
+private final class ErrorPillButton: NSButton {
+
+    var label = "" {
+        didSet {
+            guard label != oldValue else { return }
+            attributedTitle = NSAttributedString(string: label, attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold),
+                .foregroundColor: NSColor.systemRed,
+            ])
+            setAccessibilityLabel("頁面錯誤 \(label)")
+            invalidateIntrinsicContentSize()
+        }
+    }
+
+    init() {
+        super.init(frame: .zero)
+        isBordered = false
+        bezelStyle = .inline
+        imagePosition = .imageLeading
+        imageHugsTitle = true
+        image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "錯誤")?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold))
+        contentTintColor = .systemRed
+        wantsLayer = true
+        layer?.cornerRadius = 6
+        updateColors()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) 未實作")
+    }
+
+    override var intrinsicContentSize: NSSize {
+        let base = super.intrinsicContentSize
+        return NSSize(width: ceil(base.width) + 10, height: base.height)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateColors()
+    }
+
+    private func updateColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.12).cgColor
+        }
+    }
 }
 
 /// 工具列的圖示按鈕：無邊框，滑過時有淡底色，`isActive` 時用 `activeTintColor`。

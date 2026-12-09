@@ -494,13 +494,22 @@ public enum BridgeRoute: Sendable, Equatable {
     case viewportTab(UUID)
     /// M6 M2：`POST /window/dock`
     case dockWindow
+    /// M7 M1：`GET /active/console`、`GET /tabs/:id/console`（`?level=error|warn|all&limit=N`）
+    case activeConsole
+    case tabConsole(UUID)
+    /// M7 M1：`GET /active/network`、`GET /tabs/:id/network`（`?failed=1&filter=<substr>&limit=N`）
+    case activeNetwork
+    case tabNetwork(UUID)
+    /// M7 M1：`GET /tabs/:id/network/:reqId/body`（reqId 是 `r1` 這種短 ID）
+    case tabNetworkBody(UUID, String)
     case notFound
 
     /// 這條路由指名的分頁（沒有就 nil）。
     public var tabID: UUID? {
         switch self {
         case .tabContext(let id), .tabErrors(let id), .tabScreenshot(let id), .deleteTab(let id),
-             .releaseTab(let id), .tabSnapshot(let id), .actTab(let id), .viewportTab(let id):
+             .releaseTab(let id), .tabSnapshot(let id), .actTab(let id), .viewportTab(let id),
+             .tabConsole(let id), .tabNetwork(let id), .tabNetworkBody(let id, _):
             return id
         default:
             return nil
@@ -561,6 +570,8 @@ public enum BridgeRoute: Sendable, Equatable {
         case "/active": self = .active
         case "/active/errors": self = .activeErrors
         case "/active/screenshot": self = .activeScreenshot
+        case "/active/console": self = .activeConsole
+        case "/active/network": self = .activeNetwork
         case "/pins": self = .pins
         default:
             if parts.count == 3, parts[0] == "pins", parts[2] == "shot", PinStore.isValidID(String(parts[1])) {
@@ -573,6 +584,13 @@ public enum BridgeRoute: Sendable, Equatable {
                 self = .tabScreenshot(id)
             } else if let id = tabID(count: 3, suffix: "snapshot") {
                 self = .tabSnapshot(id)
+            } else if let id = tabID(count: 3, suffix: "console") {
+                self = .tabConsole(id)
+            } else if let id = tabID(count: 3, suffix: "network") {
+                self = .tabNetwork(id)
+            } else if let id = tabID(count: 5, suffix: "body"), parts[2] == "network",
+                      DevToolsNetworkEntry.isValidID(String(parts[3])) {
+                self = .tabNetworkBody(id, String(parts[3]))
             } else {
                 self = .notFound
             }
@@ -1008,6 +1026,14 @@ public enum BridgeActRequest: Sendable, Equatable {
         }
     }
 
+    /// M7 M1：會引發頁面活動（腳本、請求）的動作，結果要等一下才收集 `newErrors`。
+    public var triggersPageActivity: Bool {
+        switch self {
+        case .click, .type, .press, .navigate, .reload, .back, .forward: return true
+        case .scroll, .wait: return false
+        }
+    }
+
     public static func parse(_ body: Data) throws -> BridgeActRequest {
         guard !body.isEmpty,
               let object = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
@@ -1120,12 +1146,160 @@ public struct BridgeActResult: Codable, Sendable, Equatable {
     public let tabId: String
     public let action: String
     public let url: String
+    /// M7 M1：動作期間（含短暫 settle）新冒出來的 JS error 與失敗請求。沒有就不出現在 JSON 裡。
+    public var newErrors: BridgeDeltaErrors?
 
-    public init(ok: Bool = true, tabID: UUID, action: String, url: String) {
+    public init(ok: Bool = true, tabID: UUID, action: String, url: String,
+                newErrors: BridgeDeltaErrors? = nil) {
         self.ok = ok
         self.tabId = tabID.uuidString
         self.action = action
         self.url = url
+        self.newErrors = newErrors
+    }
+}
+
+// MARK: - DevTools（M7 M1）
+
+/// 某個游標之後新增的錯誤（`act` 的 `newErrors`）。
+public struct BridgeDeltaErrors: Codable, Equatable, Sendable {
+    public let console: [DevToolsConsoleEntry]
+    public let network: [DevToolsNetworkEntry]
+
+    public init(console: [DevToolsConsoleEntry], network: [DevToolsNetworkEntry]) {
+        self.console = console
+        self.network = network
+    }
+}
+
+/// `limit=1..100`（預設 50）。
+private func parseLimit(_ query: [String: String]) throws -> Int {
+    guard let raw = query["limit"], !raw.isEmpty else { return 50 }
+    guard raw.count <= 3, raw.allSatisfy({ $0.isASCII && $0.isNumber }), let value = Int(raw),
+          (1...100).contains(value)
+    else { throw BridgeBodyError.malformed("limit must be within 1...100") }
+    return value
+}
+
+/// `GET …/console` 的 query。
+public struct BridgeConsoleQuery: Sendable, Equatable {
+    /// `"error"`、`"warn"` 或 `"all"`。
+    public let level: String
+    public let limit: Int
+
+    public static func parse(_ query: [String: String]) throws -> BridgeConsoleQuery {
+        var level = "warn"
+        if let raw = query["level"], !raw.isEmpty {
+            switch raw.lowercased() {
+            case "error", "errors": level = "error"
+            case "warn", "warning", "warnings": level = "warn"
+            case "all": level = "all"
+            default: throw BridgeBodyError.malformed("level must be error, warn or all")
+            }
+        }
+        return BridgeConsoleQuery(level: level, limit: try parseLimit(query))
+    }
+}
+
+/// `GET …/network` 的 query。
+public struct BridgeNetworkQuery: Sendable, Equatable {
+    public let failedOnly: Bool
+    public let filter: String?
+    public let limit: Int
+
+    public static func parse(_ query: [String: String]) throws -> BridgeNetworkQuery {
+        var failed = false
+        if let raw = query["failed"] {
+            switch raw.lowercased() {
+            case "", "1", "true", "yes": failed = true
+            case "0", "false", "no": failed = false
+            default: throw BridgeBodyError.malformed("failed must be 1/true or 0/false")
+            }
+        }
+        let filter = query["filter"].flatMap { $0.isEmpty ? nil : String($0.prefix(256)) }
+        return BridgeNetworkQuery(failedOnly: failed, filter: filter, limit: try parseLimit(query))
+    }
+}
+
+public struct BridgeConsolePayload: Codable, Sendable, Equatable {
+    public let tabId: String
+    public let url: String
+    public let level: String
+    public let entries: [DevToolsConsoleEntry]
+
+    public init(tabID: UUID, url: String, level: String, entries: [DevToolsConsoleEntry]) {
+        self.tabId = tabID.uuidString
+        self.url = url
+        self.level = level
+        self.entries = entries
+    }
+}
+
+public struct BridgeNetworkPayload: Codable, Sendable, Equatable {
+    public let tabId: String
+    public let url: String
+    public let entries: [DevToolsNetworkEntry]
+
+    public init(tabID: UUID, url: String, entries: [DevToolsNetworkEntry]) {
+        self.tabId = tabID.uuidString
+        self.url = url
+        self.entries = entries
+    }
+}
+
+/// `GET /tabs/:id/network/:reqId/body`。header 已脫敏；body 脫敏並截到 16 KB。
+public struct BridgeNetworkBodyPayload: Codable, Sendable, Equatable {
+    public let tabId: String
+    public let id: String
+    public let method: String
+    public let url: String
+    public let type: String
+    public let status: Int
+    public let statusText: String
+    public let mimeType: String
+    public let failed: Bool
+    public let errorText: String?
+    public let requestHeaders: [String: String]
+    public let responseHeaders: [String: String]
+    public let requestBody: String?
+    public let responseBody: String?
+    /// `responseBody` 是 base64（圖片等二進位內容）。
+    public let base64Encoded: Bool
+    public let truncated: Bool
+    /// body 取不到的原因（引擎已丟棄、請求失敗、分頁休眠……）。
+    public let note: String?
+
+    public init(tabID: UUID, entry: DevToolsNetworkEntry, requestBody: String?, responseBody: String?,
+                base64Encoded: Bool, truncated: Bool, note: String?) {
+        self.tabId = tabID.uuidString
+        self.id = entry.id
+        self.method = entry.method
+        self.url = entry.url
+        self.type = entry.type
+        self.status = entry.status
+        self.statusText = entry.statusText
+        self.mimeType = entry.mimeType
+        self.failed = entry.failed
+        self.errorText = entry.errorText
+        self.requestHeaders = entry.requestHeaders
+        self.responseHeaders = entry.responseHeaders
+        self.requestBody = requestBody
+        self.responseBody = responseBody
+        self.base64Encoded = base64Encoded
+        self.truncated = truncated
+        self.note = note
+    }
+
+    /// CDP `Network.getResponseBody`／`getRequestPostData` 的結果 → 脫敏、截斷後的 body。
+    /// 解析失敗回 `nil`。base64 內容不做文字脫敏（只截斷）。
+    public static func parseBody(_ resultJSON: String?, key: String) -> (text: String, base64: Bool, truncated: Bool)? {
+        guard let resultJSON,
+              let object = (try? JSONSerialization.jsonObject(with: Data(resultJSON.utf8))) as? [String: Any],
+              let raw = object[key] as? String
+        else { return nil }
+        let base64 = object["base64Encoded"] as? Bool ?? false
+        let cut = DevToolsRedaction.truncateBody(base64 ? raw : DevToolsRedaction.redactBody(raw))
+        return (cut.text, base64, cut.truncated)
     }
 }
 
@@ -1156,7 +1330,7 @@ public struct BridgePinResult: Sendable, Codable, Equatable {
 public struct BridgeHealth: Sendable, Codable, Equatable {
     public let ok: Bool
     public let version: String
-    public init(ok: Bool = true, version: String = "m6-m2") {
+    public init(ok: Bool = true, version: String = "m7-m1") {
         self.ok = ok
         self.version = version
     }

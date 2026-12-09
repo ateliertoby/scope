@@ -11,13 +11,15 @@ public struct ConsoleEntry: Sendable, Equatable, Codable {
     public let source: String
     public let line: Int
     public let timestamp: TimeInterval
+    /// M7 M1：CDP 收到的 call stack（最多 8 格）。沒有 CDP 時是 `nil`（JSON 裡不出現，向後相容）。
+    public let stack: [String]?
 
     /// 單條訊息的長度上限。頁面可以 `console.error` 一個幾 MB 的字串，
     /// 50 條 × 幾 MB 就變成由頁面控制的記憶體用量。
     public static let maxMessageLength = 4_000
 
     public init(level: String, message: String, source: String, line: Int,
-                timestamp: TimeInterval = Date().timeIntervalSince1970) {
+                timestamp: TimeInterval = Date().timeIntervalSince1970, stack: [String]? = nil) {
         self.level = level
         self.message = message.count > Self.maxMessageLength
             ? String(message.prefix(Self.maxMessageLength)) + "…"
@@ -27,6 +29,7 @@ public struct ConsoleEntry: Sendable, Equatable, Codable {
             : source
         self.line = line
         self.timestamp = timestamp
+        self.stack = stack
     }
 }
 

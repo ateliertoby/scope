@@ -313,6 +313,11 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
                 self?.agentContext.noteConsole(surface, level: level, message: message,
                                                source: source, line: line)
             }
+            // M7 M1：背景 CDP 事件（console stack、network）。
+            surface.onDevToolsEvent = { [weak self, weak surface] method, params in
+                guard let self, let surface else { return }
+                self.agentContext.noteDevToolsEvent(surface, method: method, params: params)
+            }
             // M4 M3：批註 overlay 的回程（邏輯全在 PinCoordinator.swift）。
             (surface as? CEFSurface)?.pinEventHandler = { surface, payload in
                 PinCoordinator.shared.handlePinEvent(from: surface, payload: payload)
@@ -350,6 +355,11 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
         // M4 M2：上一頁的 console 錯誤／失敗請求不屬於新的一頁。
         store.onLoadStarted = { [weak self] id in
             self?.agentContext.navigationStarted(id)
+        }
+        // M7 M1：目前分頁的錯誤數變了 → 只更新工具列徽章。
+        agentContext.onErrorCountChanged = { [weak self] id in
+            guard let self, id == self.store.activeID else { return }
+            self.rootView.toolbar.setErrorCount(self.agentContext.devTools.errorCount(for: id))
         }
 
         tabStrip.onSelect = { [weak self] id in
@@ -407,6 +417,7 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
             guard let self, let tab = self.store.activeTab else { return }
             self.applyViewport(profile, to: tab)
         }
+        rootView.toolbar.onOpenDevTools = { [weak self] in self?.showDevTools(nil) }
         rootView.toolbar.onToggleViewportLandscape = { [weak self] in
             guard let self, let tab = self.store.activeTab, !tab.viewport.isDesktop else { return }
             self.applyViewport(tab.viewport.toggledLandscape(), to: tab)
@@ -700,7 +711,8 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
             isObservationVisible: rootView.isObservationPanelVisible,
             control: store.activeTab?.control ?? .manual,
             fsdTakeoverArmed: store.activeTab.map { fsdTakeoverGate.isArmed(for: $0.id) } ?? false,
-            viewport: store.activeTab?.viewport ?? .desktop
+            viewport: store.activeTab?.viewport ?? .desktop,
+            errorCount: store.activeID.map { agentContext.devTools.errorCount(for: $0) } ?? 0
         )
     }
 

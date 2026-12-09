@@ -50,6 +50,15 @@ final class AgentContextProvider {
     }
 
     let consoles = TabConsoleStore()
+    /// M7 M1：CDP 收到的 console／network（含 stack、body 的索引）。
+    let devTools = TabDevToolsStore()
+
+    /// M7 M1：某分頁的錯誤數（console error + 失敗請求）變了。殼層用它更新工具列徽章。
+    var onErrorCountChanged: (@MainActor (UUID) -> Void)?
+
+    /// M7 M1：會引發頁面活動的動作（click／type／nav…）完成後，等這麼久才收集 `newErrors`。
+    /// 測試設 0（同步完成）。
+    var actErrorSettleDelay: TimeInterval = 0.15
 
     let store: TabStore
     private let scrolls: ScrollRegistry
@@ -99,11 +108,31 @@ final class AgentContextProvider {
         guard let tab = store.tabs.first(where: { $0.surface === surface }) else { return }
         consoles.append(ConsoleEntry(level: level, message: message, source: source, line: line),
                         for: tab.id)
+        // CDP 也會記同一條（帶 stack）；`TabDevToolsStore` 負責不重複計算。
+        trackingErrorCount(tab.id) {
+            devTools.recordConsoleFallback(level: level, message: message, source: source, line: line,
+                                           for: tab.id)
+        }
+    }
+
+    /// M7 M1：引擎轉發的 CDP 事件（`ContentSurface.onDevToolsEvent`）。
+    func noteDevToolsEvent(_ surface: any ContentSurface, method: String, params: Data) {
+        guard let event = CDPMessageParser.parse(method: method, paramsJSON: params),
+              let tab = store.tabs.first(where: { $0.surface === surface }) else { return }
+        trackingErrorCount(tab.id) { devTools.recordCDPEvent(event, for: tab.id) }
+    }
+
+    /// 執行 `body`；錯誤數有變就通知殼層（工具列徽章）。
+    private func trackingErrorCount(_ id: UUID, _ body: () -> Void) {
+        let before = devTools.errorCount(for: id)
+        body()
+        if devTools.errorCount(for: id) != before { onErrorCountChanged?(id) }
     }
 
     /// 導航開始：上一頁的錯誤不屬於這一頁。
     func navigationStarted(_ id: UUID) {
         consoles.clear(for: id)
+        trackingErrorCount(id) { devTools.clear(for: id) }
         observation()?.clearFailedRequests(for: id)
         // 舊頁面的批註 overlay 隨導航消失，它的 nonce 也一併作廢。
         if let surface = store.tabs.first(where: { $0.id == id })?.surface {
@@ -113,6 +142,7 @@ final class AgentContextProvider {
 
     func tabClosed(_ id: UUID) {
         consoles.remove(tabID: id)
+        devTools.remove(tabID: id)
         observation()?.clearFailedRequests(for: id)
     }
 
@@ -184,11 +214,22 @@ final class AgentContextProvider {
         store.tab(id: id).map(errors(for:))
     }
 
+    /// M7 M1：有 CDP 資料就用它（console 帶 stack；失敗請求更完整），否則退回 M4 的來源。
     private func errors(for tab: TabModel) -> BridgeErrorsPayload {
-        BridgeErrorsPayload(tabID: tab.id,
-                            url: tab.url.absoluteString,
-                            console: consoles.entries(for: tab.id),
-                            network: observation()?.failedRequests(for: tab.id) ?? [])
+        let cdpConsole = devTools.consoleEntries(for: tab.id, level: "warn", limit: TabConsoleStore.capacityPerTab)
+        let console = cdpConsole.isEmpty
+            ? consoles.entries(for: tab.id)
+            : cdpConsole.map {
+                ConsoleEntry(level: $0.level, message: $0.message, source: $0.source, line: $0.line,
+                             timestamp: $0.timestamp, stack: $0.stack.isEmpty ? nil : $0.stack)
+            }
+        let network = devTools.hasNetworkCapture(for: tab.id)
+            ? devTools.networkEntries(for: tab.id, failedOnly: true, limit: TabDevToolsStore.networkCapacity).map {
+                FailedRequestEntry(url: $0.url, type: $0.type, httpStatus: $0.status,
+                                   durationMS: $0.durationMS, timestamp: $0.timestamp)
+            }
+            : observation()?.failedRequests(for: tab.id) ?? []
+        return BridgeErrorsPayload(tabID: tab.id, url: tab.url.absoluteString, console: console, network: network)
     }
 
     enum ScreenshotError: Error, Equatable {

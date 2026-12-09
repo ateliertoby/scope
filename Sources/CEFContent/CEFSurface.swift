@@ -65,6 +65,9 @@ public final class CEFSurface: NSObject, ContentSurface {
     /// 不在這一層解析：`PinDraft` 在 `Browser`，而 `CEFContent` 不依賴它。
     public var pinEventHandler: (((any ContentSurface), String) -> Void)?
 
+    /// M7 M1：背景 CDP 事件（method、`params` 的原始 JSON）。過濾在 `.mm`，解析在 `Browser`。
+    public var onDevToolsEvent: (@MainActor (String, Data) -> Void)?
+
     /// CEF 的嚴重度 → bridge 的字串。低於 warning 回 nil（不收）。
     nonisolated static func consoleLevelName(_ level: Int) -> String? {
         switch level {
@@ -128,6 +131,11 @@ public final class CEFSurface: NSObject, ContentSurface {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.pinEventHandler?(self, payload)
+            }
+        }
+        browser.devToolsEventHandler = { [weak self] method, params in
+            MainActor.assumeIsolated {
+                self?.onDevToolsEvent?(method, params)
             }
         }
         CEFSurfaceRegistry.add(self)
@@ -200,6 +208,18 @@ public final class CEFSurface: NSObject, ContentSurface {
     /// ⌥⌘I。Chromium 的 DevTools 開在獨立視窗。
     public func showDevTools() {
         browserView.showDevTools()
+    }
+
+    // MARK: - CDP（M7 M1）
+
+    public func executeDevToolsMethod(_ method: String, paramsJSON: String?, timeout: TimeInterval,
+                                      completion: @escaping @MainActor (String?) -> Void) {
+        guard !isClosed else { return completion(nil) }
+        browserView.executeDevToolsMethod(method, paramsJSON: paramsJSON, timeout: timeout) { result in
+            MainActor.assumeIsolated {
+                completion(result)
+            }
+        }
     }
 
     // MARK: - 視口模擬（M6 M1）

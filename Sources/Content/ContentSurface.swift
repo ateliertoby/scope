@@ -248,6 +248,19 @@ public protocol ContentSurface: AnyObject {
     /// `modifiers` 是 CEF 的 `cef_event_flags_t` 位元。
     func sendKeyPress(windowsKeyCode: Int, nativeKeyCode: Int, character: UInt16, modifiers: UInt32) -> Bool
     func sendTextInput(_ text: String) -> Bool
+
+    // MARK: CDP（M7 M1）
+    //
+    // 引擎在背景（不開 DevTools 視窗）收的 Chrome DevTools Protocol 事件。
+    // 只轉發 `Runtime.exceptionThrown`／`consoleAPICalled` 與 `Network.*` 的四個生命週期事件；
+    // 參數是 CDP 的 `params`（UTF-8 JSON 原始 bytes），解析在 `Browser` 的 `CDPMessageParser`。
+
+    var onDevToolsEvent: (@MainActor (String, Data) -> Void)? { get set }
+
+    /// 執行一個 CDP 方法，回 `result` 的 JSON 字串。失敗、逾時、沒有引擎一律回 `nil`。
+    /// `completion` 一定會被呼叫一次。
+    func executeDevToolsMethod(_ method: String, paramsJSON: String?, timeout: TimeInterval,
+                               completion: @escaping @MainActor (String?) -> Void)
 }
 
 public extension ContentSurface {
@@ -284,4 +297,15 @@ public extension ContentSurface {
         false
     }
     func sendTextInput(_ text: String) -> Bool { false }
+
+    /// 預設沒有 CDP：設了也不會有事件（stub、休眠卡片）。
+    var onDevToolsEvent: (@MainActor (String, Data) -> Void)? {
+        get { nil }
+        set {}
+    }
+
+    func executeDevToolsMethod(_ method: String, paramsJSON: String?, timeout: TimeInterval,
+                               completion: @escaping @MainActor (String?) -> Void) {
+        completion(nil)
+    }
 }

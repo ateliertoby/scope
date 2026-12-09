@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""scope-ctx — 讀／操作 Scope 瀏覽器的即時語境（Agent Bridge 的 CLI，M4 M2 → M6 M2）。
+"""scope-ctx — 讀／操作 Scope 瀏覽器的即時語境（Agent Bridge 的 CLI，M4 M2 → M7 M1）。
 
 用法（<tab> = `scope-ctx tabs` 列出的完整 UUID）：
   讀取
@@ -7,10 +7,17 @@
   scope-ctx tabs [--json]                      所有分頁（* = 目前分頁；印出 tab ID）
   scope-ctx active [--max-chars N] [--json]    目前分頁：網址、捲動、選取文字、正文
   scope-ctx read <tab> [--max-chars N] [--json] 指定分頁（同 active 格式）
-  scope-ctx errors [<tab>] [--json]            console 警告／錯誤 + 失敗的網路請求
+  scope-ctx errors [<tab>] [--json]            console 警告／錯誤（含 stack 前兩格）+ 失敗的網路請求
   scope-ctx screenshot|shot [out.png] [--tab <tab>]  截圖（預設 /tmp/scope-active.png；
                                                --tab 只對前景分頁有效，否則 409）
   scope-ctx snapshot <tab> [--json]            互動元素快照（@e1、@e2……）
+
+  DevTools（背景 CDP，不用開 Chrome DevTools；header／query／body 自動脫敏）
+  scope-ctx console [<tab>] [--level error|warn|all] [--limit N] [--json]
+                                               console（預設 warn = error + warning，含 stack）
+  scope-ctx net [<tab>] [--failed] [--filter SUBSTR] [--limit N] [--json]
+                                               網路請求列表（r1、r2…；--failed 只列失敗）
+  scope-ctx net-body <tab> <reqId> [--json]    一條請求的 headers 與 request/response body（16KB 上限）
 
   Agent 分頁（Scope 未開的話，open／dock 會在背景自動冷啟動它）
   兩種駕駛模式：Co-Pilot（autopilot，預設）—— 人類一碰頁面或按 Esc 即接管；
@@ -37,6 +44,7 @@
                                                ArrowUp/Down/Left/Right PageUp PageDown
   scope-ctx scroll <tab> [--dx N] [--dy N] [--ref @eN]
   scope-ctx wait <tab> <ms>                    0–5000
+  動作期間頁面若冒出新的 JS error 或失敗請求，`ok` 下面會多一個 `⚠ new errors:` 區塊。
 
   批註
   scope-ctx pins [--all] [--url URL] [--json]  批註（預設只列 open；⌥⇧I 在頁面上指／框）
@@ -70,6 +78,7 @@ DEFAULT_SCREENSHOT = "/tmp/scope-active.png"
 PIN_ID = re.compile(r"^p[0-9]{3,11}$")
 UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 REF_RE = re.compile(r"^@?e[1-9][0-9]{0,4}$")
+REQ_RE = re.compile(r"^r[1-9][0-9]{0,8}$")
 # 比 bridge 最長的 act（wait 5s + 定位／JS）寬鬆，避免 urllib 先逾時。
 REQUEST_TIMEOUT = 15
 
@@ -306,6 +315,7 @@ def cmd_errors(args):
                 where = f"{where}:{entry['line']}"
             suffix = f"  @ {one_line(where, 120)}" if where else ""
             print(f"[{entry.get('level', '?')}] {one_line(entry.get('message', ''), 300)}{suffix}")
+            print_stack(entry, 2)
     if network:
         print(f"\n## failed requests ({len(network)})")
         for entry in network:
@@ -314,6 +324,112 @@ def cmd_errors(args):
             ms = entry.get("durationMS") or 0
             print(f"{label:>3} {entry.get('type', '?'):<8} {one_line(entry.get('url', ''), 200)} "
                   f"({ms:.0f}ms)")
+
+
+def print_stack(entry, frames, indent="    "):
+    for frame in (entry.get("stack") or [])[:frames]:
+        print(f"{indent}at {one_line(frame, 200)}")
+
+
+def console_line(entry):
+    where = entry.get("source") or ""
+    if where and entry.get("line"):
+        where = f"{where}:{entry['line']}"
+        if entry.get("column"):
+            where = f"{where}:{entry['column']}"
+    suffix = f"  @ {one_line(where, 120)}" if where else ""
+    return f"[{entry.get('level', '?')}] {one_line(entry.get('message', ''), 300)}{suffix}"
+
+
+def network_line(entry):
+    status = entry.get("status") or 0
+    label = str(status) if status else ("ERR" if entry.get("failed") else "…")
+    mark = "!" if entry.get("failed") else " "
+    ms = entry.get("durationMS") or 0
+    size = entry.get("encodedBytes") or 0
+    extra = f" {one_line(entry.get('errorText') or '', 60)}" if entry.get("errorText") else ""
+    return (f"{mark}{one_line(entry.get('id', '?'), 10):<5} {label:>3} {one_line(entry.get('method', '?'), 7):<6} "
+            f"{one_line(entry.get('type', '?'), 10):<10} {one_line(entry.get('url', ''), 200)} "
+            f"({ms:.0f}ms, {size}B){extra}")
+
+
+def cmd_console(args):
+    query = urllib.parse.urlencode({"level": args.level, "limit": args.limit})
+    base = f"/tabs/{tab_id(args.tab)}/console" if args.tab else "/active/console"
+    data = request(f"{base}?{query}")
+    if args.json:
+        return dump(data)
+    entries = data.get("entries") or []
+    print(one_line(data.get("url", ""), 300))
+    if not entries:
+        print(f"no console entries (level {data.get('level', args.level)})")
+        return
+    for entry in entries:
+        print(console_line(entry))
+        print_stack(entry, 3)
+
+
+def cmd_net(args):
+    params = {"limit": args.limit}
+    if args.failed:
+        params["failed"] = "1"
+    if args.filter:
+        params["filter"] = args.filter
+    base = f"/tabs/{tab_id(args.tab)}/network" if args.tab else "/active/network"
+    data = request(f"{base}?{urllib.parse.urlencode(params)}")
+    if args.json:
+        return dump(data)
+    entries = data.get("entries") or []
+    print(one_line(data.get("url", ""), 300))
+    if not entries:
+        print("no matching requests")
+        return
+    for entry in entries:
+        print(network_line(entry))
+    print("\n(details: scope-ctx net-body <tab> <id>)")
+
+
+def cmd_net_body(args):
+    if not REQ_RE.match(args.req or ""):
+        raise CtxError(f"invalid request id {one_line(args.req, 20)!r} (expected like r3 from `scope-ctx net`)")
+    data = request(f"/tabs/{tab_id(args.tab)}/network/{args.req}/body")
+    if args.json:
+        return dump(data)
+    status = data.get("status") or 0
+    print(f"{one_line(data.get('method', '?'), 7)} {one_line(data.get('url', ''), 300)}")
+    print(f"{status or 'ERR'} {one_line(data.get('statusText', ''), 60)}  {one_line(data.get('mimeType', ''), 60)}"
+          + (f"  {one_line(data.get('errorText'), 80)}" if data.get("errorText") else ""))
+    for title, key in (("request headers", "requestHeaders"), ("response headers", "responseHeaders")):
+        headers = data.get(key) or {}
+        if headers:
+            print(f"\n## {title}")
+            for name in sorted(headers):
+                print(f"{one_line(name, 60)}: {one_line(headers[name], 200)}")
+    if data.get("requestBody") is not None:
+        print("\n## request body")
+        print(sanitize_terminal(data["requestBody"]))
+    if data.get("responseBody") is not None:
+        kind = "base64" if data.get("base64Encoded") else "text"
+        print(f"\n## response body ({kind}{', truncated to 16KB' if data.get('truncated') else ''})")
+        print(sanitize_terminal(data["responseBody"]))
+    if data.get("note"):
+        print(f"\n({one_line(data['note'], 200)})")
+
+
+def print_new_errors(result):
+    errors = result.get("newErrors") or {}
+    console = errors.get("console") or []
+    network = errors.get("network") or []
+    if not console and not network:
+        return
+    print(f"⚠ new errors: {len(console)} console, {len(network)} network")
+    for entry in console[:5]:
+        print("  " + console_line(entry))
+        print_stack(entry, 2, indent="      ")
+    for entry in network[:5]:
+        print("  " + network_line(entry).lstrip())
+    if len(console) > 5 or len(network) > 5:
+        print("  … (scope-ctx console / net --failed for the rest)")
 
 
 def save_png(path, out):
@@ -540,6 +656,7 @@ def act(args, body):
     if args.json:
         return dump(data)
     print(f"ok {one_line(data.get('action', body['action']), 12)} {one_line(data.get('url', ''), 300)}")
+    print_new_errors(data)
 
 
 def cmd_nav(args):
@@ -673,6 +790,8 @@ common usage:
   scope-ctx open URL --viewport mobile     emulate a device (add --landscape to rotate)
   scope-ctx dock [--side left]             only dock the window, no new tab
   scope-ctx viewport TAB ipad              change an agent-driven tab's viewport
+  scope-ctx console --level error          JS errors with stack traces (no Chrome DevTools needed)
+  scope-ctx net --failed                   failed requests; then `net-body TAB rN` for the body
 
 auto cold-start (open and dock):
 """ + "".join(f"  {line}\n" for line in auto_launch.splitlines())
@@ -708,6 +827,28 @@ auto cold-start (open and dock):
     p.add_argument("tab", nargs="?", help="tab id (default: active tab)")
     p.add_argument("--json", action="store_true", help="raw JSON")
     p.set_defaults(func=cmd_errors)
+
+    p = sub.add_parser("console", help="console messages with stack traces (default: errors + warnings)")
+    p.add_argument("tab", nargs="?", help="tab id (default: active tab)")
+    p.add_argument("--level", choices=["error", "warn", "all"], default="warn",
+                   help="error, warn (= error + warning, default) or all")
+    p.add_argument("--limit", type=int, default=50, help="newest N entries (1-100, default 50)")
+    p.add_argument("--json", action="store_true", help="raw JSON")
+    p.set_defaults(func=cmd_console)
+
+    p = sub.add_parser("net", help="network requests (r1, r2, ...); headers and query are redacted")
+    p.add_argument("tab", nargs="?", help="tab id (default: active tab)")
+    p.add_argument("--failed", action="store_true", help="only failed requests (4xx/5xx/network errors)")
+    p.add_argument("--filter", help="URL substring (case-insensitive)")
+    p.add_argument("--limit", type=int, default=50, help="newest N entries (1-100, default 50)")
+    p.add_argument("--json", action="store_true", help="raw JSON")
+    p.set_defaults(func=cmd_net)
+
+    p = sub.add_parser("net-body", help="one request's headers and request/response body (redacted, 16KB max)")
+    p.add_argument("tab", help="tab id (UUID)")
+    p.add_argument("req", help="request id from `scope-ctx net`, e.g. r3")
+    p.add_argument("--json", action="store_true", help="raw JSON")
+    p.set_defaults(func=cmd_net_body)
 
     p = sub.add_parser("screenshot", aliases=["shot"], help="save a PNG of the active (or --tab) tab")
     p.add_argument("out", nargs="?", help=f"output path (default {DEFAULT_SCREENSHOT})")

@@ -147,12 +147,16 @@ struct ViewportShellTests {
 
     @Test("工具列：由窄變寬，「下一頁」要回來")
     func forwardButtonReturns() {
+        // M7：沒有錯誤時錯誤徽章也是隱藏的按鈕，所以只看「下一頁」本身。
+        func hiddenForward(_ toolbar: NavigationToolbarView) -> Int {
+            toolbar.subviews.filter { $0 is NSButton && $0.isHidden && $0.accessibilityLabel() == "下一頁" }.count
+        }
         let toolbar = makeToolbar(width: 375)
-        #expect(toolbar.subviews.filter { $0 is NSButton && $0.isHidden }.count == 1)
+        #expect(hiddenForward(toolbar) == 1)
         toolbar.setFrameSize(NSSize(width: 800, height: NavigationToolbarView.height))
         toolbar.needsLayout = true
         toolbar.layoutSubtreeIfNeeded()
-        #expect(toolbar.subviews.filter { $0 is NSButton && $0.isHidden }.isEmpty)
+        #expect(hiddenForward(toolbar) == 0)
     }
 
     @Test("工具列：視口按鈕狀態與機型選單")

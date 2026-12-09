@@ -33,6 +33,7 @@ struct BrowserActTests {
         let container = ContentContainerView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
         let provider = AgentContextProvider(store: store, scrolls: ScrollRegistry(), observation: { nil },
                                             window: { nil }, content: { container })
+        provider.actErrorSettleDelay = 0  // M7：act 同步完成（newErrors 的 settle 另有測試）
         let config = BridgeConfig(enabled: false, port: 0, tokenPath: URL(fileURLWithPath: "/dev/null"),
                                   disabledReason: "test")
         let server = AgentBridgeServer(config: config) { provider }
@@ -340,8 +341,8 @@ struct BrowserActTests {
 
         #expect(String(decoding: BridgeHTTPResponse.error(status: 422, message: "x").serialized(), as: UTF8.self)
             .hasPrefix("HTTP/1.1 422 Unprocessable Entity\r\n"))
-        #expect(BridgeHealth().version == "m6-m2")
-        #expect(AgentBridgeServer.version == "m6-m2")
+        #expect(BridgeHealth().version == "m7-m1")
+        #expect(AgentBridgeServer.version == "m7-m1")
         #expect(AgentBridgeServer.connectionTimeout >= 10)
     }
 
