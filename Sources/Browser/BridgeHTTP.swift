@@ -502,6 +502,15 @@ public enum BridgeRoute: Sendable, Equatable {
     case tabNetwork(UUID)
     /// M7 M1：`GET /tabs/:id/network/:reqId/body`（reqId 是 `r1` 這種短 ID）
     case tabNetworkBody(UUID, String)
+    /// M7 M2：`GET /active/inspect`、`GET /tabs/:id/inspect`（`?ref=@e3` 或 `?selector=.card`）
+    case activeInspect
+    case tabInspect(UUID)
+    /// M7 M2：`GET /active/audit`、`GET /tabs/:id/audit`（Web Vitals + DOM 健康度 + 資源 + 錯誤數）
+    case activeAudit
+    case tabAudit(UUID)
+    /// M7 M2：`GET /active/storage`、`GET /tabs/:id/storage`（storage key／bytes 與 cookie 中繼資料）
+    case activeStorage
+    case tabStorage(UUID)
     case notFound
 
     /// 這條路由指名的分頁（沒有就 nil）。
@@ -509,7 +518,8 @@ public enum BridgeRoute: Sendable, Equatable {
         switch self {
         case .tabContext(let id), .tabErrors(let id), .tabScreenshot(let id), .deleteTab(let id),
              .releaseTab(let id), .tabSnapshot(let id), .actTab(let id), .viewportTab(let id),
-             .tabConsole(let id), .tabNetwork(let id), .tabNetworkBody(let id, _):
+             .tabConsole(let id), .tabNetwork(let id), .tabNetworkBody(let id, _),
+             .tabInspect(let id), .tabAudit(let id), .tabStorage(let id):
             return id
         default:
             return nil
@@ -572,6 +582,9 @@ public enum BridgeRoute: Sendable, Equatable {
         case "/active/screenshot": self = .activeScreenshot
         case "/active/console": self = .activeConsole
         case "/active/network": self = .activeNetwork
+        case "/active/inspect": self = .activeInspect
+        case "/active/audit": self = .activeAudit
+        case "/active/storage": self = .activeStorage
         case "/pins": self = .pins
         default:
             if parts.count == 3, parts[0] == "pins", parts[2] == "shot", PinStore.isValidID(String(parts[1])) {
@@ -591,6 +604,12 @@ public enum BridgeRoute: Sendable, Equatable {
             } else if let id = tabID(count: 5, suffix: "body"), parts[2] == "network",
                       DevToolsNetworkEntry.isValidID(String(parts[3])) {
                 self = .tabNetworkBody(id, String(parts[3]))
+            } else if let id = tabID(count: 3, suffix: "inspect") {
+                self = .tabInspect(id)
+            } else if let id = tabID(count: 3, suffix: "audit") {
+                self = .tabAudit(id)
+            } else if let id = tabID(count: 3, suffix: "storage") {
+                self = .tabStorage(id)
             } else {
                 self = .notFound
             }
@@ -1330,7 +1349,7 @@ public struct BridgePinResult: Sendable, Codable, Equatable {
 public struct BridgeHealth: Sendable, Codable, Equatable {
     public let ok: Bool
     public let version: String
-    public init(ok: Bool = true, version: String = "m7-m1") {
+    public init(ok: Bool = true, version: String = "m7-m2") {
         self.ok = ok
         self.version = version
     }

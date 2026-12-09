@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""scope-ctx — 讀／操作 Scope 瀏覽器的即時語境（Agent Bridge 的 CLI，M4 M2 → M7 M1）。
+"""scope-ctx — 讀／操作 Scope 瀏覽器的即時語境（Agent Bridge 的 CLI，M4 M2 → M7 M2）。
 
 用法（<tab> = `scope-ctx tabs` 列出的完整 UUID）：
   讀取
@@ -18,6 +18,15 @@
   scope-ctx net [<tab>] [--failed] [--filter SUBSTR] [--limit N] [--json]
                                                網路請求列表（r1、r2…；--failed 只列失敗）
   scope-ctx net-body <tab> <reqId> [--json]    一條請求的 headers 與 request/response body（16KB 上限）
+  scope-ctx inspect [<tab>] <@eN | CSS-selector> [--json]
+                                               元素版面診斷：rect、box model、computed styles、
+                                               parent chain、可見性、中心點被誰蓋住（coveredBy）
+                                               （也可用 --ref @eN／--selector SEL 明確指定）
+  scope-ctx audit [<tab>] [--json]             網站體檢：Web Vitals、橫向溢出元兇、壞圖、缺 alt、
+                                               空按鈕、Scope 量到的 CPU/RSS/流量、錯誤總數
+  scope-ctx storage [<tab>] [--json]           localStorage／sessionStorage key 與大小、cookie 中繼資料
+                                               （敏感 key 不給 preview；cookie 值永遠不回傳）
+  以上全部唯讀，任何分頁（含 manual、背景）都可以用。
 
   Agent 分頁（Scope 未開的話，open／dock 會在背景自動冷啟動它）
   兩種駕駛模式：Co-Pilot（autopilot，預設）—— 人類一碰頁面或按 Esc 即接管；
@@ -376,7 +385,7 @@ def cmd_net(args):
     if args.filter:
         params["filter"] = args.filter
     base = f"/tabs/{tab_id(args.tab)}/network" if args.tab else "/active/network"
-    data = request(f"{base}?{urllib.parse.urlencode(params)}")
+    data = request(f"{base}?{urllib.parse.urlencode(params, quote_via=urllib.parse.quote)}")
     if args.json:
         return dump(data)
     entries = data.get("entries") or []
@@ -414,6 +423,225 @@ def cmd_net_body(args):
         print(sanitize_terminal(data["responseBody"]))
     if data.get("note"):
         print(f"\n({one_line(data['note'], 200)})")
+
+
+def tab_and_target(args):
+    """`inspect [<tab>] <target>` 的位置參數 → (tab 或 None, {"ref": …} 或 {"selector": …})。"""
+    positional = list(args.args or [])
+    if args.ref is not None and args.selector is not None:
+        raise CtxError("give either --ref or --selector, not both")
+    if args.ref is not None or args.selector is not None:
+        if len(positional) > 1:
+            raise CtxError("too many arguments (with --ref/--selector, only an optional <tab> is allowed)")
+        tab = tab_id(positional[0]) if positional else None
+        if args.ref is not None:
+            return tab, {"ref": element_ref(args.ref)}
+        if not args.selector.strip():
+            raise CtxError("--selector must not be empty")
+        return tab, {"selector": args.selector}
+    if len(positional) == 1:
+        if UUID_RE.match(positional[0]):
+            raise CtxError("missing target: scope-ctx inspect <tab> <@eN | CSS-selector>")
+        tab, target = None, positional[0]
+    elif len(positional) == 2:
+        if not UUID_RE.match(positional[0]):
+            raise CtxError(f"expected <tab> <target>, but {one_line(positional[0], 60)!r} is not a tab id "
+                           "(quote selectors that contain spaces)")
+        tab, target = positional
+    else:
+        raise CtxError("usage: scope-ctx inspect [<tab>] <@eN | CSS-selector>")
+    if not target.strip():
+        raise CtxError("target must not be empty")
+    if REF_RE.match(target):
+        return tab, {"ref": element_ref(target)}
+    return tab, {"selector": target}
+
+
+def query_string(params):
+    # quote（不是 quote_plus）：bridge 不把 `+` 解成空白，selector 裡的空白與 `+` 都要原樣送到。
+    return urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
+
+
+def edges_shorthand(edges):
+    def px(v):
+        v = float(v or 0)
+        return (f"{int(v)}" if v == int(v) else f"{v:.1f}") + "px"
+    t, r, b, l = (edges.get(k, 0) for k in ("top", "right", "bottom", "left"))
+    if t == b and l == r:
+        return px(t) if t == l else f"{px(t)} {px(r)}"
+    if l == r:
+        return f"{px(t)} {px(r)} {px(b)}"
+    return f"{px(t)} {px(r)} {px(b)} {px(l)}"
+
+
+def element_descriptor(data):
+    text = data.get("tag", "?")
+    if data.get("id"):
+        text += "#" + data["id"]
+    for cls in (data.get("classes") or [])[:4]:
+        text += "." + cls
+    return one_line(text, 120)
+
+
+def cmd_inspect(args):
+    tab, target = tab_and_target(args)
+    base = f"/tabs/{tab}/inspect" if tab else "/active/inspect"
+    data = request(f"{base}?{query_string(target)}")
+    if args.json:
+        return dump(data)
+    if not data.get("found"):
+        raise CtxError(f"{one_line(data.get('target', ''), 80)}: {one_line(data.get('error') or 'not found', 200)}")
+    print(one_line(data.get("url", ""), 300))
+    head = element_descriptor(data)
+    if data.get("role"):
+        head += f" role={one_line(data['role'], 30)}"
+    if data.get("text"):
+        head += f'  "{one_line(data["text"], 120)}"'
+    print(head)
+    if data.get("dataSrc"):
+        print(f"src: {one_line(data['dataSrc'], 200)}")
+    rect = data.get("rect") or {}
+    state = []
+    state.append("visible" if data.get("visible") else "NOT visible")
+    state.append("in viewport" if data.get("inViewport") else "outside viewport")
+    print(f"rect: x={rect.get('x', 0)} y={rect.get('y', 0)} {rect.get('width', 0)}×{rect.get('height', 0)}  "
+          f"({', '.join(state)})")
+    if data.get("coveredBy"):
+        print(f"⚠ covered by: {one_line(data['coveredBy'], 200)}  (center-point hit test: clicks land there)")
+    box = data.get("boxModel") or {}
+    if box:
+        print("box: " + " | ".join(f"{name} {edges_shorthand(box.get(name) or {})}"
+                                    for name in ("margin", "padding", "border")))
+    styles = data.get("styles") or {}
+    if styles:
+        print("\n## styles")
+        for key in sorted(styles):
+            print(f"{key}: {one_line(styles[key], 120)}")
+    parents = data.get("parents") or []
+    if parents:
+        print("\n## parents (nearest first)")
+        for parent in parents:
+            print("  " + one_line(parent, 160))
+
+
+def ms(value):
+    return "n/a" if value is None else f"{value:.0f}ms"
+
+
+def human_bytes(n):
+    n = float(n or 0)
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+
+
+def cmd_audit(args):
+    data = request(f"/tabs/{tab_id(args.tab)}/audit" if args.tab else "/active/audit")
+    if args.json:
+        return dump(data)
+    print(f"# {one_line(data.get('title') or '(untitled)', 120)}")
+    print(one_line(data.get("url", ""), 300))
+    vitals = data.get("vitals")
+    dom = data.get("dom")
+    if not data.get("jsAvailable"):
+        print("\n(page metrics unavailable: tab hibernated, loading, or script timed out)")
+    if vitals:
+        print("\n## vitals")
+        cls = vitals.get("cls")
+        line = (f"DCL {ms(vitals.get('domContentLoadedMS'))} · load {ms(vitals.get('loadMS'))} · "
+                f"FCP {ms(vitals.get('fcpMS'))} · LCP {ms(vitals.get('lcpMS'))} · "
+                f"CLS {'n/a' if cls is None else f'{cls:.3f}'}")
+        print(line)
+        count = vitals.get("longTaskCount") or 0
+        if count:
+            print(f"long tasks: {count} (max {ms(vitals.get('longTaskMaxMS'))})")
+    if dom:
+        print("\n## responsive")
+        print(f"viewport {dom.get('viewportWidth')}×{dom.get('viewportHeight')} · "
+              f"document {dom.get('scrollWidth')}×{dom.get('scrollHeight')} · {dom.get('nodeCount')} nodes")
+        if dom.get("horizontalOverflow"):
+            extra = (dom.get("scrollWidth") or 0) - (dom.get("viewportWidth") or 0)
+            print(f"⚠ horizontal overflow: +{extra}px")
+            for item in dom.get("overflowingElements") or []:
+                print(f"  {one_line(item, 160)}")
+        else:
+            print("✓ no horizontal overflow")
+        print("\n## images & a11y")
+        broken = dom.get("brokenImages") or []
+        if broken:
+            print(f"⚠ broken images ({len(broken)}):")
+            for item in broken:
+                print(f"  {one_line(item, 200)}")
+        else:
+            print("✓ no broken images")
+        print(f"{'⚠' if dom.get('missingAltCount') else '✓'} images without alt: {dom.get('missingAltCount', 0)}")
+        empty = dom.get("emptyButtonCount") or 0
+        examples = ", ".join(one_line(x, 60) for x in dom.get("emptyButtons") or [])
+        print(f"{'⚠' if empty else '✓'} buttons without a label: {empty}" + (f" ({examples})" if examples else ""))
+    res = data.get("resources")
+    if res:
+        print("\n## resources (measured by Scope)")
+        parts = []
+        if res.get("cpuPercent") is not None:
+            parts.append(f"CPU {res['cpuPercent']:.1f}%")
+        if res.get("rssMB") is not None:
+            parts.append(f"RSS {res['rssMB']:.1f} MB" + (" (shared process)" if res.get("sharedProcess") else ""))
+        if res.get("networkBytes") is not None:
+            parts.append(f"network {human_bytes(res['networkBytes'])} / {res.get('requestCount', 0)} requests")
+        print(" · ".join(parts) or "(no samples yet)")
+    errors = data.get("errors") or {}
+    total = sum(errors.get(k, 0) for k in ("consoleErrors", "consoleWarnings", "failedRequests"))
+    print("\n## errors")
+    print(f"{'⚠' if total else '✓'} console: {errors.get('consoleErrors', 0)} errors, "
+          f"{errors.get('consoleWarnings', 0)} warnings · failed requests: {errors.get('failedRequests', 0)}")
+    if total:
+        print("  (details: scope-ctx console / scope-ctx net --failed)")
+
+
+def print_storage_area(name, area):
+    if not area:
+        return
+    if not area.get("available"):
+        print(f"\n## {name}: unavailable ({one_line(area.get('error') or '?', 80)})")
+        return
+    items = area.get("items") or []
+    more = f", showing {len(items)}" if area.get("truncated") else ""
+    print(f"\n## {name} ({area.get('count', 0)} keys, {human_bytes(area.get('totalBytes'))}{more})")
+    for item in items:
+        if item.get("redacted"):
+            shown = "[redacted]"
+        elif item.get("preview") is not None:
+            shown = '"' + one_line(item["preview"], 80) + '"'
+        else:
+            shown = ""
+        print(f"  {one_line(item.get('key', ''), 60)}  {human_bytes(item.get('bytes'))}  {shown}".rstrip())
+
+
+def cmd_storage(args):
+    data = request(f"/tabs/{tab_id(args.tab)}/storage" if args.tab else "/active/storage")
+    if args.json:
+        return dump(data)
+    print(one_line(data.get("url", ""), 300))
+    if not data.get("jsAvailable"):
+        print("(storage unavailable: tab hibernated, loading, or script timed out)")
+    print_storage_area("localStorage", data.get("localStorage"))
+    print_storage_area("sessionStorage", data.get("sessionStorage"))
+    cookies = data.get("cookies")
+    if cookies is None:
+        print(f"\n## cookies: {one_line(data.get('cookiesNote') or 'unavailable', 120)}")
+        return
+    print(f"\n## cookies ({len(cookies)}; values are never shown)")
+    for c in cookies:
+        flags = [f for f, on in (("HttpOnly", c.get("httpOnly")), ("Secure", c.get("secure"))) if on]
+        if c.get("sameSite"):
+            flags.append(f"SameSite={one_line(c['sameSite'], 16)}")
+        if c.get("session") or not c.get("expires"):
+            flags.append("session")
+        else:
+            flags.append("expires " + time.strftime("%Y-%m-%d", time.gmtime(c["expires"])))
+        where = one_line(c.get("domain", ""), 60) + one_line(c.get("path", "/"), 60)
+        print(f"  {one_line(c.get('name', ''), 60)}  {where}  {c.get('size', 0)} B  {' '.join(flags)}")
 
 
 def print_new_errors(result):
@@ -792,6 +1020,10 @@ common usage:
   scope-ctx viewport TAB ipad              change an agent-driven tab's viewport
   scope-ctx console --level error          JS errors with stack traces (no Chrome DevTools needed)
   scope-ctx net --failed                   failed requests; then `net-body TAB rN` for the body
+  scope-ctx inspect @e3                    why is this element hidden / unclickable / mis-laid-out?
+  scope-ctx inspect TAB ".card > button"   same, by CSS selector on a specific tab
+  scope-ctx audit                          Web Vitals, overflow, broken images, a11y, CPU/RSS, errors
+  scope-ctx storage                        localStorage/sessionStorage keys & sizes, cookie metadata
 
 auto cold-start (open and dock):
 """ + "".join(f"  {line}\n" for line in auto_launch.splitlines())
@@ -849,6 +1081,29 @@ auto cold-start (open and dock):
     p.add_argument("req", help="request id from `scope-ctx net`, e.g. r3")
     p.add_argument("--json", action="store_true", help="raw JSON")
     p.set_defaults(func=cmd_net_body)
+
+    p = sub.add_parser("inspect", help="element layout diagnostics: box model, styles, parents, coveredBy",
+                       formatter_class=argparse.RawDescriptionHelpFormatter,
+                       description="Inspect one element (read-only, any tab).\n\n"
+                                   "  scope-ctx inspect @e3                  ref from `snapshot`, active tab\n"
+                                   "  scope-ctx inspect '.card > button'     CSS selector, active tab\n"
+                                   "  scope-ctx inspect TAB @e3              on a specific tab\n"
+                                   "  scope-ctx inspect TAB --selector e3    force selector (element <e3>)")
+    p.add_argument("args", nargs="*", metavar="[tab] target", help="optional tab id, then @eN or a CSS selector")
+    p.add_argument("--ref", help="element ref from snapshot, e.g. @e3")
+    p.add_argument("--selector", help="CSS selector (document.querySelector)")
+    p.add_argument("--json", action="store_true", help="raw JSON")
+    p.set_defaults(func=cmd_inspect)
+
+    p = sub.add_parser("audit", help="site health: Web Vitals, overflow, broken images, a11y, resources, errors")
+    p.add_argument("tab", nargs="?", help="tab id (default: active tab)")
+    p.add_argument("--json", action="store_true", help="raw JSON")
+    p.set_defaults(func=cmd_audit)
+
+    p = sub.add_parser("storage", help="localStorage/sessionStorage keys and sizes, cookie metadata (no values)")
+    p.add_argument("tab", nargs="?", help="tab id (default: active tab)")
+    p.add_argument("--json", action="store_true", help="raw JSON")
+    p.set_defaults(func=cmd_storage)
 
     p = sub.add_parser("screenshot", aliases=["shot"], help="save a PNG of the active (or --tab) tab")
     p.add_argument("out", nargs="?", help=f"output path (default {DEFAULT_SCREENSHOT})")

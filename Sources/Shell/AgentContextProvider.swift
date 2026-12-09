@@ -62,7 +62,7 @@ final class AgentContextProvider {
 
     let store: TabStore
     private let scrolls: ScrollRegistry
-    private let observation: () -> ObservationFeed?
+    let observation: () -> ObservationFeed?
     private let window: () -> NSWindow?
     private let content: () -> NSView?
     /// M4 M3：批註（全 app 共用一個）。
@@ -215,7 +215,7 @@ final class AgentContextProvider {
     }
 
     /// M7 M1：有 CDP 資料就用它（console 帶 stack；失敗請求更完整），否則退回 M4 的來源。
-    private func errors(for tab: TabModel) -> BridgeErrorsPayload {
+    func errors(for tab: TabModel) -> BridgeErrorsPayload {
         let cdpConsole = devTools.consoleEntries(for: tab.id, level: "warn", limit: TabConsoleStore.capacityPerTab)
         let console = cdpConsole.isEmpty
             ? consoles.entries(for: tab.id)

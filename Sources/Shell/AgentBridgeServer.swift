@@ -8,7 +8,8 @@ import Network
 /// `POST /tabs`、`POST /tabs/:id/release`、`DELETE /tabs/:id`（只碰 Autopilot 分頁），
 /// M5 M2 的 `POST /tabs/:id/act`（結構化動作，只對 Autopilot 分頁生效），以及 M6 M2 的
 /// `POST /tabs/:id/viewport`（同樣只對 Autopilot 分頁）與 `POST /window/dock`（搬視窗）。
-/// M7 M1 的 `console`／`network`／`network/:reqId/body` 全部唯讀。
+/// M7 M1 的 `console`／`network`／`network/:reqId/body` 與 M7 M2 的 `inspect`／`audit`／`storage`
+/// 全部唯讀。
 ///
 /// 這一層**只搬 bytes**：解析、驗證、回應格式全部在 `Browser/BridgeHTTP.swift`
 /// （可以不開 socket 就測）。這裡做的是 socket 生命週期、逾時、併發上限，
@@ -28,7 +29,7 @@ final class AgentBridgeServer {
     /// M5 M2：`act` 的 `wait` 最長 5 秒、`type` 最多兩趟 JS，10 秒確保不會跟 socket 逾時賽跑。
     static let connectionTimeout: TimeInterval = 10
 
-    static let version = "m7-m1"
+    static let version = "m7-m2"
 
     let config: BridgeConfig
     private let provider: () -> AgentContextProvider?
@@ -400,8 +401,7 @@ final class AgentBridgeServer {
                 return completion(.error(status: 400, message: "invalid query"))
             }
             guard let payload = provider.consolePayload(tabID: route.tabID, query: query) else {
-                return completion(route.tabID == nil ? .error(status: 503, message: "no active tab")
-                                                     : .error(status: 404, message: "no such tab"))
+                return completion(Self.missingTab(route))
             }
             completion(.json(body: payload))
         case .activeNetwork, .tabNetwork:
@@ -414,8 +414,7 @@ final class AgentBridgeServer {
                 return completion(.error(status: 400, message: "invalid query"))
             }
             guard let payload = provider.networkPayload(tabID: route.tabID, query: query) else {
-                return completion(route.tabID == nil ? .error(status: 503, message: "no active tab")
-                                                     : .error(status: 404, message: "no such tab"))
+                return completion(Self.missingTab(route))
             }
             completion(.json(body: payload))
         case .tabNetworkBody(let id, let requestID):
@@ -424,6 +423,26 @@ final class AgentBridgeServer {
                     return completion(.error(status: 404, message: "no such tab or request \(requestID)"))
                 }
                 completion(.json(body: payload))
+            }
+        case .activeInspect, .tabInspect:
+            let target: BridgeInspectTarget
+            do {
+                target = try BridgeInspectTarget.parse(request.queryItems)
+            } catch BridgeBodyError.malformed(let message) {
+                return completion(.error(status: 400, message: message))
+            } catch {
+                return completion(.error(status: 400, message: "invalid query"))
+            }
+            provider.inspect(tabID: route.tabID, target: target) { payload in
+                completion(payload.map { BridgeHTTPResponse.json(body: $0) } ?? Self.missingTab(route))
+            }
+        case .activeAudit, .tabAudit:
+            provider.audit(tabID: route.tabID) { payload in
+                completion(payload.map { BridgeHTTPResponse.json(body: $0) } ?? Self.missingTab(route))
+            }
+        case .activeStorage, .tabStorage:
+            provider.storage(tabID: route.tabID) { payload in
+                completion(payload.map { BridgeHTTPResponse.json(body: $0) } ?? Self.missingTab(route))
             }
         case .tabSnapshot(let id):
             provider.tabSnapshot(id: id) { payload in
@@ -485,6 +504,11 @@ final class AgentBridgeServer {
         case .health, .notFound:
             break
         }
+    }
+
+    /// `/active/…` 沒有分頁是 503（視窗是空的）；`/tabs/:id/…` 是 404。
+    private static func missingTab(_ route: BridgeRoute) -> BridgeHTTPResponse {
+        route.tabID == nil ? .error(status: 503, message: "no active tab") : .error(status: 404, message: "no such tab")
     }
 
     private func dock(_ body: BridgeWindowDockRequest, provider: AgentContextProvider) -> BridgeHTTPResponse {

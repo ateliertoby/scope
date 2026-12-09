@@ -83,7 +83,7 @@ struct ViewportBridgeTests {
 
     // MARK: - 路由
 
-    @Test("路由與方法白名單；health 是 m7-m1")
+    @Test("路由與方法白名單；health 是 m7-m2")
     func routes() {
         let id = UUID()
         #expect(BridgeRoute(method: "POST", path: "/tabs/\(id)/viewport") == .viewportTab(id))
@@ -105,7 +105,7 @@ struct ViewportBridgeTests {
             #expect(validate("DELETE", path)?.status == 405)
             #expect(validate("DELETE", path)?.allow == "POST")
         }
-        #expect(json(call(makeHarness(), "GET", "/health"))["version"] as? String == "m7-m1")
+        #expect(json(call(makeHarness(), "GET", "/health"))["version"] as? String == "m7-m2")
     }
 
     // MARK: - POST /tabs/:id/viewport

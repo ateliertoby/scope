@@ -1,15 +1,22 @@
 # Scope
 
-A native macOS browser built with **Swift + AppKit** on **CEF (Chromium 156)**, designed around two core pillars:
+A native macOS browser built with **Swift + AppKit** on **CEF (Chromium 156)**, designed around three core pillars:
 
 1. **Observability & Resource Discipline**: real-time per-tab CPU / RSS / network attribution (`⌘⇧E`) and aggressive tab hibernation (`0.6 MB` for 9 hibernated tabs, ~39ms local restore).
 2. **Agent Co-View & First-Class Browser Use**: making the browser a shared live workspace between human and AI coding/research agents — native `⌥⇧I` point/box UI pinning with true pixel screenshots, an authenticated local bridge (`127.0.0.1:19222`), a Tesla-style **Co-Pilot (`autopilot`) / Full Self-Driving (`fsd`)** control model, true mobile viewport emulation with fit-window sizing, and automatic terminal side-window docking.
+3. **Agent-Native DevTools & Website Observability**: agents get Chrome-DevTools-grade diagnostics over the bridge (console stack traces, network requests and bodies, element layout inspection, Web Vitals and site-health audits, storage/cookie summaries), all redacted and read-only, so nobody has to open DevTools and copy-paste.
 
 ## Features
 
 - **Native macOS Shell**: compact tab strip + permanent navigation toolbar (`←`, `→`, `↻`/`✕`, omnibox, mobile viewport toggle, pin mode, Autopilot/FSD handover/takeover toggle & observability panel; compacts cleanly down to `360pt` width), downloads popover (`⌥⌘L`), find bar (`⌘F`), SQLite session restore.
 - **Omnibox & History**: SQLite browsing history with frecency ranking, dropdown suggestions, and Safari-style inline URL autocomplete.
-- **Native DevTools**: full Chromium DevTools window (`⌥⌘I` or right-click "Inspect Element").
+- **Native DevTools**: full Chromium DevTools window (`⌥⌘I` or right-click "Inspect Element"), plus a low-key toolbar `⚠ N` error pill (hidden when the tab is clean) that opens DevTools on click.
+- **Agent-Native DevTools & Website Observability (M7)**: a background `CefDevToolsMessageObserver` captures CDP `Runtime.*` / `Network.*` events per tab without opening a DevTools window. Everything below is read-only and works on any tab:
+  - **Console & Network**: `console` (full stack traces, unhandled rejections), `net` (request list, `--failed`, `--filter`), and `net-body` (request/response bodies via `Network.getResponseBody`, 16 KB cap). Sensitive headers (`Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`…), URL query keys (`token`, `secret`, `session`, `sig`…) and JSON/form body fields are redacted automatically.
+  - **Action delta errors**: every `click` / `type` / `press` / `nav` / `reload` result carries `newErrors` (printed as `⚠ new errors:`) when the action triggered new JS errors or failed requests.
+  - **Element inspect** (`inspect @eN | selector`): bounding rect, box model, key computed styles, a 6-level parent chain with layout hints (`flex`, `grid`, `overflow:hidden`, `fixed`…), visibility and in-viewport flags, and a center-point hit test (`coveredBy`) that names the overlay stealing a button's clicks.
+  - **Site audit** (`audit`): DCL / load / FCP / LCP / CLS / long tasks, DOM size, horizontal overflow plus the outermost offending elements, broken images, images without `alt`, unlabeled buttons, Scope's own per-tab CPU / RSS / network, and error counts.
+  - **Storage summary** (`storage`): `localStorage` / `sessionStorage` keys and UTF-8 sizes (sensitive keys have no preview) and cookie metadata from CDP `Network.getCookies` (`HttpOnly`, `Secure`, `SameSite`, expiry). Cookie values are never returned.
 - **Three-Tier Driving Model (Manual / Co-Pilot / FSD)**:
   - **`manual`**: human control; agents are read-only (`409 Conflict` on any write).
   - **`autopilot` (Co-Pilot, default)**: agents open background tabs (blue badge + border, protected from hibernation) or take a handed-over user tab via the toolbar steering-wheel button. Any human click, scroll, keystroke in the page, or single `Esc` immediately takes back control.
@@ -29,11 +36,11 @@ A native macOS browser built with **Swift + AppKit** on **CEF (Chromium 156)**, 
 Enforced via SwiftPM targets in `Package.swift`:
 
 - `Sources/Content` — engine-agnostic `ContentSurface` protocol & `ViewportEmulation`
-- `Sources/Browser` — pure Swift browser domain (`TabStore`, `SessionStore`, `ResourceLedger`, `Hibernation`, `History`, `PinStore`, `BridgeHTTP`, `PageSnapshotScript`, `ViewportProfile`, `WindowDockPlanner`)
+- `Sources/Browser` — pure Swift browser domain (`TabStore`, `SessionStore`, `ResourceLedger`, `Hibernation`, `History`, `PinStore`, `BridgeHTTP`, `PageSnapshotScript`, `ViewportProfile`, `WindowDockPlanner`), plus the M7 DevTools layer: `DevToolsStore` (CDP parsing, redaction, per-tab ring buffers) and the read-only page scripts `PageInspectScript` / `PageAuditScript` / `PageStorageScript` (JS builders + untrusted-JSON parsers, unit-tested without CEF)
 - `Sources/CEFKit` & `Sources/CEFHelper` — ObjC++ isolation boundary around CEF 156
 - `Sources/CEFContent` — `ContentSurface` implementation backed by `CEFKit`
-- `Sources/Shell` — macOS AppKit shell (`BrowserWindowController`, `NavigationToolbarView`, `OmniboxView`, `AgentBridgeServer`, `AutopilotTakeover`, `FSDTakeoverGate`, `WindowDocking`, `PinCoordinator`, observability panel)
-- `skills/scope-browser` — agent skill teaching coding agents Co-Dev verification, UI pinning, and human-in-the-loop login/CAPTCHA handoff
+- `Sources/Shell` — macOS AppKit shell (`BrowserWindowController`, `NavigationToolbarView`, `OmniboxView`, `AgentBridgeServer`, `AgentContextProvider` (+`Act`, +`DevTools`), `AutopilotTakeover`, `FSDTakeoverGate`, `WindowDocking`, `PinCoordinator`, observability panel)
+- `skills/scope-browser` — agent skill teaching coding agents Co-Dev verification, the DevTools debugging loop, UI pinning, and human-in-the-loop login/CAPTCHA handoff
 - `tools/ui-pin-vite` — Vite plugin (`stamp.js`) and reference React fixture for `data-src` source-line pinning
 
 ## Build & Run
@@ -77,6 +84,15 @@ TAB=$(scope-ctx open http://localhost:5173 --side --viewport mobile | head -1)
 scope-ctx viewport "$TAB" ipad --landscape       # iphone | iphone-se | pixel | ipad | 390x844 | desktop
 scope-ctx dock --side left --new-window          # dock a separate side window beside your terminal
 
+# Agent-Native DevTools (read-only, any tab; [tab] defaults to the active tab)
+scope-ctx console [tab] --level error            # JS errors + unhandled rejections with stack traces
+scope-ctx net [tab] --failed                     # failed requests (r1, r2…); --filter /api/ to narrow
+scope-ctx net-body <tab> r3                      # redacted headers + request/response body (16KB max)
+scope-ctx inspect [tab] @e3                      # box model, styles, parents, visibility, coveredBy
+scope-ctx inspect [tab] ".checkout > button"     # same, by CSS selector
+scope-ctx audit [tab]                            # Web Vitals, overflow offenders, broken images, a11y, CPU/RSS, errors
+scope-ctx storage [tab]                          # localStorage/sessionStorage keys & sizes, cookie flags (never values)
+
 # UI Pinning (⌥⇧I)
 scope-ctx pins                                   # list open UI pins
 scope-ctx pin-shot p001 /tmp/p001.png            # fetch cropped pin screenshot
@@ -103,6 +119,7 @@ scope-ctx pin-done p001 "Fixed"                  # mark pin done (updates browse
 ## Docs
 
 - [CHANGELOG.md](CHANGELOG.md) — release notes and notable changes
+- [docs/plans/M7-agent-devtools.md](docs/plans/M7-agent-devtools.md) — Agent-Native DevTools & Website Observability design
 - [docs/plans/M6-mobile-and-side-dock.md](docs/plans/M6-mobile-and-side-dock.md) — Mobile Web Viewport & Terminal Side-Window Docking design
 - [docs/plans/M5-browser-use.md](docs/plans/M5-browser-use.md) — First-Class Browser Use & Autopilot design
 - [skills/scope-browser/SKILL.md](skills/scope-browser/SKILL.md) — Agent Co-Browse / Co-Dev / Handover workflow skill
