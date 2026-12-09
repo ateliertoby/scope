@@ -3,29 +3,36 @@
 A native macOS browser built with **Swift + AppKit** on **CEF (Chromium 156)**, designed around two core pillars:
 
 1. **Observability & Resource Discipline**: real-time per-tab CPU / RSS / network attribution (`⌘⇧E`) and aggressive tab hibernation (`0.6 MB` for 9 hibernated tabs, ~39ms local restore).
-2. **Agent Co-View & First-Class Browser Use**: making the browser a shared live workspace between human and AI coding/research agents — native `⌥⇧I` point/box UI pinning with true pixel screenshots, an authenticated local bridge (`127.0.0.1:19222`), and a Tesla-style **Autopilot Handover / Takeover** model so agents can open background tabs, snapshot interactive `@eN` refs, and drive real native inputs while the user can watch live or take back control instantly.
+2. **Agent Co-View & First-Class Browser Use**: making the browser a shared live workspace between human and AI coding/research agents — native `⌥⇧I` point/box UI pinning with true pixel screenshots, an authenticated local bridge (`127.0.0.1:19222`), a Tesla-style **Co-Pilot (`autopilot`) / Full Self-Driving (`fsd`)** control model, true mobile viewport emulation with fit-window sizing, and automatic terminal side-window docking.
 
 ## Features
 
-- **Native macOS Shell**: compact tab strip + permanent navigation toolbar (`←`, `→`, `↻`/`✕`, omnibox, pin mode, Autopilot handover/takeover toggle & observability panel), downloads popover (`⌥⌘L`), find bar (`⌘F`), SQLite session restore.
+- **Native macOS Shell**: compact tab strip + permanent navigation toolbar (`←`, `→`, `↻`/`✕`, omnibox, mobile viewport toggle, pin mode, Autopilot/FSD handover/takeover toggle & observability panel; compacts cleanly down to `360pt` width), downloads popover (`⌥⌘L`), find bar (`⌘F`), SQLite session restore.
 - **Omnibox & History**: SQLite browsing history with frecency ranking, dropdown suggestions, and Safari-style inline URL autocomplete.
 - **Native DevTools**: full Chromium DevTools window (`⌥⌘I` or right-click "Inspect Element").
-- **Autopilot Browser Use (Handover / Takeover)**:
-  - Every tab has an explicit `manual` or `autopilot` control state. Agents open background `autopilot` tabs by default (accent badge + border in the tab strip, protected from hibernation) without stealing your focus.
-  - Click the toolbar steering-wheel button to hand over your current tab to an agent; click, scroll, type, or press `Esc` at any moment for instant manual takeover (subsequent agent writes are rejected with `409 Conflict`).
+- **Three-Tier Driving Model (Manual / Co-Pilot / FSD)**:
+  - **`manual`**: human control; agents are read-only (`409 Conflict` on any write).
+  - **`autopilot` (Co-Pilot, default)**: agents open background tabs (blue badge + border, protected from hibernation) or take a handed-over user tab via the toolbar steering-wheel button. Any human click, scroll, keystroke in the page, or single `Esc` immediately takes back control.
+  - **`fsd` (`open --fsd`, Full Self-Driving)**: agent-opened tabs only (purple badge + border + lock-shield icon) designed for automated E2E runs. Accidental clicks, scrolls, and keystrokes in the page are swallowed so watching a test never aborts it; deliberate human takeover requires pressing `Esc` twice within `1.0s` (ignoring key repeats) or clicking the toolbar FSD button twice within `1.5s` (1st press arms orange confirmation).
   - Low-token interactive snapshots (`GET /tabs/:id/snapshot` → `@e1`, `@e2`… with password inputs redacted) and structured native actions (`navigate`, `click`, `type`, `press`, `scroll`, `wait`, `reload`, `back`, `forward`) dispatched through CEF/CDP with a subtle visual highlight ring — no arbitrary `eval` endpoint.
-- **Local Live Context Bridge**: loopback HTTP server (`127.0.0.1:19222`, Bearer token in `~/.config/scope/bridge-token`, `Host`/`Origin` validated) supporting multi-tab inspection and paired with `scripts/scope-ctx` and the `scope-browser` agent skill.
+- **True Mobile Web Viewport & Fit-Window Sizing (`⌥⌘M`)**:
+  - Real CEF/CDP device emulation (`Emulation.setDeviceMetricsOverride`, `setUserAgentOverride`, `setTouchEmulationEnabled`) for `iPhone 16` (`393×852 @3x`), `iPhone SE` (`375×667 @2x`), `Pixel 9` (`412×915`), `iPad` (`768×1024`), custom `WxH`, and Portrait/Landscape rotation.
+  - Switching to a mobile viewport automatically resizes the window to wrap the device width (down to `360pt`, zero wasted grey canvas) without polluting desktop frame autosave, and restores the saved desktop frame when switching back.
+- **Terminal Side-Window Docking & Auto Cold-Start**:
+  - `scope-ctx open <url> --side` (or `scope-ctx dock`) locates the caller's terminal or IDE window via PID / `__CFBundleIdentifier` / `NSWorkspace` using `CGWindowListCopyWindowInfo` (no Screen Recording or Accessibility permissions required) and docks Scope neatly beside it without stealing keyboard focus (add `--new-window` for a separate secondary side window).
+  - If `Scope.app` is not running, `scope-ctx open` and `scope-ctx dock` automatically cold-start it in the background (`open -g ... --args --background`) and replace any lonely initial blank tab.
+- **Local Live Context Bridge**: loopback HTTP server (`127.0.0.1:19222`, Bearer token in `~/.config/scope/bridge-token`, `Host`/`Origin` validated) supporting cross-window tab lookup and paired with `scripts/scope-ctx` and the `scope-browser` agent skill.
 - **Native Point / Box Pinning (`⌥⇧I`)**: Shadow DOM overlay that works on any page (with automatic `file:line:col` attribution when `data-src` is present), pixel-accurate cropped screenshots, and bidirectional `done` / `wontfix` status sync.
 
 ## Architecture
 
 Enforced via SwiftPM targets in `Package.swift`:
 
-- `Sources/Content` — engine-agnostic `ContentSurface` protocol
-- `Sources/Browser` — pure Swift browser domain (`TabStore`, `SessionStore`, `ResourceLedger`, `Hibernation`, `History`, `PinStore`, `BridgeHTTP`, `PageSnapshotScript`)
+- `Sources/Content` — engine-agnostic `ContentSurface` protocol & `ViewportEmulation`
+- `Sources/Browser` — pure Swift browser domain (`TabStore`, `SessionStore`, `ResourceLedger`, `Hibernation`, `History`, `PinStore`, `BridgeHTTP`, `PageSnapshotScript`, `ViewportProfile`, `WindowDockPlanner`)
 - `Sources/CEFKit` & `Sources/CEFHelper` — ObjC++ isolation boundary around CEF 156
 - `Sources/CEFContent` — `ContentSurface` implementation backed by `CEFKit`
-- `Sources/Shell` — macOS AppKit shell (`BrowserWindowController`, `NavigationToolbarView`, `OmniboxView`, `AgentBridgeServer`, `AutopilotTakeover`, `PinCoordinator`, observability panel)
+- `Sources/Shell` — macOS AppKit shell (`BrowserWindowController`, `NavigationToolbarView`, `OmniboxView`, `AgentBridgeServer`, `AutopilotTakeover`, `FSDTakeoverGate`, `WindowDocking`, `PinCoordinator`, observability panel)
 - `skills/scope-browser` — agent skill teaching coding agents Co-Dev verification, UI pinning, and human-in-the-loop login/CAPTCHA handoff
 - `tools/ui-pin-vite` — Vite plugin (`stamp.js`) and reference React fixture for `data-src` source-line pinning
 
@@ -47,23 +54,28 @@ open build/Scope.app
 
 ## Agent CLI (`scope-ctx`)
 
-While `Scope.app` is running, any terminal or coding agent can inspect or drive tabs via `scope-ctx` (or `./scripts/scope-ctx` without installing):
+Any terminal or coding agent can inspect or drive tabs via `scope-ctx` (or `./scripts/scope-ctx` without installing). `open` and `dock` auto-launch `Scope.app` in the background if it is not already running:
 
 ```bash
 # Co-Browse & Inspection (any tab)
-scope-ctx tabs                                   # list tabs with [autopilot] / [agent] tags
+scope-ctx tabs                                   # list tabs with [autopilot] / [fsd] / [mobile] tags
 scope-ctx active                                 # active URL, selection, scroll, clean text
 scope-ctx read <tab>                             # inspect a specific tab without stealing focus
 scope-ctx errors [tab]                           # recent console warnings/errors & failed requests
 scope-ctx shot /tmp/page.png [--tab <tab>]       # true content-area PNG
 
-# Autopilot Browser Use (autopilot tabs only)
-TAB=$(scope-ctx open http://localhost:5173 | head -1)
+# Browser Use: Co-Pilot (default) & FSD (--fsd for E2E runs)
+TAB=$(scope-ctx open http://localhost:5173 --fsd | head -1)
 scope-ctx snapshot "$TAB"                        # list visible interactive elements (@e1, @e2...)
 scope-ctx type "$TAB" @e1 "hello" --clear        # native input (works in background tabs, CJK/emoji safe)
 scope-ctx click "$TAB" @e2                       # scroll into view, flash ring, click
 scope-ctx release "$TAB"                         # hand control back to the user
-scope-ctx close "$TAB"                           # close an agent-owned autopilot tab
+scope-ctx close "$TAB"                           # close an agent-owned tab
+
+# Side-Window Docking & Mobile Viewport
+TAB=$(scope-ctx open http://localhost:5173 --side --viewport mobile | head -1)
+scope-ctx viewport "$TAB" ipad --landscape       # iphone | iphone-se | pixel | ipad | 390x844 | desktop
+scope-ctx dock --side left --new-window          # dock a separate side window beside your terminal
 
 # UI Pinning (⌥⇧I)
 scope-ctx pins                                   # list open UI pins
@@ -80,7 +92,9 @@ scope-ctx pin-done p001 "Fixed"                  # mark pin done (updates browse
 | Previous / Next tab | `⌘⇧[` / `⌘⇧]` (or `⌃⇧Tab` / `⌃Tab`, `⌥⌘←` / `⌥⌘→`) |
 | Back / Forward / Reload / Stop | `⌘[` / `⌘]` / `⌘R` / `⌘.` |
 | Find in page / Next / Previous | `⌘F` / `⌘G` / `⌘⇧G` |
-| Instant Autopilot Takeover (emergency stop) | `Esc` (or click / scroll / type in page) |
+| Toggle Mobile Viewport (right-click 📱 for presets) | `⌥⌘M` |
+| Co-Pilot Takeover (instant stop) | `Esc` (or click / scroll / type in page) |
+| FSD Takeover (deliberate stop) | `Esc` ×2 within `1s` (or toolbar FSD button ×2 within `1.5s`) |
 | Toggle Pin mode (Point / Box) | `⌥⇧I` |
 | Open DevTools | `⌥⌘I` |
 | Toggle Observability panel | `⌘⇧E` |
@@ -89,6 +103,7 @@ scope-ctx pin-done p001 "Fixed"                  # mark pin done (updates browse
 ## Docs
 
 - [CHANGELOG.md](CHANGELOG.md) — release notes and notable changes
+- [docs/plans/M6-mobile-and-side-dock.md](docs/plans/M6-mobile-and-side-dock.md) — Mobile Web Viewport & Terminal Side-Window Docking design
 - [docs/plans/M5-browser-use.md](docs/plans/M5-browser-use.md) — First-Class Browser Use & Autopilot design
 - [skills/scope-browser/SKILL.md](skills/scope-browser/SKILL.md) — Agent Co-Browse / Co-Dev / Handover workflow skill
 - [docs/plans/M4-agent-coview.md](docs/plans/M4-agent-coview.md) — Agent Co-View & Daily-Driver roadmap

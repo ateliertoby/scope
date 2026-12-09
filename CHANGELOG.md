@@ -2,6 +2,28 @@
 
 All notable changes to `scope` are documented in this file.
 
+## [0.3.0] - 2026-12-09
+
+### Added
+- **True Mobile Web Viewport & Fit-Window Sizing (`M6 M1`)**:
+  - Per-tab `ViewportProfile` presets (`iPhone 16` `393×852 @3x`, `iPhone SE` `375×667 @2x`, `Pixel 9` `412×915`, `iPad` `768×1024`, custom `WxH`, and Portrait/Landscape rotation) wired through `ContentSurface` and CEF `ExecuteDevToolsMethod` (`Emulation.setDeviceMetricsOverride`, `setUserAgentOverride`, `setTouchEmulationEnabled`) with pre-creation queuing and hibernation wake re-application.
+  - Fit-window resizing (`ViewportWindowSizing`): lowered `window.minSize.width` to `360pt`, added a compact `NavigationToolbarView` layout below `480pt`, and added a toolbar 📱 viewport toggle (`⌥⌘M`) with preset/rotation context menu that resizes the window to wrap mobile width without polluting desktop frame autosave and restores `savedDesktopFrame` on return to desktop.
+- **Terminal Side-Window Docking & Cross-Window Bridge (`M6 M2`)**:
+  - Pure `WindowDockPlanner` (Quartz-to-AppKit coordinate conversion, right/left/overlap placement with `8pt` gap and `visibleFrame` clamping) paired with `WindowDocking` (`CGWindowListCopyWindowInfo` anchor lookup requiring no Screen Recording or Accessibility permissions).
+  - Exposed `POST /window/dock`, `POST /tabs/:id/viewport` (agent-controlled tabs only; `409` on `manual`), and optional `viewport` on `POST /tabs` (bridge version `m6-m2`), with cross-window tab lookup and app-wide 8-tab agent quota enforcement.
+  - Extended `scripts/scope-ctx` with `dock`, `viewport`, and `open --side [--new-window] [--viewport V] [--landscape]`, plus automatic background cold-start (`open -g ... --args --background`) when Scope is not running.
+- **FSD (Full Self-Driving) Mode with Accidental-Input Protection**:
+  - Added `TabControl.fsd` alongside `manual` and `autopilot` (Co-Pilot) for agent-opened tabs (`--fsd` on `scope-ctx open`, `control: "fsd"` on `POST /tabs` and `POST /window/dock`).
+  - Distinct purple tab/toolbar badge and lock-shield icon; accidental clicks, scrolls, and keystrokes in the page are swallowed without disturbing the test page or aborting the agent.
+  - Deliberate takeover via `FSDTakeoverGate`: press `Esc` twice within `1.0s` (ignoring key repeats) or click the toolbar FSD button twice within `1.5s` (1st press arms orange confirmation).
+  - Updated `scope-ctx --help`, `scope-ctx open --help`, and [`skills/scope-browser/SKILL.md`](skills/scope-browser/SKILL.md) with full Co-Pilot vs. FSD, docking, mobile viewport, and cold-start guidance.
+- **Verification**: expanded the Swift test suite to **55 suites / 600 tests** (0 new compiler warnings), plus live E2E verification of cold-start side-window docking beside the host terminal and real mobile/iPad/desktop viewport switching.
+
+### Fixed
+- **Sandboxed shell anchor resolution (`WindowDocking`, `scope-ctx`)**: send `__CFBundleIdentifier` as `anchor_bundle_id` and fall back through `PID → bundle ID → NSWorkspace.frontmostApplication` so side-window docking locks onto the caller's actual terminal/IDE even when `ps` is blocked inside a sandbox.
+- **Initial mobile navigation timing (`ScopeBrowserView.mm`)**: defer initial URL loading until `cefDidCreateBrowser` applies CDP emulation when a mobile viewport is active.
+- **Cold-start lonely blank tab (`AgentBridgeServer`, `AgentContextProvider`)**: automatically close a window's lone pristine `about:blank` tab after opening a URL via `POST /window/dock`.
+
 ## [0.2.0] - 2026-12-07
 
 ### Added
