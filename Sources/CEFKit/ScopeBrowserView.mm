@@ -1467,12 +1467,15 @@ struct ScopeViewportEmulation {
   if (host == nullptr) {
     return NO;
   }
-  CefMouseEvent ev;
-  ev.x = (int)x;
-  ev.y = (int)y;
-  ev.modifiers = 0;
-  host->SendMouseWheelEvent(ev, (int)deltaX, (int)deltaY);
-  return YES;
+  // 用 CDP 而不是 `SendMouseWheelEvent`：後者在第二個視窗（`--new-window`）會 crash。
+  // 本方法正數 = 向上捲；CDP 跟 DOM `WheelEvent`，正數 = 向下捲，所以要反號。
+  CefRefPtr<CefDictionaryValue> wheel = CefDictionaryValue::Create();
+  wheel->SetString("type", "mouseWheel");
+  wheel->SetInt("x", (int)x);
+  wheel->SetInt("y", (int)y);
+  wheel->SetInt("deltaX", (int)-deltaX);
+  wheel->SetInt("deltaY", (int)-deltaY);
+  return host->ExecuteDevToolsMethod(0, "Input.dispatchMouseEvent", wheel) != 0;
 }
 
 - (BOOL)sendKeyPressWithWindowsKeyCode:(NSInteger)windowsKeyCode

@@ -22,10 +22,10 @@ public final class SnapshotStore {
     /// 像素寬上限。
     public static let defaultMaxWidth = 2400
     /// 最多留幾個檔（由最舊開始刪）。
-    public static let defaultMaxFiles = 40
-    public static let defaultMaxAge: TimeInterval = 7 * 24 * 60 * 60
+    public nonisolated static let defaultMaxFiles = 40
+    public nonisolated static let defaultMaxAge: TimeInterval = 7 * 24 * 60 * 60
     /// 整個目錄的硬上限；只有 `maxFiles` 不夠。
-    public static let defaultMaxTotalBytes = 60 * 1024 * 1024
+    public nonisolated static let defaultMaxTotalBytes = 60 * 1024 * 1024
 
     public let directory: URL
     public let maxBytes: Int
@@ -175,6 +175,10 @@ public final class SnapshotStore {
 
     @discardableResult
     public func delete(named name: String) -> Bool {
+        Self.delete(named: name, in: directory)
+    }
+
+    private nonisolated static func delete(named name: String, in directory: URL) -> Bool {
         let url = directory.appending(path: name)
         guard FileManager.default.fileExists(atPath: url.path) else { return false }
         do {
@@ -204,7 +208,18 @@ public final class SnapshotStore {
     /// **最新那一個不會只因為太大而被刪**，否則剛寫完就會刪掉自己。
     @discardableResult
     public func prune(now: Date = Date()) -> Int {
-        let entries = fileEntries()
+        Self.prune(directory: directory, maxFiles: maxFiles, maxAge: maxAge,
+                   maxTotalBytes: maxTotalBytes, now: now)
+    }
+
+    /// 同一份規則的 **`nonisolated`** 版本：休眠在背景佇列寫完之後直接呼叫。
+    @discardableResult
+    public nonisolated static func prune(directory: URL,
+                                         maxFiles: Int = SnapshotStore.defaultMaxFiles,
+                                         maxAge: TimeInterval = SnapshotStore.defaultMaxAge,
+                                         maxTotalBytes: Int = SnapshotStore.defaultMaxTotalBytes,
+                                         now: Date = Date()) -> Int {
+        let entries = fileEntries(in: directory)
         guard !entries.isEmpty else { return 0 }
 
         let sorted = entries.sorted { $0.created > $1.created }
@@ -216,7 +231,7 @@ public final class SnapshotStore {
             let tooOld = now.timeIntervalSince(entry.created) > maxAge
             let tooBig = keptBytes + entry.bytes > maxTotalBytes && index > 0
             if tooMany || tooOld || tooBig {
-                if delete(named: entry.name) { removed += 1 }
+                if delete(named: entry.name, in: directory) { removed += 1 }
             } else {
                 keptBytes += entry.bytes
             }
@@ -252,7 +267,9 @@ public final class SnapshotStore {
         let created: Date
     }
 
-    private func fileEntries() -> [Entry] {
+    private func fileEntries() -> [Entry] { Self.fileEntries(in: directory) }
+
+    private nonisolated static func fileEntries(in directory: URL) -> [Entry] {
         let urls = (try? FileManager.default.contentsOfDirectory(
             at: directory,
             includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
@@ -264,7 +281,7 @@ public final class SnapshotStore {
             let modified = values?.contentModificationDate ?? .distantPast
             return Entry(name: url.lastPathComponent,
                          bytes: values?.fileSize ?? 0,
-                         created: Self.captureDate(fromName: url.lastPathComponent) ?? modified)
+                         created: captureDate(fromName: url.lastPathComponent) ?? modified)
         }
     }
 
@@ -275,7 +292,7 @@ public final class SnapshotStore {
     }
 
     /// 解析不到回 nil。
-    static func captureDate(fromName name: String) -> Date? {
+    nonisolated static func captureDate(fromName name: String) -> Date? {
         guard name.hasSuffix(".png") else { return nil }
         let stem = String(name.dropLast(4))
         guard let dash = stem.lastIndex(of: "-") else { return nil }

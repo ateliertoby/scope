@@ -2164,19 +2164,33 @@ extension BrowserWindowController: HibernationWorker {
             let data: Data
             let directory: URL
             let name: String
+            let maxFiles: Int
+            let maxAge: TimeInterval
+            let maxTotalBytes: Int
             let completion: @MainActor (String?) -> Void
             init(data: Data, directory: URL, name: String,
+                 maxFiles: Int, maxAge: TimeInterval, maxTotalBytes: Int,
                  completion: @escaping @MainActor (String?) -> Void) {
                 self.data = data
                 self.directory = directory
                 self.name = name
+                self.maxFiles = maxFiles
+                self.maxAge = maxAge
+                self.maxTotalBytes = maxTotalBytes
                 self.completion = completion
             }
         }
         let box = Box(data: frame.data, directory: snapshots.directory, name: name,
+                      maxFiles: snapshots.maxFiles, maxAge: snapshots.maxAge,
+                      maxTotalBytes: snapshots.maxTotalBytes,
                       completion: completion)
         DispatchQueue.global(qos: .utility).async {
             let ok = SnapshotStore.writeEncoded(box.data, directory: box.directory, name: box.name)
+            if ok {
+                // `writeEncoded` 不會清理，要自己叫，否則 crash 留下的孤兒檔會一直累積。
+                SnapshotStore.prune(directory: box.directory, maxFiles: box.maxFiles,
+                                    maxAge: box.maxAge, maxTotalBytes: box.maxTotalBytes)
+            }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     if ok {

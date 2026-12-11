@@ -283,6 +283,39 @@ struct SnapshotStoreTests {
         #expect(tighter.fileCount == 1)
     }
 
+    @Test("writeEncoded 之後在背景呼叫靜態 prune：三個上限都生效（休眠走的就是這條路）")
+    func staticPruneEnforcesLimitsOffInstance() async throws {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let data = Data(repeating: 0xAB, count: 1000)
+
+        /// 寫 5 個檔（索引 0 最新，每個相隔 10 秒），離開 main actor 清理，回傳留下的索引。
+        func survivors(maxFiles: Int = 100,
+                       maxAge: TimeInterval = .greatestFiniteMagnitude,
+                       maxTotalBytes: Int = .max) async throws -> [Int] {
+            let dir = FileManager.default.temporaryDirectory
+                .appending(path: "scope-snapshot-tests-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let names = (0..<5).map {
+                SnapshotStore.name(tabID: UUID(), now: now.addingTimeInterval(Double($0) * -10))
+            }
+            let removed = await Task.detached {
+                for name in names {
+                    #expect(SnapshotStore.writeEncoded(data, directory: dir, name: name))
+                }
+                return SnapshotStore.prune(directory: dir, maxFiles: maxFiles, maxAge: maxAge,
+                                           maxTotalBytes: maxTotalBytes, now: now)
+            }.value
+            let left = Set(try FileManager.default.contentsOfDirectory(atPath: dir.path))
+            #expect(removed == names.count - left.count)
+            return names.indices.filter { left.contains(names[$0]) }
+        }
+
+        #expect(try await survivors() == [0, 1, 2, 3, 4], "前提：沒有超過上限就一個都不刪")
+        #expect(try await survivors(maxFiles: 2) == [0, 1])
+        #expect(try await survivors(maxAge: 25) == [0, 1, 2])
+        #expect(try await survivors(maxTotalBytes: 3500) == [0, 1, 2])
+    }
+
     @Test("檔名裡的時間就是「幾時拍」，不是檔案修改時間")
     func ageUsesFilenameTimestamp() throws {
         let store = makeStore()
