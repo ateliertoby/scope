@@ -17,7 +17,8 @@ import Browser
 /// 為甚麼 secondary 不寫會話：C4 的 schema 沒有「視窗」這一維（一張
 /// `session_tabs` 表，`is_active` 只有一個）。兩個視窗都寫的話，最後寫的
 /// 那個會把另一個的分頁清單蓋掉 —— 使用者下次啟動會少一批分頁，而且
-/// 完全看不出原因。多視窗的會話要加 `window_id` 欄，那是 M1.5 之後的事。
+/// 完全看不出原因。secondary 的分頁與 frame 在退出時另外寫進 `windows.json`
+/// （`WindowSessionStore`），啟動時由 `restoreSecondaryWindows` 開回來。
 @MainActor
 final class WindowManager {
 
@@ -29,7 +30,14 @@ final class WindowManager {
     private weak var docked: BrowserWindowController?
     private var observers: [ObjectIdentifier: NSObjectProtocol] = [:]
 
-    private init() {}
+    /// 使用者上一次在 Scope 裡點擊／打字／捲動的時間。
+    private(set) var lastUserInteraction: Date = .distantPast
+    private var interactionMonitor: Any?
+    /// 已經答應重啟、正在退出。再來一次的話會開出兩個新實例。
+    private var isRelaunching = false
+
+    /// 產品只用 `shared`；測試自己建一個，不碰全域狀態。
+    init() {}
 
     // MARK: - 註冊
 
@@ -221,9 +229,11 @@ final class WindowManager {
 
     // MARK: - 生命週期
 
-    /// ⌘Q 之前寫最後一次會話。**只有 primary** 有東西要寫。
+    /// ⌘Q／自我重啟之前寫最後一次：primary 寫 `session.db`，
+    /// 各視窗的 frame 與 secondary 的分頁寫 `windows.json`。
     func prepareForTermination() {
         primary?.prepareForTermination()
+        saveWindowSession()
     }
 
     /// Dock 圖示被按（或 reopen）時：主視窗不見了就弄回來。
@@ -235,5 +245,175 @@ final class WindowManager {
     func showPrimary() {
         guard let primary else { return }
         primary.ensureVisible()
+    }
+}
+
+// MARK: - 多視窗恢復
+
+extension WindowManager {
+
+    func windowSessionSnapshot() -> WindowSessionSnapshot {
+        // 全螢幕的 frame 是整個螢幕，不是使用者擺的大小：不記，交給 autosave。
+        let primaryFrame = primary.flatMap { controller in
+            controller.window?.styleMask.contains(.fullScreen) == true ? nil : controller.restorableFrame
+        }
+        // 不看 `isVisible`：縮到 Dock 或 ⌘H 隱藏時它也是 false，而那些視窗仍然開著。
+        // 真正關掉的 secondary 已經由 `observeClose` 移出 `controllers`。
+        let secondaries = controllers.filter { $0 !== primary }.compactMap { controller in
+            controller.restorableFrame.map {
+                SecondaryWindowSnapshot(frame: WindowFrameSnapshot($0), session: controller.sessionSnapshot())
+            }
+        }
+        return WindowSessionSnapshot(primaryFrame: primaryFrame.map { WindowFrameSnapshot($0) },
+                                     secondaryWindows: secondaries.filter { !$0.tabs.isEmpty })
+    }
+
+    func saveWindowSession(to store: WindowSessionStore? = BrowserWindowController.windowSessionStore) {
+        guard let store else { return }
+        do {
+            try store.save(windowSessionSnapshot())
+        } catch {
+            NSLog("[scope] 視窗清單寫入失敗（%@）：%@", store.url.path, String(describing: error))
+        }
+    }
+
+    /// 啟動時把上一次的 secondary 視窗開回來，並還原 primary 的位置。
+    ///
+    /// `background`：由 `scope-ctx` 冷啟動或自我重啟而來，不搶鍵盤焦點。
+    func restoreSecondaryWindows(background: Bool,
+                                 from store: WindowSessionStore? = BrowserWindowController.windowSessionStore) {
+        guard let snapshot = store?.load() else { return }
+        let screens = NSScreen.screens.map(\.visibleFrame)
+        if let window = primary?.window, let frame = snapshot.primaryFrame?.clamped(to: screens) {
+            window.setFrame(frame, display: true)
+        }
+        let restored = snapshot.secondaryWindows.prefix(WindowSessionSnapshot.maxSecondaryWindows)
+            .compactMap { makeRestoredWindow($0, visibleFrames: screens) }
+        guard !restored.isEmpty else { return }
+        NSLog("[scope] 恢復 %d 個額外視窗", restored.count)
+        for controller in restored {
+            if background {
+                controller.window?.orderFrontRegardless()
+            } else {
+                controller.window?.makeKeyAndOrderFront(nil)
+            }
+        }
+        // 最後一個開的會變成 key；還給主視窗，否則 ⌘T 與 `open` 會落在隨便一個視窗。
+        if !background { primary?.window?.makeKeyAndOrderFront(nil) }
+    }
+
+    /// 建好但未顯示。沒有任何恢復得回來的分頁時回 nil。
+    func makeRestoredWindow(_ snapshot: SecondaryWindowSnapshot,
+                            visibleFrames: [CGRect]) -> BrowserWindowController? {
+        let plan = snapshot.restorePlan
+        guard !plan.isEmpty else { return nil }
+        let controller = BrowserWindowController(mode: .secondary)
+        controllers.append(controller)
+        observeClose(of: controller)
+        // frame 先定好才載入：頁面第一次排版就用對的寬度。
+        if let frame = snapshot.frame.clamped(to: visibleFrames) {
+            controller.window?.setFrame(frame, display: false)
+        }
+        controller.restoreTabs(plan)
+        return controller
+    }
+}
+
+// MARK: - 自我重啟
+
+extension WindowManager {
+
+    /// 退出之前等舊進程消失，再開新的。`$1` = 舊 pid、`$2` = .app 路徑，其餘原樣交給
+    /// `open`。**路徑只用位置參數傳**，不可以拼進這個字串（路徑可以含引號與 `$()`）。
+    ///
+    /// 一定要等：兩個實例同時活著會搶 CEF 的 profile 鎖與 bridge 的 port。
+    private static let waitForExit =
+        "i=0; while kill -0 \"$1\" 2>/dev/null && [ \"$i\" -lt 100 ]; do sleep 0.1; i=$((i+1)); done; "
+
+    static func relaunchArguments(pid: Int32, appPath: String, activate: Bool) -> [String] {
+        let open = activate
+            ? "exec /usr/bin/open -n \"$2\""
+            : "exec /usr/bin/open -g -n \"$2\" --args --background"
+        return ["-c", waitForExit + open, "scope-relaunch", String(pid), appPath]
+    }
+
+    /// 開始記錄使用者活動。只看不改，事件原樣返回。
+    func startTrackingUserInteraction() {
+        guard interactionMonitor == nil else { return }
+        interactionMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown, .scrollWheel]
+        ) { [weak self] event in
+            MainActor.assumeIsolated { self?.noteUserInteraction() }
+            return event
+        }
+    }
+
+    /// 也由 `ScopeApplication.sendEvent` 直接呼叫：它自己吃掉的事件（Takeover、
+    /// 切分頁快捷鍵）不會走到 `super.sendEvent`，監聽器不保證見得到。
+    func noteUserInteraction() {
+        lastUserInteraction = Date()
+    }
+
+    func relaunchStatus() -> RelaunchStatus {
+        RelaunchStatus(
+            // 單元測試沒有建立 NSApplication，所以用 optional chaining。
+            isAppActive: NSApp?.isActive ?? false,
+            secondsSinceLastUserInteraction: lastUserInteraction == .distantPast
+                ? .infinity : max(0, Date().timeIntervalSince(lastUserInteraction)),
+            hasOpenJSDialog: controllers.contains(where: \.hasOpenJSDialog),
+            hasActiveDownload: controllers.contains(where: \.hasActiveDownload))
+    }
+
+    /// `POST /app/relaunch`：忙碌時 409，否則重啟。
+    func requestRelaunch(_ request: BridgeRelaunchRequest) -> Result<BridgeRelaunchPayload, BridgeActionError> {
+        switch RelaunchGuard.evaluate(relaunchStatus(), idleThreshold: request.idleSeconds, force: request.force) {
+        case .busy(let reason):
+            return .failure(BridgeActionError(status: 409, message: reason))
+        case .allow:
+            return performRelaunch(activate: request.activate)
+        }
+    }
+
+    func performRelaunch(activate: Bool, appPath: String = Bundle.main.bundlePath)
+        -> Result<BridgeRelaunchPayload, BridgeActionError> {
+        guard appPath.hasSuffix(".app"), FileManager.default.fileExists(atPath: appPath) else {
+            return .failure(BridgeActionError(status: 503, message: "not running from a .app bundle"))
+        }
+        guard !isRelaunching else {
+            return .failure(BridgeActionError(status: 409, message: "relaunch already in progress"))
+        }
+        isRelaunching = true
+        prepareForTermination()
+
+        let pid = ProcessInfo.processInfo.processIdentifier
+        // 等 100ms 讓 HTTP 回應送完。用 `Timer` 而不是 `DispatchQueue.main`：CEF 的
+        // 訊息泵不保證抽主隊列（見 `ScopeBrowserView.mm` 的 `scheduleViewTeardown`）。
+        let timer = Timer(timeInterval: 0.1, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: "/bin/sh")
+                process.arguments = Self.relaunchArguments(pid: pid, appPath: appPath, activate: activate)
+                process.standardInput = FileHandle.nullDevice
+                process.standardOutput = FileHandle.nullDevice
+                process.standardError = FileHandle.nullDevice
+                do {
+                    try process.run()
+                } catch {
+                    // 沒有人會把我們開回來，所以不可以退出。
+                    NSLog("[scope] 重啟失敗，繼續執行：%@", String(describing: error))
+                    self?.isRelaunching = false
+                    return
+                }
+                NSApp.terminate(nil)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+
+        let secondaries = controllers.filter { $0 !== primary && $0.tabCount > 0 }
+        return .success(BridgeRelaunchPayload(
+            pid: pid,
+            buildId: AgentBridgeServer.buildID,
+            windowCount: secondaries.count + (primary == nil ? 0 : 1),
+            tabCount: secondaries.reduce(primary?.tabCount ?? 0) { $0 + $1.tabCount }))
     }
 }

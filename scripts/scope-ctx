@@ -3,7 +3,7 @@
 
 用法（<tab> = `scope-ctx tabs` 列出的完整 UUID）：
   讀取
-  scope-ctx health                             bridge 是否在線
+  scope-ctx health                             bridge 是否在線、build ID、使用者是否在用
   scope-ctx tabs [--json]                      所有分頁（* = 目前分頁；印出 tab ID）
   scope-ctx active [--max-chars N] [--json]    目前分頁：網址、捲動、選取文字、正文
   scope-ctx read <tab> [--max-chars N] [--json] 指定分頁（同 active 格式）
@@ -44,6 +44,12 @@
   scope-ctx dock [--side auto|right|left] [--width N] [--viewport V] [--landscape]
                  [--new-window] [--activate]   把 Scope 停靠在目前的終端機／IDE 旁邊
 
+  更新
+  scope-ctx relaunch [--force] [--idle-seconds N] [--activate] [--json]
+                                               重啟到磁碟上的最新 build，並恢復所有視窗與分頁
+                                               （分頁 ID 會變）。使用者正在用 → 退出碼 2
+  open／dock 發現磁碟上有較新的 build 時會自動做同一件事；使用者正在用就跳過，不會失敗。
+
   動作（POST /tabs/<tab>/act，只對 [autopilot]／[fsd] 分頁生效；都可加 --json）
   scope-ctx nav <tab> <url>                    導航（只收 http/https）
   scope-ctx reload|back|forward <tab>
@@ -66,6 +72,7 @@
   SCOPE_BRIDGE_TOKEN_PATH  預設 ~/.config/scope/bridge-token
   SCOPE_APP_PATH           自動冷啟動時優先使用的 Scope.app 路徑
   SCOPE_NO_AUTO_LAUNCH     設為任意非空值時停用 open／dock 自動冷啟動
+  SCOPE_NO_AUTO_RELAUNCH   設為任意非空值時停用 open／dock 自動重啟到最新 build
 
 只用 Python 3 標準庫。輸出刻意精簡（給 Agent 讀，省 token）；要原始 JSON 加 --json。
 """
@@ -73,6 +80,7 @@
 import argparse
 import json
 import os
+import plistlib
 import re
 import stat
 import subprocess
@@ -90,10 +98,21 @@ REF_RE = re.compile(r"^@?e[1-9][0-9]{0,4}$")
 REQ_RE = re.compile(r"^r[1-9][0-9]{0,8}$")
 # 比 bridge 最長的 act（wait 5s + 定位／JS）寬鬆，避免 urllib 先逾時。
 REQUEST_TIMEOUT = 15
+RELAUNCH_TIMEOUT = 12.0
+EXIT_BUSY = 2
 
 
 class CtxError(Exception):
     pass
+
+
+class CtxHTTPError(CtxError):
+    """Scope 有回應，但拒絕了。"""
+
+    def __init__(self, status, detail):
+        super().__init__(f"HTTP {status}: {detail}")
+        self.status = status
+        self.detail = detail
 
 
 def token_path():
@@ -167,7 +186,7 @@ def request(path, expect_json=True, method="GET", body=None, timeout=REQUEST_TIM
         if error.code == 401:
             raise CtxError("token rejected (401). Scope may have restarted with a new token "
                            "that this token file doesn't match.")
-        raise CtxError(f"HTTP {error.code}: {detail or error.reason}")
+        raise CtxHTTPError(error.code, detail or error.reason)
     except urllib.error.URLError as error:
         reason = getattr(error, "reason", error)
         if isinstance(reason, ConnectionRefusedError):
@@ -208,6 +227,14 @@ def cmd_health(args):
     if args.json:
         return dump(data)
     print(f"ok ({data.get('version', '?')}) on 127.0.0.1:{port()}")
+    running = data.get("buildId")
+    disk = disk_build_id(running_app_path(data))
+    stale = f" (stale: disk has {one_line(disk, 80)})" if disk and disk != running else ""
+    print(f"build {one_line(running or 'unknown', 80)}{stale}")
+    if data.get("userActive") is not None:
+        idle = data.get("idleSeconds")
+        seen = f"last input {idle:.0f}s ago" if idle is not None else "no input since launch"
+        print(f"user {'active' if data['userActive'] else 'idle'} ({seen})")
 
 
 def tab_id(raw):
@@ -767,16 +794,118 @@ def find_app_bundle():
 
 
 def probe_health():
+    """`/health` 的內容；連不上回 None。每次都重讀 token（重啟之後會換）。"""
     try:
-        request("/health", timeout=1.0)
-        return True
+        data = request("/health", timeout=1.0)
     except CtxError:
+        return None
+    return data if isinstance(data, dict) else {}
+
+
+# --- Build 新鮮度與自我重啟 ---
+
+def disk_build_id(app_path):
+    """<app>/Contents/Info.plist 的 ScopeBuildID；沒有就 None。"""
+    if not app_path:
+        return None
+    try:
+        with open(os.path.join(app_path, "Contents", "Info.plist"), "rb") as handle:
+            value = plistlib.load(handle).get("ScopeBuildID")
+    except Exception:  # 沒有檔案、build 到一半、壞 plist：一律當成不知道。
+        return None
+    return value if isinstance(value, str) and value else None
+
+
+def running_app_path(health):
+    """正在跑的那一份 .app。不可以用 find_app_bundle() 猜：重啟開回來的是它自己，
+    比錯另一份的話永遠是「過期」，每次 open 都會重啟。"""
+    return health.get("appPath") or find_app_bundle()
+
+
+def wait_for_relaunch(old_pid, timeout=RELAUNCH_TIMEOUT):
+    """等新進程的 /health；逾時回 None。"""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        health = probe_health()
+        if health and health.get("pid") not in (None, old_pid):
+            return health
+        time.sleep(0.15)
+    return None
+
+
+def ensure_fresh(health):
+    """磁碟上有較新的 build 就重啟。回 False = 重啟了但沒有等到它回來。
+
+    任何拒絕都只提示、不失敗：舊 build 仍然可以用。
+    """
+    if os.environ.get("SCOPE_NO_AUTO_RELAUNCH"):
+        return True
+    app = running_app_path(health)
+    disk = disk_build_id(app)
+    if not disk or disk == health.get("buildId"):
+        return True
+    name = one_line(disk, 80)
+
+    def skipped(reason):
+        print(f"[scope-ctx] note: newer build {name} available, skipped relaunch "
+              f"({one_line(reason, 200)})", file=sys.stderr)
+        return True
+
+    # build-app.sh 一早就蓋了 build ID，最後才簽名。未簽完就重啟會開到半成品。
+    if not os.path.exists(os.path.join(app, "Contents", "_CodeSignature", "CodeResources")):
+        return skipped("build still in progress")
+    try:
+        data = request("/app/relaunch", method="POST", body={"force": False, "activate": False})
+    except CtxHTTPError as error:
+        if error.status in (404, 405):
+            return skipped("the running build is too old to relaunch itself; quit and reopen Scope")
+        return skipped(error.detail)
+    except CtxError as error:
+        return skipped(str(error))
+    fresh = wait_for_relaunch(data.get("pid"))
+    if fresh is None:
+        print(f"[scope-ctx] warning: Scope did not come back within {RELAUNCH_TIMEOUT:.0f}s "
+              "after relaunching", file=sys.stderr)
         return False
+    print(f"[scope-ctx] relaunched Scope to latest build {one_line(fresh.get('buildId') or '?', 80)}",
+          file=sys.stderr)
+    return True
+
+
+def cmd_relaunch(args):
+    old = request("/health")
+    body = {"force": args.force, "activate": args.activate}
+    if args.idle_seconds is not None:
+        body["idleSeconds"] = args.idle_seconds
+    try:
+        data = request("/app/relaunch", method="POST", body=body)
+    except CtxHTTPError as error:
+        if error.status == 409:
+            if args.json:
+                dump({"status": "busy", "reason": error.detail})
+            else:
+                print(f"scope-ctx: busy, not relaunched: {one_line(error.detail, 200)} "
+                      "(--force overrides)", file=sys.stderr)
+            return EXIT_BUSY
+        if error.status in (404, 405):
+            raise CtxError("the running Scope is too old to relaunch itself; quit and reopen it once")
+        raise
+    new = wait_for_relaunch(data.get("pid") or old.get("pid"))
+    if new is None:
+        raise CtxError(f"Scope quit but did not come back within {RELAUNCH_TIMEOUT:.0f}s")
+    if args.json:
+        return dump({"status": "relaunched", "oldPid": data.get("pid"), "newPid": new.get("pid"),
+                     "oldBuildId": old.get("buildId"), "newBuildId": new.get("buildId"),
+                     "windowCount": data.get("windowCount"), "tabCount": data.get("tabCount")})
+    print(f"ok relaunched ({one_line(old.get('buildId') or '?', 80)} -> "
+          f"{one_line(new.get('buildId') or '?', 80)}, "
+          f"{data.get('windowCount', 0)} windows, {data.get('tabCount', 0)} tabs)")
 
 
 def ensure_running(activate=False, timeout=10.0):
-    """Bridge 不在線時自動冷啟動 Scope.app，等 /health 就緒再繼續。"""
-    if probe_health():
+    """Bridge 不在線時自動冷啟動 Scope.app；在線但有較新的 build 就先重啟。"""
+    health = probe_health()
+    if health is not None and ensure_fresh(health):
         return
     if os.environ.get("SCOPE_NO_AUTO_LAUNCH"):
         return
@@ -795,7 +924,7 @@ def ensure_running(activate=False, timeout=10.0):
         return
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if probe_health():
+        if probe_health() is not None:
             return
         time.sleep(0.15)
 
@@ -998,7 +1127,10 @@ def cmd_pin_shot(args):
 
 def main(argv=None):
     auto_launch = ("If Scope is not running, it is cold-started in the background first\n"
-                   "(SCOPE_APP_PATH picks the app; SCOPE_NO_AUTO_LAUNCH=1 disables this).")
+                   "(SCOPE_APP_PATH picks the app; SCOPE_NO_AUTO_LAUNCH=1 disables this).\n"
+                   "If a newer build is on disk and the user is idle, Scope relaunches into it\n"
+                   "first, restoring all windows; tab ids change (SCOPE_NO_AUTO_RELAUNCH=1\n"
+                   "disables this).")
     modes = """driving modes:
   autopilot (default)  Co-Pilot: any click, scroll or keystroke in the page, or a
                        single Esc, immediately hands control back to the user
@@ -1024,8 +1156,9 @@ common usage:
   scope-ctx inspect TAB ".card > button"   same, by CSS selector on a specific tab
   scope-ctx audit                          Web Vitals, overflow, broken images, a11y, CPU/RSS, errors
   scope-ctx storage                        localStorage/sessionStorage keys & sizes, cookie metadata
+  scope-ctx relaunch                       restart Scope into the newest build, windows restored
 
-auto cold-start (open and dock):
+auto cold-start and freshness (open and dock):
 """ + "".join(f"  {line}\n" for line in auto_launch.splitlines())
         + "\nRun `scope-ctx COMMAND --help` for a command's options.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1036,9 +1169,22 @@ auto cold-start (open and dock):
         p.add_argument("--viewport", help=viewport_help)
         p.add_argument("--landscape", action="store_true", help="rotate the viewport")
 
-    p = sub.add_parser("health", help="check the bridge")
+    p = sub.add_parser("health", help="check the bridge, running build and user activity")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_health)
+
+    p = sub.add_parser("relaunch", help="restart Scope into the newest build, restoring all windows",
+                       formatter_class=argparse.RawDescriptionHelpFormatter,
+                       description="Restart Scope into the build on disk and reopen every window and tab.\n"
+                                   "Tab ids change; re-run `scope-ctx tabs` afterwards.\n\n"
+                                   "Exits with code 2, without relaunching, while the user is busy: Scope is\n"
+                                   "frontmost, was used recently, shows a JS dialog, or is downloading.")
+    p.add_argument("--force", action="store_true", help="relaunch even if the user is busy")
+    p.add_argument("--idle-seconds", type=float, metavar="N",
+                   help="required seconds since the user's last input (0-300, default 20)")
+    p.add_argument("--activate", action="store_true", help="bring Scope to the front afterwards")
+    p.add_argument("--json", action="store_true", help="raw JSON")
+    p.set_defaults(func=cmd_relaunch)
 
     p = sub.add_parser("tabs", help="list open tabs")
     p.add_argument("--json", action="store_true", help="raw JSON")
@@ -1209,13 +1355,13 @@ auto cold-start (open and dock):
 
     args = parser.parse_args(argv)
     try:
-        args.func(args)
+        code = args.func(args)
     except CtxError as error:
         print(f"scope-ctx: {error}", file=sys.stderr)
         return 1
     except BrokenPipeError:
         return 0
-    return 0
+    return code if isinstance(code, int) else 0
 
 
 if __name__ == "__main__":

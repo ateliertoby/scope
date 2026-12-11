@@ -15,6 +15,22 @@ scope-ctx health
 
 You rarely need this: `scope-ctx open` and `scope-ctx dock` auto-launch Scope in the background if it isn't running. Other commands don't. If `health` still fails after an `open`/`dock` (app not found, or `SCOPE_NO_AUTO_LAUNCH` is set), ask the user to open `Scope.app`.
 
+### Keeping Scope on the latest build
+
+When a newer `Scope.app` build is on disk, `open` and `dock` first relaunch Scope into it in the background and restore all windows and tabs. They report it on stderr:
+
+- `[scope-ctx] relaunched Scope to latest build …`: **all tab IDs changed** and restored tabs are `manual`. Discard saved `$TAB` values, re-run `scope-ctx tabs`, and open new agent tabs.
+- `[scope-ctx] note: newer build … available, skipped relaunch (…)`: the user is busy, so your command ran on the old build. Continue normally.
+
+Set `SCOPE_NO_AUTO_RELAUNCH=1` while you (or another agent) are in the middle of a multi-tab run. `health` shows the running build and flags `(stale: disk has …)`.
+
+To relaunch explicitly:
+```bash
+scope-ctx relaunch                           # exit code 2 = user busy, nothing happened
+scope-ctx relaunch --idle-seconds 5          # shorter idle requirement (default 20)
+scope-ctx relaunch --force                   # only if the user asked: ignores activity, dialogs, downloads
+```
+
 ## 2. Core Mental Model: Who Is Driving
 
 - Every tab is in one of three control modes:
@@ -114,6 +130,7 @@ When `curl` or headless fetch hits login, 2FA, anti-bot/CAPTCHA, or heavy client
 - **DevTools** (read-only, any tab): `console [tab] [--level error|warn|all] [--limit N]`, `net [tab] [--failed] [--filter S] [--limit N]`, `net-body <tab> <rN>`, `inspect [tab] <@eN | selector>` (or `--ref`/`--selector`), `audit [tab]`, `storage [tab]`
 - **Tabs**: `open [url] [--foreground] [--side] [--new-window] [--fsd] [--viewport V] [--landscape]`, `viewport <tab> V [--landscape] [--no-resize]`, `release <tab>`, `close <tab>`
 - **Window**: `dock [--side auto|right|left] [--width N] [--viewport V] [--landscape] [--new-window] [--activate]`
+- **App**: `relaunch [--force] [--idle-seconds N] [--activate]`
 - **Act** (`autopilot` / `fsd` tabs only): `nav <tab> <url>`, `reload <tab>`, `back <tab>`, `forward <tab>`, `click <tab> @eN`, `type <tab> @eN <text> [--clear] [--submit]`, `press <tab> <key>`, `scroll <tab> [--dx N] [--dy N] [--ref @eN]`, `wait <tab> <ms>`
 - **Pins**: `pins [--all] [--url URL]`, `pin-done <id> [note]`, `pin-wontfix <id> [note]`, `pin-shot <id> [out.png]`
 - Add `--json` to any command for raw JSON output.

@@ -90,6 +90,18 @@ cp "$BIN_DIR/$NAME" "$APP/Contents/MacOS/$NAME"
 # ScopeSelfTest 只在開發時用（C0–C1 的驗收入口），M5 打包前要移除。
 cp "$BIN_DIR/ScopeSelfTest" "$APP/Contents/MacOS/ScopeSelfTest"
 cp "$ROOT/Resources/Info.plist" "$APP/Contents/Info.plist"
+
+# Build 指紋。`scope-ctx` 靠它分辨「正在跑的」與「磁碟上的」是不是同一個 build。
+# 只蓋在 bundle 裡那一份，不動 git 裡的 Resources/Info.plist；要在簽名之前做。
+GIT_SHA="$(git rev-parse --short HEAD 2>/dev/null || echo dev)"
+if [[ -n "$(git status --porcelain 2>/dev/null || true)" ]]; then
+  GIT_SHA="${GIT_SHA}-dirty"
+fi
+BUILD_ID="${GIT_SHA}-$(date -u +%Y%m%dT%H%M%SZ)"
+/usr/libexec/PlistBuddy -c "Add :ScopeBuildID string ${BUILD_ID}" "$APP/Contents/Info.plist"
+plutil -lint "$APP/Contents/Info.plist" > /dev/null
+echo "    build ID  ${BUILD_ID}"
+
 # 新分頁頁面。CEFSurface 用 Bundle.main 找它（about:blank 會被導到這裡）；
 # 找不到就退回真正的空白頁，所以直接 swift run 也不會壞。
 cp "$ROOT/Resources/newtab.html" "$APP/Contents/Resources/newtab.html"

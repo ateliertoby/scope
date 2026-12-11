@@ -347,13 +347,14 @@ public enum BridgeSecurity {
         //    - `POST /tabs/:id/act`（M5 M2：結構化動作，只對 Autopilot 分頁生效）
         //    - `POST /tabs/:id/viewport`（M6 M2：視口，只對 Autopilot 分頁生效）
         //    - `POST /window/dock`（M6 M2：把視窗停靠在終端機旁邊）
+        //    - `POST /app/relaunch`（自我重啟；忙碌時由 `RelaunchGuard` 拒絕）
         let route = BridgeRoute(method: request.method, path: request.path)
         let allowed: Bool
         switch (request.method, route) {
         case ("GET", _): allowed = true
         case ("PATCH", .patchPin): allowed = true
         case ("POST", .createTab), ("POST", .releaseTab), ("POST", .actTab),
-             ("POST", .viewportTab), ("POST", .dockWindow): allowed = true
+             ("POST", .viewportTab), ("POST", .dockWindow), ("POST", .relaunchApp): allowed = true
         case ("DELETE", .deleteTab): allowed = true
         default: allowed = false
         }
@@ -494,6 +495,8 @@ public enum BridgeRoute: Sendable, Equatable {
     case viewportTab(UUID)
     /// M6 M2：`POST /window/dock`
     case dockWindow
+    /// `POST /app/relaunch`（重啟到磁碟上的最新 build，並恢復所有視窗）
+    case relaunchApp
     /// M7 M1：`GET /active/console`、`GET /tabs/:id/console`（`?level=error|warn|all&limit=N`）
     case activeConsole
     case tabConsole(UUID)
@@ -564,6 +567,8 @@ public enum BridgeRoute: Sendable, Equatable {
                 self = .viewportTab(id)
             } else if normalized == "/window/dock" {
                 self = .dockWindow
+            } else if normalized == "/app/relaunch" {
+                self = .relaunchApp
             } else {
                 self = .notFound
             }
@@ -815,6 +820,21 @@ struct BridgeBodyFields {
         return int
     }
 
+    /// 有限的非負數。
+    func nonNegativeNumber(_ names: String...) throws -> Double? {
+        guard let (name, raw) = try value(names) else { return nil }
+        guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              number.doubleValue.isFinite, number.doubleValue >= 0
+        else { throw BridgeBodyError.malformed("\(name) must be a non-negative number") }
+        return number.doubleValue
+    }
+
+    func rejectUnknown(allowed: Set<String>) throws {
+        if let name = object.keys.filter({ !allowed.contains($0) }).min() {
+            throw BridgeBodyError.malformed("unknown field \(name)")
+        }
+    }
+
     /// `ViewportProfile.parse` 認得的字串，原樣返回。
     func viewport(_ names: String...) throws -> String? {
         guard let string = try string(names) else { return nil }
@@ -965,6 +985,68 @@ public struct BridgeWindowDockResult: Codable, Sendable, Equatable {
         self.frame = Frame(x: placement.frame.minX, y: placement.frame.minY,
                            width: placement.frame.width, height: placement.frame.height)
         self.tabID = tabID
+    }
+}
+
+// MARK: - 自我重啟
+
+/// App 級動作做不到時的原因（HTTP 狀態碼 + 給 Agent 看的訊息）。
+public struct BridgeActionError: Error, Sendable, Equatable {
+    public let status: Int
+    public let message: String
+
+    public init(status: Int, message: String) {
+        self.status = status
+        self.message = message
+    }
+}
+
+/// `POST /app/relaunch` 的 body。整個 body 可省（= `{}`）。
+///
+/// 不認得的欄位一律拒絕：`{"forced": true}` 這種筆誤若被靜靜忽略，
+/// 呼叫者會以為自己送的是另一個請求。
+public struct BridgeRelaunchRequest: Sendable, Equatable {
+    public static let idleSecondsRange = 0.0...300.0
+
+    public let force: Bool
+    public let idleSeconds: Double
+    /// 重啟之後要不要把 Scope 帶到前景。
+    public let activate: Bool
+
+    public init(force: Bool = false, idleSeconds: Double = RelaunchGuard.defaultIdleThreshold,
+                activate: Bool = false) {
+        self.force = force
+        self.idleSeconds = idleSeconds
+        self.activate = activate
+    }
+
+    public static func parse(_ body: Data) throws -> BridgeRelaunchRequest {
+        let fields = try BridgeBodyFields(data: body)
+        try fields.rejectUnknown(allowed: ["force", "idleSeconds", "idle_seconds", "activate"])
+        let idle = try fields.nonNegativeNumber("idleSeconds", "idle_seconds")
+            ?? RelaunchGuard.defaultIdleThreshold
+        return BridgeRelaunchRequest(force: try fields.bool("force"),
+                                     idleSeconds: min(idle, idleSecondsRange.upperBound),
+                                     activate: try fields.bool("activate"))
+    }
+}
+
+/// `POST /app/relaunch` 成功時的回應。送出之後舊進程才開始退出。
+public struct BridgeRelaunchPayload: Codable, Sendable, Equatable {
+    public let status: String
+    /// **舊**進程的 pid：呼叫者輪詢 `/health` 直到 pid 變了。
+    public let pid: Int32
+    public let buildId: String?
+    public let windowCount: Int
+    public let tabCount: Int
+
+    public init(status: String = "relaunching", pid: Int32, buildId: String?,
+                windowCount: Int, tabCount: Int) {
+        self.status = status
+        self.pid = pid
+        self.buildId = buildId
+        self.windowCount = windowCount
+        self.tabCount = tabCount
     }
 }
 
@@ -1349,9 +1431,25 @@ public struct BridgePinResult: Sendable, Codable, Equatable {
 public struct BridgeHealth: Sendable, Codable, Equatable {
     public let ok: Bool
     public let version: String
-    public init(ok: Bool = true, version: String = "m7-m2") {
+    /// 正在跑的 build（`Info.plist` 的 `ScopeBuildID`）。與磁碟上的不同 = 有新 build。
+    public let buildId: String?
+    public let pid: Int32?
+    public let userActive: Bool?
+    /// 使用者這次啟動之後還沒碰過 Scope 時是 nil。
+    public let idleSeconds: Double?
+    /// 正在跑的 .app。CLI 要用它找「磁碟上的 build」：電腦上可以同時有幾份 Scope，
+    /// 比錯一份的話永遠是「過期」，於是每一次 `open` 都會重啟。
+    public let appPath: String?
+
+    public init(ok: Bool = true, version: String = "m7-m2", buildId: String? = nil, pid: Int32? = nil,
+                userActive: Bool? = nil, idleSeconds: Double? = nil, appPath: String? = nil) {
         self.ok = ok
         self.version = version
+        self.buildId = buildId
+        self.pid = pid
+        self.userActive = userActive
+        self.idleSeconds = idleSeconds
+        self.appPath = appPath
     }
 }
 

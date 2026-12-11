@@ -30,10 +30,12 @@ final class ScopeApplication: NSApplication {
             || event.type == .keyDown,
            let controller = event.window?.windowController as? BrowserWindowController,
            controller.handleUserInputTakeover(for: event) {
+            WindowManager.shared.noteUserInteraction()
             return
         }
         if event.type == .keyDown, let action = Self.alternateTabSwitchAction(for: event),
            sendAction(action, to: nil, from: self) {
+            WindowManager.shared.noteUserInteraction()
             return
         }
         let previous = handlingSendEvent

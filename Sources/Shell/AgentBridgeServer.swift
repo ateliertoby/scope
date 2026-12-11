@@ -7,7 +7,8 @@ import Network
 /// 寫操作只有：M3 的 `PATCH /pins/:id`（只改 pin 的 status／note），與 M5 M1 的
 /// `POST /tabs`、`POST /tabs/:id/release`、`DELETE /tabs/:id`（只碰 Autopilot 分頁），
 /// M5 M2 的 `POST /tabs/:id/act`（結構化動作，只對 Autopilot 分頁生效），以及 M6 M2 的
-/// `POST /tabs/:id/viewport`（同樣只對 Autopilot 分頁）與 `POST /window/dock`（搬視窗）。
+/// `POST /tabs/:id/viewport`（同樣只對 Autopilot 分頁）與 `POST /window/dock`（搬視窗），
+/// 以及 `POST /app/relaunch`（重啟到最新 build，忙碌時 409）。
 /// M7 M1 的 `console`／`network`／`network/:reqId/body` 與 M7 M2 的 `inspect`／`audit`／`storage`
 /// 全部唯讀。
 ///
@@ -54,6 +55,27 @@ final class AgentBridgeServer {
             ).map { ($0.controller.agentContext, $0.placement) }
         }
 
+    /// 正在跑的 build。**啟動時就要讀**（見 `init`）：重新 build 會換掉磁碟上的
+    /// `Info.plist`，若到那時才第一次讀，就會把新 build 的 ID 當成自己的。
+    static let buildID = Bundle.main.object(forInfoDictionaryKey: "ScopeBuildID") as? String
+
+    var healthProvider: @MainActor () -> BridgeHealth = {
+        let status = WindowManager.shared.relaunchStatus()
+        let idle = status.secondsSinceLastUserInteraction
+        let appPath = Bundle.main.bundlePath
+        return BridgeHealth(version: AgentBridgeServer.version,
+                            buildId: AgentBridgeServer.buildID,
+                            pid: ProcessInfo.processInfo.processIdentifier,
+                            userActive: status.isAppActive,
+                            // JSON 沒有 infinity。
+                            idleSeconds: idle.isFinite ? idle : nil,
+                            appPath: appPath.hasSuffix(".app") ? appPath : nil)
+    }
+
+    var relaunchApp: @MainActor (BridgeRelaunchRequest) -> Result<BridgeRelaunchPayload, BridgeActionError> = {
+        WindowManager.shared.requestRelaunch($0)
+    }
+
     private var listener: NWListener?
     private var connections: [ObjectIdentifier: Connection] = [:]
     private var token = ""
@@ -79,6 +101,7 @@ final class AgentBridgeServer {
     init(config: BridgeConfig, provider: @escaping () -> AgentContextProvider?) {
         self.config = config
         self.provider = provider
+        _ = Self.buildID
     }
 
     // MARK: - 生命週期
@@ -286,9 +309,18 @@ final class AgentBridgeServer {
                completion: @escaping @MainActor (BridgeHTTPResponse) -> Void) {
         let route = BridgeRoute(method: request.method, path: request.path)
         if route == .health {
-            return completion(.json(body: BridgeHealth(version: Self.version)))
+            return completion(.json(body: healthProvider()))
+        }
+        // App 級動作：一個視窗都沒有也要做得到，所以排在 `provider()` 之前。
+        if route == .relaunchApp {
+            return completion(relaunch(request.body))
         }
         if route == .notFound {
+            // GET 一律過安全閘，所以「路徑存在但不收 GET」要在這裡分出來。
+            let allow = BridgeRoute.allowedMethods(for: request.path)
+            if request.method == "GET", allow != "GET" {
+                return completion(.error(status: 405, message: "method not allowed", allow: allow))
+            }
             return completion(.error(status: 404, message: "not found"))
         }
         guard let provider = route.tabID.flatMap({ tabProvider($0) }) ?? provider() else {
@@ -501,7 +533,7 @@ final class AgentBridgeServer {
                 NSLog("[bridge] PATCH /pins/%@ 失敗：%@", id, String(describing: error))
                 completion(.error(status: 500, message: "could not update pin"))
             }
-        case .health, .notFound:
+        case .health, .relaunchApp, .notFound:
             break
         }
     }
@@ -509,6 +541,21 @@ final class AgentBridgeServer {
     /// `/active/…` 沒有分頁是 503（視窗是空的）；`/tabs/:id/…` 是 404。
     private static func missingTab(_ route: BridgeRoute) -> BridgeHTTPResponse {
         route.tabID == nil ? .error(status: 503, message: "no active tab") : .error(status: 404, message: "no such tab")
+    }
+
+    private func relaunch(_ data: Data) -> BridgeHTTPResponse {
+        let body: BridgeRelaunchRequest
+        do {
+            body = try BridgeRelaunchRequest.parse(data)
+        } catch BridgeBodyError.malformed(let message) {
+            return .error(status: 400, message: message)
+        } catch {
+            return .error(status: 400, message: "invalid body")
+        }
+        switch relaunchApp(body) {
+        case .success(let payload): return .json(body: payload)
+        case .failure(let error): return .error(status: error.status, message: error.message)
+        }
     }
 
     private func dock(_ body: BridgeWindowDockRequest, provider: AgentContextProvider) -> BridgeHTTPResponse {

@@ -20,8 +20,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 從 shell 的 `open` 啟動時，macOS 不一定會把 app 帶到前景，視窗就開在
         // 別的視窗後面 —— 開發期非常容易被誤判成「app 冇開到」。所以開發版強制拉前；
         // 但若由 `scope-ctx` 自動冷啟動（`--background`），刻意不搶終端機鍵盤焦點。
+        let background = CommandLine.arguments.contains("--background")
         #if DEBUG
-        if !CommandLine.arguments.contains("--background") {
+        if !background {
             NSApp.activate(ignoringOtherApps: true)
             controller.window?.orderFrontRegardless()
         }
@@ -30,6 +31,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // 里程碑量測點：`showWindow` 之後 window 已經在畫面上（不一定已繪製完，
         // 但這正是「使用者見到視窗」的時刻）。首頁載入完成由 `CEFSurface` 標記。
         StartupTrace.mark(.windowVisible)
+
+        WindowManager.shared.startTrackingUserInteraction()
+        // 排在 bridge 之前：`/health` 答得到的時候，所有視窗都已經開回來。
+        WindowManager.shared.restoreSecondaryWindows(background: background)
 
         // 永遠問「現在前面那個視窗」：Agent 要的是使用者眼前的分頁。
         let bridge = AgentBridgeServer(config: .resolve()) {
@@ -67,8 +72,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// crash 不會走到這裡 —— 那正是「crash 之後仍然能恢復」的唯一證明方式：
     /// 資料必須在 crash **之前**就已經在磁碟上。
     func applicationWillTerminate(_ notification: Notification) {
-        // 走 manager 而不是自己那一個：C6 之後可能有多個視窗，而只有
-        // primary 有會話要寫（secondary 根本沒有開資料庫）。
+        // 走 manager 而不是自己那一個：C6 之後可能有多個視窗。primary 寫
+        // `session.db`，其餘視窗由 manager 寫進 `windows.json`。
         WindowManager.shared.prepareForTermination()
         agentBridge?.stop()
         agentBridge = nil

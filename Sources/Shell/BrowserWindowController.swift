@@ -1846,7 +1846,12 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
 
         NSLog("[scope] 恢復會話：%d 個分頁（clean_exit=%@）",
               plan.count, snapshot.cleanExit ? "1" : "0")
+        restoreTabs(plan)
+    }
 
+    /// 把一份恢復計劃建成分頁。primary（`session.db`）與 secondary
+    /// （`windows.json`，見 `WindowManager.restoreSecondaryWindows`）共用。
+    func restoreTabs(_ plan: [SessionRestore.PlanEntry]) {
         store.restore(plan) { entry in
             // 只有 active 那一個用真引擎。其餘是 `HibernatedSurface`：
             // 沒有 renderer、沒有網絡請求 —— 這是「不是五個 renderer」的
@@ -2290,6 +2295,33 @@ final class BrowserWindowController: NSWindowController, NSMenuItemValidation {
     /// 進程結束時被殺掉，而那一刻正是最需要寫入的時候。
     func prepareForTermination() {
         session.flush(cleanExit: true)
+    }
+
+    // MARK: - 自我重啟與多視窗恢復
+
+    /// `windows.json` 的位置。會話關掉時（診斷檯）是 nil：不讀也不寫。
+    static var windowSessionStore: WindowSessionStore? {
+        guard sessionEnabled else { return nil }
+        return WindowSessionStore(url: WindowSessionStore.sibling(of: URL(fileURLWithPath: sessionPath())))
+    }
+
+    /// 這個視窗下次應該出現在哪。視口不跨啟動保存，所以手機視口要記進入之前的
+    /// 桌面 frame（與 autosave 同一條規矩，見 `beginMobileFrame`）。
+    var restorableFrame: NSRect? { savedDesktopFrame ?? window?.frame }
+
+    /// 現在的分頁（網址、標題、捲動位置、哪一個 active）。
+    func sessionSnapshot() -> SessionSnapshot {
+        store.sessionSnapshot(cleanExit: true) { [scrolls] tab in
+            tab.hibernated?.scrollY ?? scrolls.value(for: tab.id)
+        }
+    }
+
+    var hasOpenJSDialog: Bool {
+        store.tabs.contains { ($0.surface as? CEFSurface)?.hasOpenJSDialog == true }
+    }
+
+    var hasActiveDownload: Bool {
+        store.downloads.items.contains { !$0.phase.isTerminal }
     }
 
     /// 診斷用：所有分頁的狀態快照（soak 的報告要用）。
