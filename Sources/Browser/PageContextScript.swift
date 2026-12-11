@@ -1,13 +1,13 @@
 import Foundation
 
-/// 由頁面讀出來的語境（M4 M2，`GET /active`）。
+/// 由頁面讀出來的語境（`GET /active`）。
 public struct ExtractedPageContext: Sendable, Equatable, Codable {
     public let selection: String
     public let scrollY: Int
     public let scrollHeight: Int
     public let viewportHeight: Int
     public let text: String
-    /// `text` 被截短了（頁面正文超過 `PageContextScript.maxTextLength`）。
+    /// 頁面正文超過 `PageContextScript.maxTextLength`，已截短。
     public let truncated: Bool
 
     public init(selection: String, scrollY: Int, scrollHeight: Int,
@@ -21,20 +21,14 @@ public struct ExtractedPageContext: Sendable, Equatable, Codable {
     }
 }
 
-/// 讀取頁面語境的 JS 與它的回程解析。
-///
-/// JS 放在 `Browser`（純邏輯層）而不是 Shell：腳本本身是**資料**，它與解析
-/// 是一對 —— 改了欄位名而只改一邊，症狀是「Agent 永遠讀到空字串」，
-/// 而且不會報錯。放在一起，測試可以同時看著兩邊。
+/// 讀取頁面語境的 JS 與它的回程解析（欄位名要兩邊一致）。
 public enum PageContextScript {
 
     public static let maxSelectionLength = 8_000
     public static let maxTextLength = 32_000
 
-    /// 一個**表達式**（不是語句）：`probeJavaScript` 會把它包進
-    /// `String(<expr>)`，所以必須是一個會回傳 JSON 字串的 IIFE。
-    ///
-    /// 不讀任何表單值、cookie、storage —— 只有使用者在畫面上看得到的文字。
+    /// 一個**表達式**（會被包進 `String(<expr>)`），回傳 JSON 字串。
+    /// 隱私：不讀表單值、cookie、storage，只有畫面上看得到的文字。
     public static let extractExpression: String = """
     (function(){\
     var sel="";try{sel=((window.getSelection&&window.getSelection())||"").toString()||"";}catch(e){}\
@@ -53,11 +47,7 @@ public enum PageContextScript {
     })()
     """
 
-    /// 把回程字串解析成語境。任何不對（nil、空、不是 JSON、欄位缺）都回 nil
-    /// —— 呼叫者把 nil 當成「讀不到」（`jsAvailable: false`），而不是空白頁。
-    ///
-    /// 長度上限在這裡**再夾一次**：頁面可以改寫 `JSON.stringify` 或
-    /// `String.prototype.slice`，腳本自己的上限不可信。
+    /// 任何不對都回 nil（讀不到，不是空白頁）。長度上限在這裡**再夾一次**：頁面可以改寫內建函式，腳本的上限不可信。
     public static func parse(_ raw: String?) -> ExtractedPageContext? {
         guard let raw else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)

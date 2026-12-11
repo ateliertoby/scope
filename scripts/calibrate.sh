@@ -1,21 +1,7 @@
 #!/bin/bash
-#
-# C0 校準：兩把 CPU 尺（Scope／Chrome）先對一個**已知答案**。
-#
-# 用法：
-#   ./scripts/calibrate.sh            # Scope 半邊：跑一次，印出讀數與判定
-#   ./scripts/calibrate.sh --chrome   # Chrome 半邊：印出你要做的步驟與檔案路徑
-#   ./scripts/calibrate.sh --file     # 只印出校準頁的 file:// URL（貼進網址欄用）
-#
-# 為什麼要有這一步：
-#   我們的 CPU 是「單核百分比」（ri_user + ri_system 差分 ÷ 牆上時間），
-#   Chrome Task Manager 的 CPU 欄也是單核百分比 —— 但「應該一樣」只是推測。
-#   如果兩邊刻度差 10 倍，5 個站會全部顯示「差距 900%」，然後我會去追一個
-#   不存在的歸因 bug。M2 已經吃過一次這種虧（代理令 TTFB 由 102ms 變 10120ms）。
-#
-# 協定（寫死，不看結果調）：
-#   靜置 30 秒 → 取 60 個 1Hz 樣本的中位數。校準頁是固定 50ms 忙 / 50ms 閒，
-#   所以兩邊都應該落在 40–60%。偏離 2 倍就停下來查，不進入正式量測。
+# 校準兩把 CPU 尺（Scope／Chrome）：固定 50% 佔空比的頁，兩邊都應該落在 40–60%。
+# 用法： ./scripts/calibrate.sh [--chrome|--file]
+#   不給參數 = 跑 Scope 半邊；--chrome = 印出 Chrome 的步驟；--file = 只印校準頁的 URL
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -68,16 +54,14 @@ if [ ! -x "$APP/Contents/MacOS/Scope" ]; then
   exit 1
 fi
 
-# 收掉舊實例並清單例鎖。沒清的話 CefInitialize 會回 false，
-# app 靜靜退回 StubSurface —— 那一輪的數字是「殼層的」不是「引擎的」。
+# 殘留的單例鎖會令 app 靜靜退回 StubSurface，量到的就不是引擎。
 pkill -f "Scope.app/Contents/MacOS/Scope" 2>/dev/null || true
 sleep 1
 rm -f "$HOME/Library/Caches/app.scope.browser/Singleton"{Lock,Socket,Cookie} 2>/dev/null || true
 mkdir -p "$(dirname "$OUT")"
 rm -f "$OUT" "$JSON_OUT" "$LOG"
 
-# 代理會令所有網路量測失真（M2 C2 的教訓）。校準頁是 file://，不受影響，
-# 但同一個進程裡的另一個 tab 是 newtab，也一樣。保持環境一致。
+# 代理會令網路量測失真，保持環境一致。
 unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
 
 AFTER=$((SETTLE + SAMPLE + 6))

@@ -1,15 +1,13 @@
 import Foundation
 
-// M7 M2：唯讀 storage／cookie 摘要（`GET /tabs/:id/storage`）。
+// 唯讀 storage／cookie 摘要（`GET /tabs/:id/storage`）。
 //
 // 隱私紅線（全部在 Swift 端執行，頁面改寫 JS 也繞不過）：
-// - localStorage／sessionStorage：key + 值的 UTF-8 bytes；敏感 key（`DevToolsRedaction.isSensitiveKey`）
-//   **沒有** preview，其餘 preview 最多 80 字、再經 `redactBody` 遮 JSON／表單裡的敏感欄位。
+// - storage：敏感 key（`DevToolsRedaction.isSensitiveKey`）**沒有** preview；其餘先脫敏，最多 80 字。
 // - cookie（CDP `Network.getCookies`）：只回中繼資料，**從不**解碼 `value`。
 
 public struct StorageItem: Codable, Sendable, Equatable {
     public let key: String
-    /// 值的 UTF-8 bytes。
     public let bytes: Int
     /// 值的開頭（≤ 80 字，已脫敏）。敏感 key 永遠是 `nil`。
     public let preview: String?
@@ -23,12 +21,11 @@ public struct StorageItem: Codable, Sendable, Equatable {
     }
 }
 
-/// 一個 Web Storage 區（`localStorage` 或 `sessionStorage`）。
 public struct StorageArea: Codable, Sendable, Equatable {
-    /// `false`：讀不到（`SecurityError`：`about:blank`、sandbox iframe、停用 storage）。
+    /// `false`：讀不到（例如 `about:blank`、sandbox iframe 拋 `SecurityError`）。
     public let available: Bool
     public let error: String?
-    /// 實際的 key 總數（可以多過 `items`）。
+    /// 實際的 key 總數，可以多過 `items`。
     public let count: Int
     /// 所有值的 UTF-8 bytes 合計。
     public let totalBytes: Int
@@ -74,14 +71,13 @@ public struct CookieInfo: Codable, Sendable, Equatable {
     }
 }
 
-/// `GET …/storage` 的回應。
 public struct BridgeStoragePayload: Codable, Sendable, Equatable {
     public let tabId: String
     public let url: String
     public let jsAvailable: Bool
     public let localStorage: StorageArea?
     public let sessionStorage: StorageArea?
-    /// `nil` = 取不到（非 http(s) 頁面、引擎未就緒、分頁休眠），原因在 `cookiesNote`。
+    /// `nil` = 取不到，原因在 `cookiesNote`。
     public let cookies: [CookieInfo]?
     public let cookiesNote: String?
 
@@ -106,14 +102,13 @@ public enum PageStorageScript {
 
     public static let maxItems = 200
     public static let maxPreviewLength = 80
-    /// 頁面送來的原文長度：先在較長的片段上脫敏，再截到 80 字（避免截斷切開敏感欄位）。
+    /// 先在較長的片段上脫敏，再截到 80 字，避免截斷切開敏感欄位。
     static let maxRawPreviewLength = 1_024
     public static let maxKeyLength = 200
     public static let maxCookies = 200
     static let maxErrorLength = 120
 
-    /// 一個**表達式**（IIFE），回傳 JSON 字串。存取 `window.localStorage` 本身就可能拋
-    /// `SecurityError`，所以每一區各自 try。
+    /// 一個**表達式**，回傳 JSON 字串。存取 `window.localStorage` 本身就可能拋錯，所以每一區各自 try。
     public static let expression: String = """
     (function(){\
     var enc=null;try{enc=new TextEncoder();}catch(e){}\
@@ -158,7 +153,7 @@ public enum PageStorageScript {
                            truncated: count > items.count, items: items)
     }
 
-    /// 敏感 key：不給 preview。其他：先脫敏（JSON／表單欄位、被截斷的結尾欄位、JWT）再截到 80 字、單行化。
+    /// 敏感 key 不給 preview；其他先脫敏（JSON／表單欄位、被截斷的結尾欄位、JWT）再截到 80 字。
     static func item(key: String, bytes: Int, rawPreview: String?) -> StorageItem {
         guard !DevToolsRedaction.isSensitiveKey(key) else {
             return StorageItem(key: key, bytes: bytes, preview: nil, redacted: true)
@@ -186,7 +181,7 @@ public enum PageStorageScript {
         return text.replacingCharacters(in: valueRange, with: DevToolsRedaction.placeholder)
     }
 
-    /// `eyJ…` 三段 base64url：整個值就是一個 JWT。
+    /// `eyJ…`：整個值就是一個 JWT。
     static func looksLikeJWT(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: CharacterSet(charactersIn: "\" \n"))
         return trimmed.hasPrefix("eyJ") && trimmed.split(separator: ".").count >= 2

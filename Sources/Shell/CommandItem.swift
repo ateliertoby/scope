@@ -1,9 +1,7 @@
 import AppKit
 import Browser
 
-/// 一條可在命令面板執行的命令。
-///
-/// `keywords` 是給搜尋用的別名（例如「新分頁」要能用 "new" / "tab" 找到）。
+/// `keywords` 是搜尋用的別名。
 @MainActor
 struct CommandItem: Identifiable {
     let id: String

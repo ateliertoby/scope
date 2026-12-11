@@ -2,12 +2,7 @@ import Browser
 import Content
 import Foundation
 
-/// 一次休眠動作的結果。
-///
-/// `problem == nil` 才算「成功休眠」。`closeAcknowledged == false` **不算失敗**：
-/// CEF 偶爾不會回報 `OnBeforeClose`（或者回報得比 3 秒更慢），而那時 browser
-/// 其實已經放手了。把它當失敗會令佇列停下來或者重試 —— 兩種都比「照樣當成功、
-/// 留一行 log」差。
+/// `problem == nil` 才算成功。`closeAcknowledged == false` **不算失敗**：CEF 的 `OnBeforeClose` 可能遲到或不來。
 struct HibernationResult: Equatable {
     let id: UUID
     let snapshotName: String?
@@ -18,57 +13,37 @@ struct HibernationResult: Equatable {
     var succeeded: Bool { problem == nil }
 }
 
-/// 協調器需要殼層做的兩件事。**故意只有兩件**。
-///
-/// 佇列、時鐘、逾時、心跳全部在協調器裡；「哪些分頁可以休眠」與「真的動手」
-/// 在殼層。分開之後，前者可以用假 worker 在毫秒內測「一次只有一個」、
-/// 「worker 不回應時佇列會不會卡死」—— 那兩件事在真機上要幾分鐘才驗得到，
-/// 而且只得到一兩個樣本。
+/// 協調器需要殼層做的兩件事；佇列、時鐘、逾時都在協調器裡，可以用假 worker 測試。
 @MainActor
 protocol HibernationWorker: AnyObject {
-    /// 掃描：現在所有分頁的候選狀態（含守衛答案）。
-    ///
-    /// **非同步**（M3 C5）：四個守衛的答案要問頁面（JS），而問頁面一定是
-    /// 非同步的。C3／C4 那時它是同步的，因為那時那四個守衛沒有來源、一律
-    /// `.unknown` —— 而 `.unknown` 等於「不休眠」，所以產品當時其實永遠
-    /// 不會休眠（那是對的，不是 bug）。
+    /// 所有分頁的候選狀態。**非同步**：守衛的答案要問頁面（JS）。
     func hibernationCandidates(now: Date) async -> [HibernationCandidate]
 
-    /// 休眠一個分頁。**必須**在完成（或失敗、或逾時）之後呼叫 `completion`。
+    /// **必須**在完成、失敗或逾時之後呼叫 `completion`。
     func hibernate(_ id: UUID,
                    reason: String,
                    completion: @escaping @MainActor (HibernationResult) -> Void)
 }
 
-/// 背景分頁的休眠排程（M3 D3／D4）。
+/// 背景分頁的休眠排程：
 ///
-/// 三條規矩，每一條都對應一個具體的失敗：
-///
-/// 1. **一次只有一個在飛**。十個 `CloseBrowser` 同時送出，CEF 會在 browser
-///    進程裡同步做十次 teardown —— 主執行緒停頓跟數量成正比。
-/// 2. **掃描是一個 30 秒的時鐘，不是每個分頁一個 timer**。C4 吃過一次：
-///    `Timer` 排了但從來沒有 fire，而所有測試都用顯式 flush，所以那條路
-///    零覆蓋。這裡用 `asyncAfter` 單鏈（每次重排），並且有掃描計數器讓回歸
-///    可以斷言「它真的在跑」。
-/// 3. **worker 不回應就放手**。`OnBeforeClose` 3 秒不回來已經有另一條路
-///    （worker 自己計時），但若 worker 連 completion 都不叫（例如它在等
-///    一個永遠不來的回呼），佇列就會永遠停在「忙碌」。所以協調器自己也有一條
-///    更寬的看門狗：超過就記一次 `unresponsive`、清掉忙碌、繼續下一輪。
+/// 1. **一次只有一個在飛**：同時關多個 browser 會令主執行緒停頓。
+/// 2. **只有一個掃描時鐘**，不是每個分頁一個 timer；用 `asyncAfter` 逐次重排。
+/// 3. **worker 不回應就放手**：看門狗到時記一次 `unresponsive`，佇列不會永遠忙碌。
 @MainActor
 final class HibernationCoordinator {
 
     struct Settings: Equatable {
-        /// `SCOPE_HIB_OFF=1` 關掉（回歸與 soak 的預設）。
+        /// `SCOPE_HIB_OFF=1` 關掉。
         var enabled = true
         var threshold = HibernationPolicy.defaultThreshold
-        /// `SCOPE_HIB_SCAN`（秒）。診斷會調到 0.2–0.5。
+        /// `SCOPE_HIB_SCAN`（秒）。
         var scanInterval: TimeInterval = 30
-        /// 等 `OnBeforeClose` 的上限（D3）。
+        /// 等 `OnBeforeClose` 的上限。
         var closeTimeout: TimeInterval = 3
-        /// worker 完全沒有回應的上限。刻意比 `closeTimeout` 寬：它包含
-        /// 「寫 snapshot 檔」那一段（背景佇列，正常 < 100ms）。
+        /// worker 完全沒有回應的上限。要比 `closeTimeout` 寬：它包含寫 snapshot 檔。
         var watchdog: TimeInterval = 8
-        /// `SCOPE_HIB_TRACE=1`：每次掃描都印一行。
+        /// `SCOPE_HIB_TRACE=1`。
         var trace = false
 
         static func fromEnvironment(_ environment: [String: String] = ProcessInfo.processInfo.environment) -> Settings {
@@ -77,12 +52,10 @@ final class HibernationCoordinator {
                 settings.enabled = false
             }
             if let seconds = environment["SCOPE_HIB_AFTER"].flatMap(Double.init) {
-                // 負數當 0 —— 「不用等」。`SCOPE_HIB_AFTER=0` 是診斷的主要用法。
+                // 負數當 0（不用等）。
                 settings.threshold = max(0, seconds)
             }
             if let seconds = environment["SCOPE_HIB_SCAN"].flatMap(Double.init) {
-                // 低於 50ms 的掃描沒有意義（一次掃描本身就要遍歷全部分頁），
-                // 而且會令診斷的 log 變成噪音。
                 settings.scanInterval = max(0.05, seconds)
             }
             if let seconds = environment["SCOPE_HIB_CLOSE_TIMEOUT"].flatMap(Double.init) {
@@ -96,24 +69,22 @@ final class HibernationCoordinator {
     private let worker: HibernationWorker
     var settings: Settings
 
-    /// 診斷／回歸讀的計數。
+    /// 診斷用的計數。
     private(set) var scanCount = 0
     private(set) var hibernateCount = 0
     private(set) var failedCount = 0
     private(set) var unresponsiveCount = 0
-    /// 同時在飛的最大值。**一定是 1** —— 大於 1 就代表 D3 壞了。
+    /// 同時在飛的最大值，**一定是 1**。
     private(set) var maxConcurrent = 0
     private(set) var lastScanAt: Date?
     private(set) var lastResult: HibernationResult?
-    /// 上一輪掃描「為甚麼不睡」的理由（逐分頁）。守衛與門檻的斷言靠它。
+    /// 上一輪掃描每個分頁不休眠的理由。
     private(set) var lastKeeps: [UUID: KeepReason] = [:]
     private(set) var lastCandidateCount = 0
 
     private var running = false
     private var isBusy = false
-    /// 一次掃描正在進行（等 JS 回覆）。**不可以重入** —— 掃描鏈每 30 秒
-    /// 排一次，而一次掃描本身可能要 0.5 秒（問頁面）。沒有這個旗標的話，
-    /// 慢的那一輪會與下一輪同時跑，兩輪各自挑一個分頁去休眠。
+    /// 掃描進行中（等 JS 回覆），**不可以重入**，否則兩輪會各自挑分頁去休眠。
     private var isScanning = false
     private var inFlight: UUID?
     private var concurrent = 0
@@ -149,7 +120,7 @@ final class HibernationCoordinator {
         watchdogToken += 1
     }
 
-    /// 立刻掃一次（診斷用；產品只靠時鐘）。
+    /// 診斷用；產品只靠時鐘。
     func scanNow() {
         guard running else { return }
         scan()
@@ -170,8 +141,7 @@ final class HibernationCoordinator {
     }
 
     private func scan() {
-        // 有東西在飛就不掃。**不是**把它排隊 —— 掃描是週期性的，
-        // 錯過一次 30 秒後還會再來，而排隊只會令「忙碌」的時間變長。
+        // 有東西在飛就跳過，不排隊；下一輪還會再來。
         guard !isBusy, !isScanning else {
             if settings.trace {
                 NSLog("[scope] 休眠掃描：跳過（%@）",
@@ -189,22 +159,15 @@ final class HibernationCoordinator {
         }
     }
 
-    /// 一次掃描的收尾：**唯一的** `isScanning = false` 出口。
-    ///
-    /// 為甚麼要一個獨立函式：逾時路徑（`scanAndWait` 的呼叫者被取消）、
-    /// 正常路徑、以及日後的第三條路徑都要經過同一格，否則「忘記清旗標」
-    /// 的症狀是休眠整個停掉，而完全沒有錯誤訊息。
+    /// **唯一的** `isScanning = false` 出口；漏清旗標會令休眠整個停掉。
     private func finishScan(_ candidates: [HibernationCandidate]) {
         isScanning = false
-        // 這一輪等的時候被 `stop()` 了：不要再挑分頁。
+        // 等待期間被 `stop()` 了。
         guard running else { return }
         apply(candidates)
     }
 
-    /// 立刻掃一次並**等到決策完成**。
-    ///
-    /// 測試與診斷用。產品只有 `scan()`（fire-and-forget）：時鐘那條路徑
-    /// 不需要等，也不應該等。但測試需要「掃完了沒有」這件事有一個 await。
+    /// 測試與診斷用：掃一次並**等到決策完成**。
     func scanAndWait() async {
         guard running, !isBusy, !isScanning else { return }
         isScanning = true
@@ -212,7 +175,6 @@ final class HibernationCoordinator {
         finishScan(candidates)
     }
 
-    /// 拿到候選之後的決策與執行。**同步**：決策本身是純函數。
     private func apply(_ candidates: [HibernationCandidate]) {
         let now = Date()
         scanCount += 1
@@ -253,7 +215,7 @@ final class HibernationCoordinator {
         let token = watchdogToken
         HibernationCoordinator.after(settings.watchdog) { [weak self] in
             guard let self, self.watchdogToken == token, self.isBusy else { return }
-            // 到了這裡代表 worker 連 completion 都沒有叫 —— 佇列本來會永遠卡住。
+            // worker 沒有呼叫 completion，佇列本來會永遠卡住。
             self.unresponsiveCount += 1
             NSLog("[scope] 休眠：worker 超過 %.1fs 沒有回應（%@），放手繼續下一輪",
                   self.settings.watchdog, String(id.uuidString.prefix(8)))
@@ -267,8 +229,7 @@ final class HibernationCoordinator {
     }
 
     private func finish(_ result: HibernationResult) {
-        // 遲到的回報（看門狗已經放手）直接丟掉：它會把 `concurrent` 減成負數，
-        // 而那個負數之後會令下一次休眠被誤判成「已經有東西在飛」。
+        // 看門狗已經放手，遲到的回報要丟掉，否則 `concurrent` 會變成負數。
         guard isBusy, result.id == inFlight else { return }
         watchdogToken += 1
         isBusy = false
@@ -283,8 +244,7 @@ final class HibernationCoordinator {
                       String(result.id.uuidString.prefix(8)), result.closeSeconds,
                       result.snapshotName ?? "冇")
             } else {
-                // 不算失敗：CEF 的 `OnBeforeClose` 沒有合約保證一定在 3 秒內。
-                // 但一定要留下痕跡 —— 否則「關閉很慢」這件事會靜靜累積。
+                // 不算失敗，但要留下痕跡。
                 NSLog("[scope] 休眠完成：%@（**沒有收到 OnBeforeClose**，等了 %.1fs；照樣當成功）",
                       String(result.id.uuidString.prefix(8)), result.closeSeconds)
             }
@@ -305,8 +265,7 @@ final class HibernationCoordinator {
 
     // MARK: - 小工具
 
-    /// `DispatchQueue.asyncAfter` 的 block 是 `@Sendable`，而這裡捕捉的是
-    /// main-actor 的東西。包一層盒子 —— 與 `HibernateProbe.after` 同一個做法。
+    /// block 是 `@Sendable`，用盒子帶 main-actor 的 closure 過去。
     private static func after(_ seconds: TimeInterval, _ body: @escaping @MainActor () -> Void) {
         final class Box: @unchecked Sendable {
             let body: @MainActor () -> Void

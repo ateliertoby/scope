@@ -1,14 +1,10 @@
 import Foundation
 
-// M5 M2：互動元素快照（`@e1`）與元素定位。
-//
-// 與 `PageContextScript` 同一個原則：JS 是**資料**，與它的回程解析放在一起。
-// Bridge 永遠不執行呼叫者提供的 JS —— 唯一會被參數化的是 ref（`e<數字>`），
-// 它先經 `isValidRef` 嚴格驗證，再以 JSON 字串字面值嵌入。
+// 互動元素快照（`@e1`）與元素定位。
+// 安全：永遠不執行呼叫者提供的 JS；唯一的參數是 ref，經 `normalizeRef` 嚴格驗證後以字串字面值嵌入。
 
-/// 快照裡的一個可互動元素。
 public struct SnapshotElement: Codable, Sendable, Equatable {
-    /// `"@e1"`……（本次快照內穩定；下一次快照重新分配）。
+    /// 只在本次快照內有效；下一次快照重新分配。
     public let ref: String
     public let tag: String
     public let role: String?
@@ -20,7 +16,7 @@ public struct SnapshotElement: Codable, Sendable, Equatable {
     public let href: String?
     public let disabled: Bool
     public let checked: Bool?
-    /// 視口座標（元素中心）。
+    /// 元素中心的視口座標。
     public let x: Int
     public let y: Int
     public let width: Int
@@ -47,7 +43,6 @@ public struct SnapshotElement: Codable, Sendable, Equatable {
     }
 }
 
-/// 頁面回傳的快照（未加上分頁中繼資料）。
 public struct ExtractedPageSnapshot: Codable, Sendable, Equatable {
     public let viewportWidth: Int
     public let viewportHeight: Int
@@ -65,7 +60,6 @@ public struct ExtractedPageSnapshot: Codable, Sendable, Equatable {
     }
 }
 
-/// `GET /tabs/:id/snapshot` 的回應。
 public struct BridgeSnapshotPayload: Codable, Sendable, Equatable {
     public let tabId: String
     public let url: String
@@ -77,7 +71,7 @@ public struct BridgeSnapshotPayload: Codable, Sendable, Equatable {
     public let truncated: Bool
     public let elements: [SnapshotElement]
 
-    /// 頁面讀不到（休眠、逾時）時 `page == nil`：`jsAvailable: false`、沒有元素。
+    /// `page == nil` 代表頁面讀不到（休眠、逾時）。
     public init(tabID: UUID, url: String, title: String, page: ExtractedPageSnapshot?) {
         self.tabId = tabID.uuidString
         self.url = url
@@ -91,7 +85,7 @@ public struct BridgeSnapshotPayload: Codable, Sendable, Equatable {
     }
 }
 
-/// 定位到的元素（已捲入視口，座標是**新鮮的**視口中心）。
+/// 已捲入視口，座標是重新量度的視口中心。
 public struct LocatedElement: Codable, Sendable, Equatable {
     public let x: Int
     public let y: Int
@@ -124,7 +118,6 @@ public enum PageSnapshotScript {
     static let maxShortFieldLength = 64
     static let maxErrorLength = 200
 
-    /// 可互動元素的選擇器（順序 = 文件順序，由 `querySelectorAll` 決定）。
     public static let interactiveSelector = [
         "a[href]", "button", #"input:not([type="hidden"])"#, "textarea", "select", "summary",
         #"[role="button"]"#, #"[role="link"]"#, #"[role="textbox"]"#, #"[role="searchbox"]"#,
@@ -135,15 +128,12 @@ public enum PageSnapshotScript {
 
     // MARK: - ref
 
-    /// `@e1`／`e12`（1–5 位數字，不可以 0 開頭）。其他一律拒絕。
+    /// `@e1`／`e12`（1–5 位數字，不可以 0 開頭）。
     public static func isValidRef(_ raw: String) -> Bool {
         normalizeRef(raw) != nil
     }
 
-    /// `"@e12"`／`"e12"` → `"e12"`（`window.__scopeRefs` 的 key）。不合法回 nil。
-    ///
-    /// 逐個 byte 檢查而不是用正規表示式：這個字串之後會被嵌進 JS，
-    /// 規則要簡單到一眼看得出沒有任何字元可以逃出字串字面值。
+    /// `"@e12"`／`"e12"` → `"e12"`，不合法回 nil。結果會嵌進 JS，所以逐個 byte 檢查。
     public static func normalizeRef(_ raw: String) -> String? {
         var bytes = Array(raw.utf8)
         if bytes.first == UInt8(ascii: "@") { bytes.removeFirst() }
@@ -157,9 +147,7 @@ public enum PageSnapshotScript {
 
     // MARK: - 快照
 
-    /// 一個**表達式**（IIFE），回傳 JSON 字串。每次執行都會**換掉**
-    /// `window.__scopeRefs`（舊的 ref 一律變成 stale）。
-    ///
+    /// 一個**表達式**，回傳 JSON 字串。每次執行都會換掉 `window.__scopeRefs`，舊的 ref 一律失效。
     /// 隱私：密碼欄位的 `value` 永遠是 `""`（Swift 解析時再夾一次）。
     public static let extractExpression: String = """
     (function(){\
@@ -210,12 +198,10 @@ public enum PageSnapshotScript {
 
     // MARK: - 定位
 
-    /// 由 ref 找回元素、捲入視口中央、回傳新鮮的中心座標。ref 不合法回 nil。
+    /// 由 ref 找回元素、捲入視口中央、回傳中心座標。ref 不合法回 nil。
     ///
-    /// - `flash`：在元素上短暫畫一個 accent 光圈（`pointer-events:none`，不擋點擊），
-    ///   讓旁觀的人看見 Agent 要操作哪裡。
-    /// - `clearInput`：可編輯元素會被 `focus()` 並全選內容，之後一下 Backspace
-    ///   就清空（經過真實的 key 事件，React／Vue 的受控輸入框也會同步狀態）。
+    /// - `flash`：短暫畫一個光圈（不擋點擊），讓旁觀的人看見要操作哪裡。
+    /// - `clearInput`：聚焦並全選，之後由真實的 Backspace 清空，令受控輸入框同步狀態。
     public static func locateExpression(ref: String, flash: Bool, clearInput: Bool = false) -> String? {
         guard let key = normalizeRef(ref) else { return nil }
         let flashJS = flash ? """
@@ -247,13 +233,13 @@ public enum PageSnapshotScript {
         """
     }
 
-    /// 任意字串 → JSON 字串字面值（同時是合法的 JS 字串字面值）。
+    /// 任意字串 → JS 字串字面值。
     static func jsStringLiteral(_ value: String) -> String {
         guard let data = try? JSONSerialization.data(withJSONObject: [value], options: [.fragmentsAllowed]),
               let array = String(data: data, encoding: .utf8),
               array.hasPrefix("["), array.hasSuffix("]")
         else { return "\"\"" }
-        // JSON 允許 U+2028／U+2029 未跳脫，舊版 JS 不允許：一律跳脫。
+        // 舊版 JS 不允許字串內有未跳脫的 U+2028／U+2029。
         return String(array.dropFirst().dropLast())
             .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
             .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
@@ -261,10 +247,8 @@ public enum PageSnapshotScript {
 
     // MARK: - 解析
 
-    /// 解析快照。根不是物件或沒有 `elements` 陣列 → nil（呼叫者當成 `jsAvailable: false`）。
-    ///
-    /// 頁面可以改寫 `JSON.stringify`、`String.prototype.slice`，所以所有上限、
-    /// ref 格式與「密碼不外洩」在這裡**再執行一次**；不合格的元素直接丟掉。
+    /// 根不是物件或沒有 `elements` 陣列 → nil。
+    /// 頁面不可信：所有上限、ref 格式與「密碼不外洩」在這裡**再執行一次**。
     public static func parseSnapshot(_ raw: String?) -> ExtractedPageSnapshot? {
         guard let object = jsonObject(raw), let list = object["elements"] as? [Any] else { return nil }
         var elements: [SnapshotElement] = []
@@ -303,7 +287,7 @@ public enum PageSnapshotScript {
             elements: elements)
     }
 
-    /// 解析定位結果。任何不對都是 `.failed`（帶給 Agent 看的訊息）。
+    /// 任何不對都是 `.failed`。
     public static func parseLocate(_ raw: String?) -> LocateResult {
         guard let raw else { return .failed("page not ready or script timed out") }
         guard let object = jsonObject(raw), let ok = bool(object["ok"]) else {
@@ -346,7 +330,7 @@ public enum PageSnapshotScript {
         return number.boolValue
     }
 
-    /// 非有限值 → 0；夾在 `Int32` 範圍內（座標可以是負的：元素在視口上方）。
+    /// 非有限值 → 0；夾在 `Int32` 範圍內。可以是負數（元素在視口上方）。
     private static func int(_ value: Any?) -> Int {
         guard let number = number(value) else { return 0 }
         let double = number.doubleValue

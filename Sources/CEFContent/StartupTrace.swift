@@ -1,18 +1,8 @@
 import Darwin
 import Foundation
 
-/// 啟動時間線。
-///
-/// 為什麼要有這個：SPEC 寫了「冷啟動 → 首頁可見 < 900ms」，但那個數字一直沒有
-/// 真正的量測來源。用耳機聽、用眼睛看都不準，而且分不出「慢在 dlopen」還是
-/// 「慢在 renderer」。
-///
-/// 時間原點用 `proc_pidinfo(PROC_PIDTBSDINFO)` 的 `pbi_start_tvsec/usec`，
-/// **不是** `boot()` 的第一行 —— 後者漏掉 dyld 載入與 `main` 之前的時間，
-/// 而 CEF 的 framework 有 341MB，那一段正是最可疑的地方（實測 `dlopen`
-/// 冷啟 297ms、暖啟 37ms）。
-///
-/// 只印不收集，`SCOPE_STARTUP_TRACE=1` 時才生效。
+/// 啟動時間線。只印不收集，`SCOPE_STARTUP_TRACE=1` 時才生效。
+/// 原點是 `proc_pidinfo` 的進程啟動時間而不是 `boot()`，才會包含 dyld 載入 framework 的時間。
 @MainActor
 public enum StartupTrace {
 
@@ -28,7 +18,6 @@ public enum StartupTrace {
         let elapsed: TimeInterval
     }
 
-    /// 使用者要的是「冷啟到首頁可見」，所以最後一個里程碑單獨標示。
     public static var isEnabled: Bool {
         ProcessInfo.processInfo.environment["SCOPE_STARTUP_TRACE"] != nil
     }
@@ -36,15 +25,13 @@ public enum StartupTrace {
     private static var entries: [Entry] = []
     private static var reported = false
 
-    /// 標記一個里程碑。未啟用時是 no-op，所以在產品路徑上可以安心呼叫。
+    /// 未啟用時是 no-op。
     public static func mark(_ marker: Marker) {
         guard isEnabled, !reported else { return }
         let elapsed = Date().timeIntervalSince(processStart)
         entries.append(Entry(marker: marker, elapsed: elapsed))
 
-        // 逐條即時輸出：如果 app 在啟動途中崩掉，仍然看得到走到哪一步。
-        // （診斷輸出被 block-buffered 吞掉過一次，這裡靠 `setvbuf` 解決，
-        //   `boot()` 已經設了 unbuffered。）
+        // 逐條即時輸出：app 在啟動途中崩掉時仍然看得到走到哪一步。
         print("[startup] \(pad(marker.rawValue)) \(ms(elapsed))")
 
         if marker == .firstLoadEnd {
@@ -52,7 +39,7 @@ public enum StartupTrace {
         }
     }
 
-    /// 印出總表。第一次載入完成時自動呼叫，也可以由外部提早呼叫。
+    /// 第一次載入完成時自動呼叫，也可以由外部提早呼叫。
     public static func report() {
         guard isEnabled, !reported, !entries.isEmpty else { return }
         reported = true
@@ -71,7 +58,7 @@ public enum StartupTrace {
         print("")
     }
 
-    /// 進程真正的啟動時間（含 dyld）。取不到時退回「第一次呼叫這個 property」。
+    /// 進程啟動時間（含 dyld）。取不到時退回第一次讀取這個 property 的時間。
     private static let processStart: Date = {
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout<proc_bsdinfo>.size)
@@ -85,7 +72,7 @@ public enum StartupTrace {
         String(format: "%6.0f ms", interval * 1000)
     }
 
-    /// 中文標籤寬度不一，用固定欄寬對齊（以字元數計，不以顯示寬度）。
+    /// 以字元數計，不以顯示寬度。
     private static func pad(_ text: String) -> String {
         let width = 22
         let count = text.count

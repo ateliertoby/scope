@@ -3,27 +3,9 @@ import Browser
 import CEFContent
 import Content
 
-/// M3 C3 的驗收台：**休眠動作**。
-///
-/// 這一輪要回答的不是「政策對不對」（C1 的單元測試答了），而是四件只有真機
-/// 才答得出的事：
-///
-/// 1. 兩個分頁休眠之後，**renderer 真的走了**嗎？總 footprint 真的降嗎？
-/// 2. 休眠那一刻，**主執行緒有沒有卡住**？（預算 < 100ms）
-/// 3. 佇列是不是真的**一次只有一個**？
-/// 4. 快照截到的是**離開那一刻的那一頁**，而不是隔壁分頁？
-///
-/// 第 4 條是這一輪最容易被當成「有圖就好」的一條。C0 已經證明「有圖」不代表
-/// 「圖是對的」（`NSView.cacheDisplay` 在真實頁面上拿到白紙）；而這裡多一個
-/// 更隱蔽的失敗：`CGWindowListCreateImage` 截的是**視窗**，休眠的對象卻是
-/// 背景分頁 —— 在休眠那一刻才截圖，會截到前台那一頁。所以有紅頁／藍頁兩個
-/// 顏色，而且要分別在「它離開前台之後」讀回來。
-///
-/// 用法：
-/// ```
-/// SCOPE_HIB_TEST=guards SCOPE_HIB_OFF=0 SCOPE_HIB_AFTER=0 SCOPE_HIB_SCAN=0.3 …
-/// SCOPE_HIB_TEST=budget SCOPE_HIB_URLS=a,b,c …
-/// ```
+/// 休眠與還原診斷：renderer 是否真的退出、主執行緒停頓、一次只休眠一個、快照是否離開那一刻的那一頁。
+/// `CGWindowListCreateImage` 截的是視窗，所以用紅頁／藍頁分辨有沒有截到隔壁分頁。
+/// 用法：`SCOPE_HIB_TEST=guards|budget|… SCOPE_HIB_OFF=0 SCOPE_HIB_AFTER=0 SCOPE_HIB_SCAN=0.3`
 @MainActor
 enum HibernationDiagnostics {
 
@@ -31,12 +13,10 @@ enum HibernationDiagnostics {
         case guards
         case budget
         case wake
-        /// 七個守衛（C5）：每條「攔住」＋ 每條「放手之後休眠」。
         case guards2
         case all
 
-        /// 給人看與給回歸看的階段名。**回歸的總表用這個字串對齊**，
-        /// 改名就要同步改 `scripts/hibernate-test.sh` 的 stage 清單。
+        /// 回歸總表用這個字串對齊，改名要同步改 `scripts/hibernate-test.sh` 的 stage 清單。
         var label: String {
             switch self {
             case .guards: return "C3 動作與快照"
@@ -50,26 +30,13 @@ enum HibernationDiagnostics {
 
     static var controller: BrowserWindowController?
     private static var failures = 0
-    /// 這一輪**跑過**幾條斷言。
-    ///
-    /// C7 之前只數紅的條數，於是「跑 3 條全部綠」與「跑 150 條全部綠」在
-    /// log 上長得一模一樣 —— 一份提早結束的診斷會看起來完全正常。現在
-    /// `finish()` 會把數目印出來，而外殼（`hibernate-test.sh`）會獨立重數
-    /// 一次 `PASS` 行，兩者對不上就紅。
+    /// 跑過幾條斷言。`hibernate-test.sh` 會獨立重數 `PASS` 行，用來抓提早結束的診斷。
     private static var assertions = 0
     private static var mode: Mode = .all
     private static var heartbeat: Heartbeat?
-    /// 10 次還原的「可互動」毫秒數（C4）。
+    /// 每次還原的「可互動」毫秒數。
     private static var wakeSamples: [Double] = []
-    /// 10 次還原之前的主進程 footprint 與容器 subview 數（C8 加的）。
-    ///
-    /// 為甚麼要量這兩個：C8 的 30 分鐘 soak 見到主進程由 139.7MB 升到
-    /// 838.4MB，而 soak 的判定（峰值對基線）**照樣 PASS** —— 因為峰值在
-    /// 開頭，之後的增長被「還沒有休眠」的高基線蓋住。10 次還原就足以
-    /// 分辨「每次還原漏幾多」：真兇是每次還原之後 snapshot 那一層沒有被
-    /// 拆走，連同它解碼了的圖（14MB）。
-    /// 還原循環幾次。預設 10（回歸固定用它）；`SCOPE_WAKE_CYCLES` 可以加大，
-    /// 用來分辨「線性增長（漏）」與「遞減（配置器沒有還給 OS）」。
+    /// 還原循環幾次（`SCOPE_WAKE_CYCLES`，預設 10）。加大可分辨線性增長（漏）與遞減（配置器未還給 OS）。
     private static var wakeCycles = 10
     private static var wakeFootprintBefore: UInt64 = 0
     private static var wakeSubviewsBefore = 0
@@ -91,8 +58,6 @@ enum HibernationDiagnostics {
         }
         let delay = ProcessInfo.processInfo.environment["SCOPE_HIB_TEST_AFTER"]
             .flatMap(Double.init) ?? 2.5
-        // `SCOPE_WAKE_CYCLES`：還原循環幾次。回歸固定 10；加大用來分辨
-        // 「線性增長（漏）」與「遞減（配置器沒有還給 OS）」。
         if let cycles = ProcessInfo.processInfo.environment["SCOPE_WAKE_CYCLES"]
             .flatMap(Int.init), cycles > 0 {
             wakeCycles = cycles
@@ -109,16 +74,13 @@ enum HibernationDiagnostics {
             exit(2)
         }
         controller = candidate
-        // 整個台的前提是「休眠開著、門檻 0、掃描很快」。少一條，診斷會用
-        // 幾十秒的等待換來一堆「沒有休眠」的紅 —— 而那些紅看起來像產品壞了。
-        // 寧願在這裡三秒內講清楚：是環境變數沒設對。
+        // 前提是休眠開著、門檻 0、掃描很快；不成立就即時講清楚，不要等到一堆假紅。
         if !candidate.hibernation.isEnabled {
             print("FAIL  診斷：休眠被 SCOPE_HIB_OFF 關掉了 —— 這個台需要 SCOPE_HIB_OFF=0")
             exit(3)
         }
         if ProcessInfo.processInfo.environment["SCOPE_HIB_DIR"] == nil {
-            // 快照會寫進使用者真正的目錄。不致命，但要講出來 ——
-            // 回歸一定要指去暫存目錄，否則「關分頁刪檔」會動到日常使用中的檔案。
+            // 沒有指去暫存目錄的話，「關分頁刪檔」會動到使用者的檔案。
             print("[hib] 注意：沒有設 SCOPE_HIB_DIR，快照會寫進預設目錄")
         }
         switch mode {
@@ -126,9 +88,7 @@ enum HibernationDiagnostics {
         case .budget: runBudget { finish() }
         case .wake: runWake { finish() }
         case .guards2: runGuards2 { finish() }
-        // `all` 刻意**不**包含 `wake`：那一輪要跑 10 次還原（每次都要先等
-        // 一次休眠），會把 C3 的量測拖長一倍，而兩者的前提（分頁數、守衛
-        // 設定）互相干擾。`scripts/hibernate-test.sh` 分兩次啟動 app 跑。
+        // `all` 刻意不包含 `wake`：兩者的分頁數與守衛設定互相干擾，要分兩次啟動 app。
         case .all: runGuards { runBudget { finish() } }
         }
     }
@@ -138,9 +98,7 @@ enum HibernationDiagnostics {
     private static func runGuards(_ done: @escaping () -> Void) {
         guard let c = controller else { return done() }
 
-        // **先在嚴格模式**：四個 C5 守衛仍然是未知，所以掃描就算跑起來也
-        // 不會休眠任何分頁。這樣才驗得到「快照是離開那一刻」與「守衛擋住」，
-        // 而不是「掃描太快，檢查之前就睡著了」。
+        // 先用嚴格模式擋住休眠，免得分頁在檢查之前就睡著。
         c.debugUseStrictGuards()
 
         let red = writePage("scope-hib-red.html", background: "rgb(255,0,0)", title: "Hib Red")
@@ -149,15 +107,12 @@ enum HibernationDiagnostics {
         c.debugCloseAllTabs()
         c.debugOpenTabs(urls: [red])
         waitUntilLoaded(count: 1) {
-            // **等紅頁真的畫好才開下一個分頁**。`didFinishLoad` 不等於第一幀
-            // （C4 實測差 0.14–0.23 秒），而在那之前截到的是「紅頁正在淡入」
-            // —— 實測中心是 rgb(255,165,159)，不是紅色。那一張圖看起來很正常，
-            // 而它正是「快照不可信」的最壞情況。
+            // 等紅頁真的畫好才開下一個分頁：`didFinishLoad` 不等於第一幀，太早會截到淡入中的畫面。
             waitForContentColour((255, 0, 0), label: "紅頁第一幀") {
                 c.debugOpenTabs(urls: [blue])
                 waitUntilLoaded(count: 2) {
                     waitForContentColour((0, 0, 255), label: "藍頁第一幀") {
-                        // 由藍頁切回紅頁：紅頁離開前台（截圖 1），藍頁留在背景。
+                        // 紅頁離開前台（截圖 1），藍頁留在背景。
                         c.debugActivate(index: 0)
                         waitForContentColour((255, 0, 0), label: "紅頁回到前台") {
                             checkFrameColours(redTab: 0, blueTab: 1)
@@ -169,11 +124,7 @@ enum HibernationDiagnostics {
         }
     }
 
-    /// 等到內容區中央真的是那個顏色。
-    ///
-    /// 這是**量度前的準備**，不是斷言：截圖／像素這兩把尺本身已經在 C0／C2
-    /// 釘住，這裡只是確保「被截的對象已經出現在螢幕上」。失敗不記 FAIL ——
-    /// 之後的快照斷言會紅，而那一條才是真正的證據。
+    /// 等到內容區中央真的是那個顏色。這只是準備，失敗由之後的快照斷言報告。
     private static func waitForContentColour(_ expect: (Int, Int, Int),
                                              label: String,
                                              timeout: TimeInterval = 8,
@@ -222,7 +173,6 @@ enum HibernationDiagnostics {
         return ok ? (Int(bytes[0]), Int(bytes[1]), Int(bytes[2])) : nil
     }
 
-    /// 快照是不是「離開那一刻那一頁」的兩個顏色。
     private static func checkFrameColours(redTab: Int, blueTab: Int) {
         guard let c = controller else { return }
         let tabs = c.debugHibernationTabs
@@ -245,10 +195,9 @@ enum HibernationDiagnostics {
 
     private static func guardsFindBar(red: URL, done: @escaping () -> Void) {
         guard let c = controller else { return done() }
-        // 由這裡開始放寬四個未實作的守衛 —— C3 唯一的「假答案」入口。
-        // 冇這一步，C5 之前沒有任何分頁可以休眠，整條路都驗唔到。
+        // 由這裡開始假設未能回答的守衛是安全的，否則沒有分頁可以休眠。
         c.debugAssumeUnansweredGuardsSafe()
-        // 在藍頁開 find bar 並打字，然後切走 —— 藍頁在背景、find 仍然開著。
+        // 藍頁開著 find bar，然後切到背景。
         c.debugActivate(index: 1)
         c.debugShowFindBar()
         c.debugTypeInFindBar("scope")
@@ -268,7 +217,7 @@ enum HibernationDiagnostics {
                 check(current.first?.surfaceKind == "cef",
                       "守衛：前景分頁永遠不會被休眠")
 
-                // 對照：關掉 find bar 之後同一個分頁要休眠。
+                // 對照：關掉 find bar 之後要休眠。
                 c.debugActivate(index: 1)
                 c.debugCloseFindBar()
                 c.debugActivate(index: 0)
@@ -282,9 +231,7 @@ enum HibernationDiagnostics {
 
     private static func guardsDownload(red: URL, done: @escaping () -> Void) {
         guard let c = controller else { return done() }
-        // 第三個分頁：開在前台（這樣它才有 browser），之後切走，然後**丟掉
-        // 它的快照** —— 模擬「離開前台時截不到圖」（視窗被遮住、內容區還
-        // 沒有 view）。D2 要求那條降級路徑必須真的被走到。
+        // 丟掉第三個分頁的快照，模擬「離開前台時截不到圖」的降級路徑。
         c.debugOpenTabs(urls: [red.appendingPathComponent("?third")])
         after(1.2) {
             let tabs = c.debugHibernationTabs
@@ -292,9 +239,7 @@ enum HibernationDiagnostics {
                 check(false, "守衛：第三個分頁建立了（現在 \(tabs.count) 個）")
                 return guardsFinish(done: done)
             }
-            // **下載要在切走之前開始**。切走之後才開的話，掃描（每 0.3 秒）
-            // 會在幾十毫秒內把它休眠掉 —— 那時「下載中的分頁沒有被休眠」
-            // 驗到的只是「掃描慢過測試」。
+            // 下載要在切走之前開始，否則分頁會在幾十毫秒內先被休眠。
             let downloadID = c.debugBeginFakeDownload(tabID: third.id)
             print("  [hib] 假下載 id=\(downloadID)（tab \(third.id.uuidString.prefix(8)))）")
             c.debugActivate(index: 0)
@@ -349,9 +294,7 @@ enum HibernationDiagnostics {
     private static func checkNoSnapshot(tabID: UUID) {
         guard let c = controller else { return }
         let tab = c.debugHibernationTabs.first { $0.id == tabID }
-        // 背景開的分頁從來沒有在前台出現過，所以不應該有快照；
-        // 若有，代表「離開前台時截圖」那條路在別的地方也被觸發了（例如
-        // 新分頁一建立就當成「離開」），而那種圖會是上一個分頁的畫面。
+        // 背景開的分頁沒有在前台出現過，有快照就代表截到了別的分頁。
         check(tab?.frameBytes == 0,
               "快照：背景開的分頁沒有快照（現在 \(tab?.frameBytes ?? -1) bytes）")
     }
@@ -360,8 +303,7 @@ enum HibernationDiagnostics {
 
     private static func runBudget(_ done: @escaping () -> Void) {
         guard let c = controller else { return done() }
-        // 載入期間保持嚴格：否則先載完的分頁會在我們量「休眠前」之前就睡著，
-        // 而那個 before 數字會靜靜地少一兩個 renderer。
+        // 載入期間保持嚴格，否則先載完的分頁會在量 before 之前睡著。
         c.debugUseStrictGuards()
 
         let urls = budgetURLs()
@@ -372,15 +314,11 @@ enum HibernationDiagnostics {
         print("  [hib] 預算：\(urls.map(\.absoluteString).joined(separator: " "))")
 
         c.debugCloseAllTabs()
-        // **逐個開**，而且要等到「載入完成 + browser 已經建立」才開下一個。
-        //
-        // 一次開三個的話，第二個分頁在被切走那一刻 CEF 還沒有建立它的
-        // browser（`CreateBrowser` 是非同步的），於是「離開前台時截圖」那一步
-        // 被跳過 —— 它休眠時就沒有快照，而診斷會紅在一個與休眠無關的地方。
-        // 實測：一次開三個，中間那個永遠是文字卡片。
+        // 逐個開，等 browser 建立好才開下一個：`CreateBrowser` 是非同步的，
+        // 太早切走會跳過截圖，令那個分頁沒有快照。
         openPaced(urls) {
             waitUntilLoaded(count: urls.count, timeout: 40) {
-            // 載入完成之後仍在填 cache（M2 的教訓：75 秒取樣量到峰值）。
+            // 載入完成之後仍在填 cache，等它靜下來。
             after(6.0) {
                     c.debugActivate(index: 0)
                     after(0.8) {
@@ -391,7 +329,6 @@ enum HibernationDiagnostics {
         }
     }
 
-    /// 逐個開分頁，每一個都等到「載入完成而且 browser 已建立」。
     private static func openPaced(_ urls: [URL], index: Int = 0, done: @escaping () -> Void) {
         guard let c = controller else { return done() }
         guard index < urls.count else { return done() }
@@ -429,18 +366,16 @@ enum HibernationDiagnostics {
 
         let baseHibernated = c.debugHibernationStats.hibernated
 
-        // 量完 before 才放寬守衛，然後讓它自己休眠。
         c.debugAssumeUnansweredGuardsSafe()
 
-        // 心跳在**休眠開始之前**啟動：有些停頓發生在掃描那一下（掃描本身要
-        // 遍歷全部分頁、問守衛），只量「關閉那一下」會漏掉它。
+        // 心跳在休眠開始之前啟動，才量得到掃描本身的停頓。
         let beat = Heartbeat()
         beat.start()
         heartbeat = beat
 
         waitUntilDormant(2, timeout: 30) { ok in
             check(ok, "預算：兩個背景分頁休眠了（現在 \(c.debugDormantCount) 個）")
-            // 進程死亡是非同步的（C0 實測 0.06–10.06 秒），所以等一拍再量。
+            // 進程死亡是非同步的，等一拍再量。
             after(2.5) {
                 beat.stop()
                 heartbeat = nil
@@ -478,11 +413,8 @@ enum HibernationDiagnostics {
         check(after.first(where: { $0.isActive })?.surfaceKind == "cef",
               "預算：前景那一個仍然是真引擎")
 
-        // **決定性的那一條**：那兩個分頁原本的 renderer pid 全部不在了。
-        // 用集合不相交而不是「數量下降」—— CEF 會留一個 spare（新 pid），
-        // 所以「3 個變 1 個」與「3 個變 1 個但死的是別人的」在數量上一模一樣。
-        // 只看**真的休眠了**那兩個分頁的 pid。把前景那個也算進去的話，
-        // 它當然仍然活著 —— 第一版就是這樣紅的，而那一條紅與休眠無關。
+        // 用 pid 集合不相交而不是數量下降：CEF 會留一個 spare renderer。
+        // 只看真的休眠了的分頁，前景那個當然仍然活著。
         let dormantIDs = Set(after.filter { $0.surfaceKind != "cef" }.map(\.id))
         let watched = before.filter { dormantIDs.contains($0.id) }.flatMap(\.rendererPIDs)
         let current = Set(afterRenderers)
@@ -498,8 +430,7 @@ enum HibernationDiagnostics {
         check(drop < -32 * 1024 * 1024,
               String(format: "預算：總 footprint 下降 > 32MB（實測 %.1f MB）", Double(-drop) / 1048576))
 
-        // 停頓：50ms 心跳的最大間隔。指標自己也要有對照 ——
-        // 若 timer 根本冇跑，maxGap 會是 0 而看起來完美。
+        // 同時看心跳次數：timer 沒有跑時 maxGap 會是 0。
         print(String(format: "[hib] 主執行緒心跳：%d 次、最大間隔 %.0fms",
                      beat.ticks, beat.maxGap * 1000))
         check(beat.ticks >= 10, "停頓：心肌 timer 真的跑了（\(beat.ticks) 次 ≥ 10）")
@@ -526,7 +457,7 @@ enum HibernationDiagnostics {
         done()
     }
 
-    /// 兩張快照真的在磁碟上，而且大小在預算之內（< 3MB）。
+    /// 快照在磁碟上，而且小於 3MB。
     private static func checkSnapshotsOnDisk(_ dormant: [BrowserWindowController.DebugHibernationTab]) {
         guard let c = controller else { return }
         for tab in dormant {
@@ -543,19 +474,10 @@ enum HibernationDiagnostics {
         }
     }
 
-    // MARK: - 還原（C4）
+    // MARK: - 還原
 
-    /// C4 的驗收：**還原**。
-    ///
-    /// 四件只有真機答得出的事：
-    /// 1. 10 次還原的中位數與最大值（預算 300ms／500ms）；
-    /// 2. `scrollTo` 之後用 DOM 讀回對得上（差 < 2px）；
-    /// 3. 還原之後 `canGoBack == false`（D9 的結構性事實，鎖住它）；
-    /// 4. 切換那一刻畫面上是 **snapshot**，而引擎在它下面建立（D7）。
-    ///
-    /// 第 4 條要在**同一輪 runloop**驗：`debugActivate` 返回時引擎還未建立，
-    /// 所以那時見到的 overlay 一定是剛才那一頁的圖。等一秒再驗就變成
-    /// 「驗一個可能已經換過去的狀態」。
+    /// 還原：耗時（中位 300ms／最大 500ms）、捲動位置讀回、`canGoBack == false`、snapshot 先於引擎。
+    /// 最後一條要在同一輪 runloop 驗：`debugActivate` 返回時引擎還未建立。
     private static func runWake(_ done: @escaping () -> Void) {
         guard let c = controller else { return done() }
         c.debugUseStrictGuards()
@@ -585,10 +507,9 @@ enum HibernationDiagnostics {
     private static func openRedAndHibernate(c: BrowserWindowController,
                                             red: URL,
                                             done: @escaping () -> Void) {
-        // 開紅頁（前景）→ 長頁離開前台 → 截圖與捲動位置都在那一刻記下。
+        // 長頁離開前台，截圖與捲動位置在那一刻記下。
         c.debugOpenTabs(urls: [red])
         waitUntilLoaded(count: 2) {
-            // 由這裡開始放寬四個未實作的守衛（C5 之前唯一的入口）。
             c.debugAssumeUnansweredGuardsSafe()
             waitUntilDormant(1, timeout: 15) { ok in
                 check(ok, "還原：長頁休眠了")
@@ -605,19 +526,13 @@ enum HibernationDiagnostics {
         guard let c = controller else { return done() }
         guard n <= wakeCycles else { return reportWake(done: done) }
 
-        // 基準放在**第二個還原之前**（＝第一個還原完成之後）。
-        //
-        // 為甚麼不是第一個之前：第一個還原會把長頁的引擎建起來（還要建它
-        // 的 compositor 與 frame 樹），那一段是**一次過**的成本 —— 實測
-        // +125MB，而第二至第三十次之後總共只再多 3.6MB。放在第一個之前，
-        // 這一條斷言量的就是「開引擎幾多錢」，而不是「每次還原漏幾多」。
+        // 基準取在第一次還原之後：第一次會付出建引擎的一次過成本，那不是洩漏。
         if n == 2 {
             wakeFootprintBefore = ProcessSampler.ownFootprint().footprint
             wakeSubviewsBefore = c.debugContainerSubviewCount
         }
 
-        // 開始之前不可以有別的還原在飛：否則 overlay 那一層是別人的，
-        // 「同一輪 runloop 已掛上」這一條會數到 2。
+        // 不可以有別的還原在飛，否則 overlay 數會是 2。
         poll(timeout: 12, until: {
             c.debugPendingWakeCount == 0 && c.debugOverlayCount == 0 && c.debugDormantCount >= 1
         }, then: { ready in
@@ -627,7 +542,7 @@ enum HibernationDiagnostics {
 
             c.debugActivate(index: 0)
 
-            // **同一輪 runloop**（`debugActivate` 已經返回，引擎還未建）。
+            // 必須在同一輪 runloop 驗，引擎還未建。
             check(c.debugOverlayCount == 1,
                   "還原 #\(n)：snapshot 那一層在切換的同一輪 runloop 已掛上（現在 \(c.debugOverlayCount)）")
             let pending = c.debugPendingWakeTrace(tallID)
@@ -636,11 +551,7 @@ enum HibernationDiagnostics {
             check(pending?.entries.first?.note == "snapshot",
                   "還原 #\(n)：那一層是 **有圖** 的 snapshot（現在 \(String(describing: pending?.entries.first?.note))）")
 
-            // 「完成了」不可以只看「有一條 terminal trace」。第一次寫的版本
-            // 就是這樣：上一輪的 trace 仍然是 `wakeTraces.last`，而它一樣
-            // terminal、一樣是同一個 tab —— 於是這一條在**新的還原還未完成**
-            // 時就會 PASS，然後下面兩條（overlay 收起、捲動讀回）在負載高
-            // 的時候紅。修法：記住開始之前的累計次數，要見到**新的一條**。
+            // 記住開始前的累計次數：上一輪的 terminal trace 仍然是 `wakeTraces.last`，會假性通過。
             let tracesBefore = c.debugWakeTraceTotal
             poll(timeout: 10, until: {
                 c.debugWakeTraceTotal > tracesBefore
@@ -671,7 +582,7 @@ enum HibernationDiagnostics {
                           "還原 #\(n)：時序裡也記住了讀回的值（\(describeScroll(trace.scrollActual))）")
                     check(c.debugCanGoBack(at: 0) == false,
                           "還原 #\(n)：沒有上一頁 —— D9 的結構性事實")
-                    // 切回紅頁，令長頁再休眠一次，準備下一次樣本。
+                    // 切回紅頁，令長頁再休眠一次。
                     c.debugActivate(index: 1)
                     poll(timeout: 12, until: { c.debugDormantCount >= 1 }, then: { _ in
                         let own = ProcessSampler.ownFootprint().footprint
@@ -690,12 +601,7 @@ enum HibernationDiagnostics {
         let samples = wakeSamples.sorted()
         check(samples.count == wakeCycles, "還原：\(wakeCycles) 次樣本（現在 \(samples.count)）")
 
-        // 十次還原之後，主進程與容器有沒有留下東西。
-        //
-        // 門檻 40MB ＝ 每次 4MB。一次還原的正常成本是「一個引擎」（它在
-        // renderer 進程，不在主進程）與一層 overlay（幾 MB 的視圖）；而
-        // 一張解碼後的 snapshot 是 14MB。所以 4MB／次 足以分開
-        // 「正常」與「每次漏一張圖」。
+        // 還原之後主進程與容器有沒有留下東西。門檻 4MB／次：一張解碼後的 snapshot 是 14MB。
         if let c = controller {
             let now = ProcessSampler.ownFootprint().footprint
             let delta = Int64(now) - Int64(wakeFootprintBefore)
@@ -730,8 +636,7 @@ enum HibernationDiagnostics {
         return String(format: "%.2f", value)
     }
 
-    /// 一個夠長的本地頁：可以真的捲到 3000，而且捲完之後與捲之前
-    /// 「看起來不一樣」—— 這樣「還原有沒有做」才不是只靠數字。
+    /// 夠長的本地頁，捲動前後的畫面不同。
     private static func writeTallPage() -> URL {
         let url = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("scope-hib-tall.html")
@@ -777,8 +682,7 @@ enum HibernationDiagnostics {
         ProcessSampler.renderers().map { $0.pid }
     }
 
-    /// 全部 helper 的 `phys_footprint` 合計（與 `scripts/pid-mem.swift` 同一支尺）。
-    /// 只算 helper：主進程的記憶體不會因為關掉 renderer 而下降。
+    /// 全部 helper 的 `phys_footprint` 合計（與 `scripts/pid-mem.swift` 同一把尺），不含主進程。
     private static func helperFootprint() -> UInt64 {
         ProcessSampler.totalFootprint(ProcessSampler.bundleProcesses())
     }
@@ -789,8 +693,7 @@ enum HibernationDiagnostics {
                 URL(string: String($0).trimmingCharacters(in: .whitespaces))
             }
         }
-        // 後備：三個 file:// 頁。**同源分頁會共用一個 renderer**，所以
-        // 「下降 ≥ 2」那一條會紅 —— 寧願紅得清楚，不要靜靜地量了一個假數字。
+        // 後備的 file:// 頁同源，會共用 renderer，所以「下降 ≥ 2」會紅。
         return [
             writePage("scope-hib-budget-a.html", background: "rgb(240,240,240)", title: "A"),
             writePage("scope-hib-budget-b.html", background: "rgb(230,230,250)", title: "B"),
@@ -830,8 +733,7 @@ enum HibernationDiagnostics {
     }
 
     static func finish() {
-        // 一行講完三件事：結論、跑了幾條、紅幾條。回歸會獨立重數 `PASS` 行，
-        // 所以這個數字不是「自己說自己好」——它是一個會被對帳的宣稱。
+        // 回歸會獨立重數 `PASS` 行，與這裡的數目對帳。
         if failures == 0 {
             print("結果：PASS（\(assertions) 條）")
         } else {

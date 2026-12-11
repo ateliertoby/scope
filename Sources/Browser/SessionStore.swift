@@ -2,23 +2,13 @@ import Foundation
 import SQLite3
 
 /// 會話持久化的 SQLite 層。
-///
-/// 為什麼要自己寫一層薄 wrapper 而不用現成套件：這一層日後要放 history、
-/// downloads、診斷聚合 —— 都是「一個 schema、幾個查詢」的形狀。加一個
-/// 第三方依賴換來同樣的東西，代價是每次 Swift 版本升級多一個要等的套件。
-/// 真正的成本是 `prepare` / `step` / `finalize` 這三句，不是一個框架。
-///
-/// **執行緒**：這個類別沒有鎖，由單一隊列獨佔使用（`SessionCoordinator`）。
-/// 標成 `@unchecked Sendable` 只是為了讓它可以被傳進那個隊列，不是宣稱它
-/// 可以並行使用 —— 開啟時加了 `SQLITE_OPEN_FULLMUTEX` 是第二道防線，
-/// 不是許可證。
+/// 沒有鎖，由 `SessionCoordinator` 的單一隊列獨佔使用；`@unchecked Sendable` 不代表可以並行使用。
 public final class SessionStore: @unchecked Sendable {
 
     public enum StoreError: Error, CustomStringConvertible {
         case open(code: Int32, message: String)
         case statement(sql: String, code: Int32, message: String)
-        /// 資料庫版本比這個 build 新。**拒絕開啟**而不是嘗試讀：
-        /// 用舊 schema 的理解去寫新資料，就是把使用者的會話弄壞。
+        /// 資料庫版本比這個 build 新：**拒絕開啟**，避免用舊 schema 寫壞資料。
         case unsupportedSchema(found: Int, expected: Int)
         case closed
 
@@ -36,33 +26,19 @@ public final class SessionStore: @unchecked Sendable {
         }
     }
 
-    /// 目前的 schema 版本。
+    /// 改 schema 時**只加不減**：加遷移步驟，不可以砍掉舊表重建。
     ///
-    /// 改 schema 時**只加不減**：加一個 `migrate(from:)` 分支，不要把舊表
-    /// 砍掉重建 —— 使用者的分頁清單是資料，不是快取。
-    ///
-    /// | 版本 | 改動 |
-    /// |---|---|
-    /// | 1 | `session_tabs(position, url, title, is_active)` ＋ `session_meta` |
-    /// | 2 | M3 C6：`session_tabs.scroll_y REAL NOT NULL DEFAULT 0` |
-    /// | 3 | M4 M1：`history(url, title, visit_count, last_visited)` |
+    /// - 1：`session_tabs(position, url, title, is_active)` ＋ `session_meta`
+    /// - 2：`session_tabs.scroll_y REAL NOT NULL DEFAULT 0`
+    /// - 3：`history(url, title, visit_count, last_visited)`
     public static let schemaVersion = 3
 
-    /// v1 的資料庫在遷移之前會被複製到這裡（不覆寫、不刪除）。
-    ///
-    /// **為甚麼是 `cp` 而不是計劃寫的 `mv`**：`mv` 之後如果遷移失敗，使用者
-    /// 連原本那個資料庫都沒有了 —— 而「開不起來」與「分頁全部消失」是兩個
-    /// 嚴重程度差很遠的結果。`cp` 在最壞情況下留下兩個檔案，其中一個仍然
-    /// 讀得回全部分頁。
+    /// v1 資料庫的備份位置。用複製而不是搬移：遷移失敗時原檔仍然在。
     public var backupURL: URL {
         backupURL(forVersion: 1)
     }
 
-    /// 由 v`version` 遷移之前留下的備份位置（`session.db.v2.bak` …）。
-    ///
-    /// 每個舊版本各自一份：v1 → v3 的使用者只會有 `.v1.bak`，v2 → v3 的只會有
-    /// `.v2.bak`。共用一個檔名的話，「已經有備份就不覆寫」那條規則會令 v2 的
-    /// 使用者拿不到任何新備份（舊的 `.v1.bak` 擋住了）。
+    /// 由 v`version` 遷移之前的備份位置。每個舊版本各自一份：已有的備份不會被覆寫。
     public func backupURL(forVersion version: Int) -> URL {
         URL(fileURLWithPath: path + ".v\(version).bak")
     }
@@ -70,7 +46,7 @@ public final class SessionStore: @unchecked Sendable {
     public let path: String
     private var handle: OpaquePointer?
 
-    /// 預設位置：`~/Library/Application Support/Scope/Default/session.db`（SPEC §8.1）。
+    /// `~/Library/Application Support/Scope/Default/session.db`。
     public static func defaultURL() -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory,
                                             in: .userDomainMask).first
@@ -83,9 +59,7 @@ public final class SessionStore: @unchecked Sendable {
         let directory = URL(fileURLWithPath: path).deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
 
-        // 備份要在**開啟之前**做：`migrate()` 會 ALTER TABLE，而 WAL 之下
-        // 那個改動可能還在 -wal 檔案裡 —— 遷移之後再 cp 會拿到一個「一半新
-        // 一半舊」的副本。這裡是唯一一個「確定還沒有寫入」的時刻。
+        // 備份要在**開啟之前**做：遷移之後 WAL 可能令副本一半新一半舊。
         try? backUpBeforeMigration()
 
         var db: OpaquePointer?
@@ -123,20 +97,15 @@ public final class SessionStore: @unchecked Sendable {
 
     // MARK: - Schema
 
-    /// WAL：一次寫入不需要重寫整個檔案，而且 crash 之後由 SQLite 自己回滾
-    /// 未提交的交易。會話資料庫正好是「常常寫、每次寫一點」的形狀。
     private func migrate() throws {
-        // **先讀版本，之後才動任何東西。** `PRAGMA journal_mode = WAL` 本身
-        // 就會改檔案（header 的一個 byte），所以「讀版本」一定要排在它前面
-        // —— 否則一個「版本 99，拒絕開啟」的資料庫在我們拒絕之前已經被改過。
+        // **先讀版本，之後才動任何東西**：設定 WAL 本身就會改檔案，而太新的資料庫要原封不動地拒絕。
         let found = try readSchemaVersion()
         if let found, found > Self.schemaVersion {
             throw StoreError.unsupportedSchema(found: found, expected: Self.schemaVersion)
         }
 
         try execute("PRAGMA journal_mode = WAL;")
-        // 外鍵暫時沒有，但先開著：history 與 downloads 之後會用到，
-        // 而「之後才開」意味著已經存在的資料庫要重建一次。
+        // 目前沒有外鍵，先開啟以備日後使用。
         try execute("PRAGMA foreign_keys = ON;")
 
         try execute("""
@@ -144,9 +113,7 @@ public final class SessionStore: @unchecked Sendable {
                 version INTEGER NOT NULL
             );
             """)
-        // 新庫直接帶 `scroll_y`；v1 的舊庫由下面那條 ALTER 補上。
-        // `CREATE TABLE IF NOT EXISTS` 對已存在的表**不會**加欄位，這是
-        // 「加了欄位但舊使用者讀不到」的經典來源，所以兩條都要有。
+        // `CREATE TABLE IF NOT EXISTS` 不會為已存在的表加欄位，舊庫由下面的 ALTER 補上。
         try execute("""
             CREATE TABLE IF NOT EXISTS session_tabs (
                 position  INTEGER PRIMARY KEY,
@@ -164,13 +131,12 @@ public final class SessionStore: @unchecked Sendable {
             """)
 
         if try !columnExists("scroll_y", in: "session_tabs") {
-            // v1 → v2。`DEFAULT 0` 令舊行自動得到「頂部」，而 `NOT NULL`
-            // 令「沒有位置」不會以 NULL 的形式漏進 Swift 那邊。
+            // v1 → v2。`DEFAULT 0` 令舊行得到「頂部」。
             try execute("ALTER TABLE session_tabs ADD COLUMN scroll_y REAL NOT NULL DEFAULT 0;")
             NSLog("[scope] 會話資料庫：v1 → v2（加了 scroll_y），舊分頁一律回到頂部")
         }
 
-        // v3：瀏覽歷史。純加表，舊資料不需要搬。
+        // v3：純加表，舊資料不需要搬。
         try execute("""
             CREATE TABLE IF NOT EXISTS history (
                 url          TEXT    PRIMARY KEY,
@@ -190,9 +156,7 @@ public final class SessionStore: @unchecked Sendable {
         }
     }
 
-    /// 遷移之前把資料庫複製一份。只在「確定是舊版本」時做，而且**不覆寫**
-    /// 已經存在的備份 —— 覆寫的話，第二次啟動就會用一個「已經是 v2」的副本
-    /// 蓋掉真正的 v1 原檔，那份備份就再也沒有意義了。
+    /// 只在舊版本時備份，而且**不覆寫**已有的備份，免得蓋掉真正的原檔。
     private func backUpBeforeMigration() throws {
         let manager = FileManager.default
         guard manager.fileExists(atPath: path) else { return }
@@ -205,8 +169,7 @@ public final class SessionStore: @unchecked Sendable {
             return
         }
         try manager.copyItem(at: URL(fileURLWithPath: path), to: backup)
-        // WAL 也一併複製：只複製主檔的話，最近一次寫入（可能在 -wal 裡）
-        // 會消失，而那個副本看起來仍然「開得起來、只是少了幾個分頁」。
+        // WAL 也要複製，否則會漏掉最近的寫入。
         for suffix in ["-wal", "-shm"] {
             let source = path + suffix
             guard manager.fileExists(atPath: source) else { continue }
@@ -217,7 +180,7 @@ public final class SessionStore: @unchecked Sendable {
               version, Self.schemaVersion, backup.lastPathComponent)
     }
 
-    /// 不開啟資料庫（唯讀連線）讀版本。給「要不要備份」與測試用。
+    /// 以唯讀連線讀版本，不會改動檔案。
     public static func onDiskVersion(path: String) -> Int? {
         var db: OpaquePointer?
         let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX
@@ -246,7 +209,7 @@ public final class SessionStore: @unchecked Sendable {
         var statement: OpaquePointer?
         guard sqlite3_prepare_v2(handle, sql, -1, &statement, nil) == SQLITE_OK,
               let statement else {
-            // 表不存在（第一次啟動）不是錯誤 —— 回 nil 代表「還沒有版本」。
+            // 表不存在（第一次啟動）不是錯誤。
             return nil
         }
         defer { sqlite3_finalize(statement) }
@@ -254,8 +217,6 @@ public final class SessionStore: @unchecked Sendable {
         return Int(sqlite3_column_int64(statement, 0))
     }
 
-    /// 這一欄在不在。`PRAGMA table_info` 是唯一不靠猜的方法 ——
-    /// `CREATE TABLE IF NOT EXISTS` 不會告訴我們它有沒有加欄位。
     private func columnExists(_ column: String, in table: String) throws -> Bool {
         guard let handle else { throw StoreError.closed }
         let sql = "PRAGMA table_info(\(table));"
@@ -288,11 +249,7 @@ public final class SessionStore: @unchecked Sendable {
     // MARK: - 讀
 
     /// 讀回上一次的會話。
-    ///
-    /// 回 `nil` 代表「讀不到」；回一個 `tabs` 為空的快照代表「讀得到，但沒有分頁」。
-    /// **這兩件事不可以合併**：前者應該保留現有畫面並記錄錯誤，後者應該開
-    /// 一個新分頁。混在一起就會出現「資料庫壞了，所以每次啟動都當成第一次」
-    /// 這種安靜的資料遺失。
+    /// `nil` = 讀不到；空的 `tabs` = 讀得到但沒有分頁。**兩者不可以合併**，否則壞檔會被當成第一次啟動。
     public func load() -> SessionSnapshot? {
         guard let handle else { return nil }
         var tabs: [SessionTab] = []
@@ -310,7 +267,7 @@ public final class SessionStore: @unchecked Sendable {
             if step == SQLITE_ROW {
                 guard let raw = sqlite3_column_text(statement, 0),
                       let url = URL(string: String(cString: raw)) else {
-                    // 壞掉的一行跳過，不要讓它令整份會話讀不出來。
+                    // 跳過壞掉的一行，不要令整份會話讀不出來。
                     continue
                 }
                 let title = sqlite3_column_text(statement, 1).map { String(cString: $0) } ?? ""
@@ -354,10 +311,6 @@ public final class SessionStore: @unchecked Sendable {
     // MARK: - 寫
 
     /// 覆寫整份會話。**在一個交易裡**：要麼全部換新，要麼完全沒動。
-    ///
-    /// 這一點是這一節最重要的性質：若「先 DELETE 再逐行 INSERT」而中間失敗，
-    /// 使用者的所有分頁會消失，而下一次啟動看起來就像「第一次開這個瀏覽器」——
-    /// 沒有任何錯誤訊息，資料卻已經沒了。
     public func save(_ snapshot: SessionSnapshot) throws {
         guard let handle else { throw StoreError.closed }
         try execute("BEGIN IMMEDIATE;")
@@ -389,7 +342,7 @@ public final class SessionStore: @unchecked Sendable {
             try setMeta("saved_at", String(Int(Date().timeIntervalSince1970)))
             try execute("COMMIT;")
         } catch {
-            // 回滾失敗不可以蓋掉原本的錯誤 —— 原本那個才是原因。
+            // 回滾失敗不可以蓋掉原本的錯誤。
             try? execute("ROLLBACK;")
             throw error
         }
@@ -412,13 +365,9 @@ public final class SessionStore: @unchecked Sendable {
         }
     }
 
-    // MARK: - 歷史（v3）
+    // MARK: - 歷史
 
-    /// 記一次造訪。**單一 upsert**：不是「先查再決定 INSERT 或 UPDATE」——
-    /// 兩句之間若有另一次寫入，就會撞 PRIMARY KEY 或少算一次。
-    ///
-    /// 空標題不蓋掉舊標題：導航完成時標題常常還沒到（`OnTitleChange` 晚一步），
-    /// 若照寫，補全清單會漸漸變成一排只有網址的行。
+    /// 記一次造訪（單一 upsert）。空標題不蓋掉舊標題：導航完成時標題常常還沒到。
     public func recordHistory(url: String, title: String,
                               visitedAt: TimeInterval = Date().timeIntervalSince1970) throws {
         let sql = """
@@ -435,7 +384,7 @@ public final class SessionStore: @unchecked Sendable {
         }
     }
 
-    /// 只更新標題（不算一次造訪）。空標題或沒有那一行時什麼都不做。
+    /// 不算一次造訪。空標題或沒有那一行時什麼都不做。
     public func updateHistoryTitle(url: String, title: String) throws {
         guard !title.isEmpty else { return }
         try run("UPDATE history SET title = ? WHERE url = ?;") { statement in
@@ -444,14 +393,10 @@ public final class SessionStore: @unchecked Sendable {
         }
     }
 
-    /// 候補數上限。排序在 Swift 做（`HistoryRanker`），SQL 只負責把範圍縮小。
+    /// SQL 只縮小範圍，排序由 `HistoryRanker` 做。
     static let historyCandidateLimit = 500
 
-    /// 查歷史並排序。
-    ///
-    /// 有字的時候先用 `LIKE` 篩（url 或 title 含那串字 —— 這是所有匹配等級的
-    /// 聯集，所以不會漏掉任何一筆會被 `HistoryRanker` 接受的行），再取最近的
-    /// 500 筆交給排序。空字串直接取最近的。
+    /// 先用 `LIKE` 篩（涵蓋 `HistoryRanker` 的所有匹配等級），再取最近的候補交給排序。空字串直接取最近的。
     public func searchHistory(query: String, limit: Int = 6,
                               now: TimeInterval = Date().timeIntervalSince1970) throws -> [HistoryEntry] {
         guard let handle else { throw StoreError.closed }
@@ -472,7 +417,7 @@ public final class SessionStore: @unchecked Sendable {
         }
         defer { sqlite3_finalize(statement) }
         if !needle.isEmpty {
-            // `%` 與 `_` 是 LIKE 的萬用字元；使用者打的是字面值。
+            // `%` 與 `_` 是 LIKE 的萬用字元，要跳脫。
             let escaped = needle
                 .replacingOccurrences(of: "\\", with: "\\\\")
                 .replacingOccurrences(of: "%", with: "\\%")
@@ -501,7 +446,6 @@ public final class SessionStore: @unchecked Sendable {
 
     // MARK: - 底層
 
-    /// prepare → bind → step（期待 DONE）→ finalize。
     private func run(_ sql: String, bind: (OpaquePointer) -> Void) throws {
         guard let handle else { throw StoreError.closed }
         var statement: OpaquePointer?
@@ -535,6 +479,5 @@ public final class SessionStore: @unchecked Sendable {
     }
 }
 
-/// SQLite 要求「由 SQLite 自己複製這條字串」。Swift 沒有匯出這個常數，
-/// 而它的值是 `-1` 轉成函式指標 —— 直接寫 `-1` 會編不過（型別不同）。
+/// 要求 SQLite 自己複製字串。Swift 沒有匯出這個常數。
 private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)

@@ -1,20 +1,13 @@
 import Foundation
 
-/// M4 M3：`⌥⇧I` 注入的「指／框」批註 overlay。
+/// `⌥⇧I` 注入的「指／框」批註 overlay，UI 全部在 **closed Shadow DOM** 裡。
 ///
-/// 只在使用者按下快捷鍵時經 `evaluateJavaScript` 注入（不是每頁常駐的 user script），
-/// 所有 UI 在 **closed Shadow DOM** 裡：頁面 CSS 碰不到它，它也不污染頁面。
-///
-/// 回程通道：`console.log('SCOPE:PIN:' + JSON)`（`ScopeBrowserView` 的 `OnConsoleMessage`
-/// 認 `SCOPE:` 前綴）。送出前 overlay 先把自己藏起來、等兩個 animation frame，
-/// 讓 Scope 拍到的是**沒有批註 UI** 的真實頁面；Scope 存好之後用 `syncExpression`
-/// 把它叫回來（或 300ms 後自己回來）。
-///
-/// 送出的訊息有三種 `type`：`create`（新 pin）、`close`（使用者按 Esc／✕ 關掉）。
-/// 每一條都帶開啟時 Scope 給的 `nonce`；Scope 只認目前批註模式的 nonce。
+/// 回程通道是 `console.log('SCOPE:PIN:' + JSON)`，`type` 是 `create` 或 `close`。
+/// 每條訊息都帶 `nonce`；Scope 只認目前批註模式的 nonce。
+/// 送出前 overlay 先隱藏並等兩個 animation frame，令截圖不含批註 UI；之後由 `syncExpression` 叫回來。
 public enum PinOverlayScript {
 
-    /// 頁面上要畫的 pin 標記（只帶畫圖需要的欄位，不帶 styles 之類的大字串）。
+    /// 頁面上要畫的 pin 標記，只帶畫圖需要的欄位。
     public struct Badge: Codable, Sendable, Equatable {
         public let id: String
         public let status: PinStatus
@@ -44,7 +37,6 @@ public enum PinOverlayScript {
         return pins.filter { PinStore.stripFragment($0.url) == page }
     }
 
-    /// `[Badge]` 的 JSON（JS 陣列字面值）。
     public static func badgesJSON(_ pins: [PinEntry]) -> String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -52,7 +44,7 @@ public enum PinOverlayScript {
         return String(decoding: data, as: UTF8.self)
     }
 
-    /// 任意字串 → JS 字串字面值（JSON 字串是 JS 字串的子集）。
+    /// 任意字串 → JS 字串字面值。
     static func jsLiteral(_ text: String) -> String {
         guard let data = try? JSONSerialization.data(withJSONObject: [text]),
               let array = String(data: data, encoding: .utf8),
@@ -61,10 +53,7 @@ public enum PinOverlayScript {
         return String(array.dropFirst().dropLast())
     }
 
-    /// 開／關 overlay。回傳 `"on"` 或 `"off"`（`String(結果)`）。
-    ///
-    /// - `existingPinsJSON`：`badgesJSON(...)` 的輸出（這一頁已有的 pin）。
-    /// - `nonce`：這一次批註模式的隨機值；overlay 送出的每條訊息都帶著它。
+    /// 開／關 overlay，回傳 `"on"` 或 `"off"`。`existingPinsJSON` 是 `badgesJSON(...)` 的輸出。
     public static func toggleExpression(existingPinsJSON: String, nonce: String = "") -> String {
         "(\(source))(\(existingPinsJSON), \(jsLiteral(nonce)), 'toggle')"
     }
@@ -74,13 +63,12 @@ public enum PinOverlayScript {
         "(\(source))(\(existingPinsJSON), \(jsLiteral(nonce)), 'open')"
     }
 
-    /// 關掉（沒開就甚麼都不做）。回傳 `"off"`。
+    /// 關掉；沒開就甚麼都不做。回傳 `"off"`。
     public static let closeExpression = """
     (function(){var a=window.__scopePinApi;if(a){a.destroy();}var h=document.getElementById('__scope-pin-host');if(h){h.remove();}return 'off';})()
     """
 
-    /// 原地更新標記（不重新掛載）。overlay 不在 → `"absent"`；否則 `"synced"`。
-    /// 也負責把「為了截圖而藏起來」的 overlay 叫回來；`toast` 會短暫顯示一行字。
+    /// 原地更新標記，並叫回為截圖而隱藏的 overlay。overlay 不在 → `"absent"`，否則 `"synced"`。
     public static func syncExpression(pinsJSON: String, toast: String? = nil) -> String {
         let toastLiteral = toast.map(jsLiteral) ?? "null"
         return """
@@ -88,9 +76,7 @@ public enum PinOverlayScript {
         """
     }
 
-    /// overlay 本體：`function (pins, nonce, action) { ... return 'on' | 'off' }`。
-    ///
-    /// 刻意只用 ES2017（沒有 `?.`、沒有 class fields）：測試用 JavaScriptCore 做語法檢查。
+    /// 只用 ES2017（沒有 `?.`、沒有 class fields）：測試用 JavaScriptCore 做語法檢查。
     public static let source: String = #"""
     function (initialPins, NONCE, action) {
       'use strict';

@@ -1,14 +1,8 @@
 import AppKit
 import Browser
 
-/// 網址欄下方的歷史候補清單（最多 6 筆）。
-///
-/// 與網址欄一樣是**浮層**：明確 frame，由 `BrowserRootView.layout()` 放在
-/// 網址欄正下方，不改變內容區尺寸（不會令 CEF 收到 `WasResized`）。
-///
-/// 這個 view **不拿鍵盤**：焦點一直留在網址欄的 field editor，↑／↓／Enter
-/// 由 `OmniboxView` 轉來。點擊一列由 `mouseDown` 收，而這個 view 與它的列
-/// 都不接受 first responder —— 點下去不會把焦點從輸入框搶走。
+/// 網址欄下方的歷史候補清單。**浮層**，不改變內容區尺寸。
+/// **不拿鍵盤**：焦點一直留在網址欄的 field editor，↑／↓／Enter 由 `OmniboxView` 轉來。
 @MainActor
 final class OmniboxSuggestionsView: NSView {
 
@@ -16,11 +10,10 @@ final class OmniboxSuggestionsView: NSView {
     static let verticalPadding: CGFloat = 4
     static let gap: CGFloat = 4
 
-    /// 點了一列。
     var onPick: ((HistoryEntry) -> Void)?
 
     private(set) var entries: [HistoryEntry] = []
-    /// 目前高亮的列（`nil` = 沒有選，Enter 用輸入框的原文）。
+    /// `nil` = 沒有選，Enter 用輸入框的原文。
     private(set) var selectedIndex: Int?
     private var rows: [OmniboxSuggestionRow] = []
 
@@ -28,7 +21,6 @@ final class OmniboxSuggestionsView: NSView {
         selectedIndex.flatMap { entries.indices.contains($0) ? entries[$0] : nil }
     }
 
-    /// 依目前筆數算出的高度。0 筆 = 0（view 會隱藏）。
     var preferredHeight: CGFloat {
         entries.isEmpty ? 0 : CGFloat(entries.count) * Self.rowHeight + Self.verticalPadding * 2
     }
@@ -53,8 +45,7 @@ final class OmniboxSuggestionsView: NSView {
 
     // MARK: - 資料
 
-    /// 換一組候補。選取重設為「沒有選」：使用者還在打字，Enter 應該用他打的字，
-    /// 而不是一個他沒有指過的候補。
+    /// 選取重設為「沒有選」：Enter 應該用使用者打的字。
     func update(_ newEntries: [HistoryEntry]) {
         entries = newEntries
         selectedIndex = nil
@@ -67,7 +58,7 @@ final class OmniboxSuggestionsView: NSView {
         update([])
     }
 
-    /// ↓ = +1、↑ = -1。到頭（↑ 越過第一列）回到「沒有選」。
+    /// ↓ = +1、↑ = -1；↑ 越過第一列回到「沒有選」。
     func moveSelection(by delta: Int) {
         guard !entries.isEmpty else { return }
         let next: Int?
@@ -120,7 +111,7 @@ final class OmniboxSuggestionsView: NSView {
         onPick?(entries[index])
     }
 
-    // 子視圖（文字標籤）不攔滑鼠：點哪裡都由這一層處理。
+    // 子視圖不攔滑鼠，點哪裡都由這一層處理。
     override func hitTest(_ point: NSPoint) -> NSView? {
         let local = superview.map { convert(point, from: $0) } ?? point
         return bounds.contains(local) && !isHidden ? self : nil
@@ -140,7 +131,6 @@ final class OmniboxSuggestionsView: NSView {
     }
 }
 
-/// 一列：標題（主色）＋ 網址（次要色）。
 @MainActor
 final class OmniboxSuggestionRow: NSView {
 

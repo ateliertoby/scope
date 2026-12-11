@@ -1,15 +1,6 @@
-// 列出某個 pid 在**螢幕上**的視窗（layer 0 = 普通應用視窗）。
-//
-// 為甚麼不用 AppleScript／Accessibility：那兩條路要「輔助使用」權限，在這個
-// 環境會被拒（-10004），而 `System Events` 連問都問不到。`CGWindowList` 不用
-// 任何權限就給 owner pid 與 bounds；視窗**標題**要螢幕錄製權限，會被遮蔽成空
-// ——但我們要問的是「有冇一個真的窗」，不是它叫甚麼。
-//
-// 用法：
-//   swift scripts/window-list.swift <pid>
-// 輸出（每行一個視窗，最後一行 count=N）：
-//   window layer=0 bounds={"X":556,"Y":144,"Width":1180,"Height":760}
-//   count=1
+// 列出某個 pid 在螢幕上的視窗（layer 0 = 普通應用視窗），最後一行是 count=N。
+// 用法： swift scripts/window-list.swift <pid>
+// 用 `CGWindowList`，不需要「輔助使用」權限。
 import CoreGraphics
 import Foundation
 

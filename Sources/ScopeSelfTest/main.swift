@@ -2,11 +2,8 @@ import AppKit
 import Foundation
 import CEFKit
 
-// libproc：查子進程不需要 spawn `ps`。
-//
-// 這不是潔癖。在這個環境裡，app 進程有時會繼承一個限制 exec 的 seatbelt
-// profile，`Process.run()` 會回 EPERM —— 那時用 `ps` 量到的「沒有子進程」
-// 是假的。proc_listchildpids 是直接的 syscall，不受影響。
+// 用 libproc 而不是 spawn `ps`：進程可能繼承限制 exec 的 seatbelt profile，
+// 那時 `Process.run()` 回 EPERM，會誤判成「沒有子進程」。
 @_silgen_name("proc_listchildpids")
 private func proc_listchildpids(_ pid: Int32, _ buffer: UnsafeMutableRawPointer?,
                                 _ bufferSize: Int32) -> Int32
@@ -14,15 +11,11 @@ private func proc_listchildpids(_ pid: Int32, _ buffer: UnsafeMutableRawPointer?
 private func proc_pidpath(_ pid: Int32, _ buffer: UnsafeMutableRawPointer?,
                           _ bufferSize: UInt32) -> Int32
 
-/// 報告同時寫 stdout 與檔案。
-///
-/// 用檔案是必要的：真正乾淨的執行方式是經 launchd（`launchctl submit`），
-/// 那時 stdout 是 /dev/null，而只有離開這條被沙箱化的進程樹，CEF 才真的
-/// 有權限 exec helper。
+/// 報告同時寫檔案：經 launchd（`launchctl submit`）執行時 stdout 是 /dev/null。
 let reportPath = ProcessInfo.processInfo.environment["SCOPE_SELFTEST_REPORT"]
     ?? "/tmp/scope-selftest-report.txt"
 
-// main.swift 的頂層變數本身就是 MainActor 隔離，不可以再加 @MainActor。
+// main.swift 的頂層變數已經是 MainActor 隔離，不可以再加 @MainActor。
 var reportLines: [String] = []
 
 @MainActor
@@ -33,15 +26,8 @@ func emit(_ line: String) {
         .write(toFile: reportPath, atomically: true, encoding: .utf8)
 }
 
-/// C0 的驗收工具：不開視窗，只證明三件事。
-///
-///   1. framework 載得到（`LoadInMain` 找的是 `Contents/Frameworks/`）
-///   2. `CefInitialize` 回 true，而且編譯期版本與執行期版本一致
-///   3. helper app 起得來（即 bundle 名稱／位置／Info.plist 全部正確）
-///
-/// 刻意做成一支獨立執行檔而不是 `Scope --cef-selftest`：這樣 M0 的殼
-/// 一行都不用改，`swift test` 也不受影響。它必須在 `Scope.app` 裡面執行，
-/// 否則 `NSBundle.mainBundle` 找不到 framework，CEF 也找不到 helper。
+/// CEF 自我測試，不開視窗：framework 載得到、`CefInitialize` 成功而且版本一致、helper 起得來。
+/// 必須在 `Scope.app` 裡面執行，否則找不到 framework 與 helper。
 @MainActor
 func runSelfTest() {
     let env = ProcessInfo.processInfo.environment
@@ -65,11 +51,10 @@ func runSelfTest() {
     let trustworthy = probeResult.hasPrefix("OK")
     emit("spawn 探針  : \(probeResult)")
 
-    // 每次都由乾淨的 log 開始，否則舊的 launch failed 會被當成這次的錯。
+    // 由乾淨的 log 開始，否則舊的 launch failed 會算到這次。
     try? FileManager.default.removeItem(atPath: ScopeEngine.logPath())
 
-    // 打開 helper 追蹤（CEFHelper 的 main 第一行會看這個檔），
-    // 並清掉上一次的痕跡，這樣「有沒有 exec 起來」就是可觀察的事實。
+    // 打開 helper 追蹤（CEFHelper 的 main 會看這個檔），並清掉上一次的痕跡。
     FileManager.default.createFile(atPath: "/tmp/scope-trace-helpers", contents: nil)
     try? FileManager.default.removeItem(atPath: "/tmp/scope-helper-launch.log")
 
@@ -89,10 +74,8 @@ func runSelfTest() {
     emit("就緒        : \(ScopeEngine.isRunning())")
     emit("等待 \(Int(settle))s 讓子進程啟動…")
 
-    // 不用 app.run() + Timer：經 launchd 啟動（ppid=1、沒有 GUI session 關聯）時
-    // NSApplication 的事件迴圈不會轉，Timer 永遠不觸發，報告就停在這一行。
-    // 手動推主 run loop 一定轉得動，而 Chromium 在 macOS 的 message pump
-    // 本來就掛在同一個 CFRunLoop 上，所以 CEF 照樣有在跑。
+    // 手動推主 run loop：經 launchd 啟動時 NSApplication 的事件迴圈不會轉，
+    // 而 Chromium 的 message pump 掛在同一個 CFRunLoop 上。
     let deadline = Date().addingTimeInterval(settle)
     while Date() < deadline {
         RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
@@ -167,15 +150,13 @@ private func finish(started ok: Bool, elapsed: Double, trustworthy: Bool) {
     exit(passed ? 0 : 1)
 }
 
-/// 靜態檢查：CEF 會去找的四個 helper 路徑，逐個確認存在且可執行。
-/// 這一步與「有沒有真的啟動」是兩件事，必須分開看。
+/// 靜態檢查四個 helper 路徑存在且可執行，不代表真的啟動得到。
 @MainActor
 private func helperLayoutReport() -> [String] {
     let frameworks = Bundle.main.bundlePath + "/Contents/Frameworks"
     let names = ["", " (GPU)", " (Renderer)", " (Alerts)"]
     var lines: [String] = []
-    // CEF 拼 helper 名用的是進程名（argv[0] basename），不是 CFBundleName。
-    // 這支工具叫 ScopeSelfTest，所以它會找 "ScopeSelfTest Helper*"。
+    // CEF 用進程名（argv[0] basename）拼 helper 名，不是 CFBundleName。
     let base = ProcessInfo.processInfo.processName
     lines.append("進程名（CEF 用它拼 helper 名）：\(base)")
     for suffix in names {
@@ -189,9 +170,7 @@ private func helperLayoutReport() -> [String] {
                      + " exec=\(exists ? "Y" : "N") 可執行=\(runnable ? "Y" : "N")"
                      + " plist=\(plistExists ? "Y" : "N")")
     }
-    // 這個 bundle 的預設建置只有 "Scope Helper*"（正式 app 用的）。
-    // 若以 ScopeSelfTest 執行，CEF 會找 "ScopeSelfTest Helper*"，找不到就靜靜地
-    // 起不了子進程 —— 這一條是整個 C0 最貴的一課，所以直接印出來。
+    // 預設建置只有 "Scope Helper*"；缺了 "ScopeSelfTest Helper*" 的話，CEF 會靜靜地起不了子進程。
     let expected = frameworks + "/\(base) Helper.app"
     if !FileManager.default.fileExists(atPath: expected) {
         lines.append("")
@@ -206,7 +185,6 @@ private struct Child {
     let path: String
 }
 
-/// 直接問核心自己的孩子，不 spawn 任何東西。
 private func childProcesses() -> [Child] {
     let capacity = 256
     var buffer = [Int32](repeating: 0, count: capacity)
@@ -232,8 +210,7 @@ private func childProcesses() -> [Child] {
     return result
 }
 
-/// 一次 posix_spawn 的探針。它失敗代表整個環境限制 exec，
-/// 之後量到的「沒有子進程」就不可以當成 helper 佈局的證據。
+/// posix_spawn 探針。失敗代表環境限制 exec，「沒有子進程」就不可以當證據。
 private func spawnProbe() -> String {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/bin/echo")

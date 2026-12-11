@@ -1,6 +1,5 @@
 import Foundation
 
-/// 「現在重啟會不會打斷人」的輸入。全部是值，由殼層填好再交給 `RelaunchGuard`。
 public struct RelaunchStatus: Sendable, Equatable {
     public let isAppActive: Bool
     /// 距離使用者上一次在 Scope 裡點擊／打字／捲動幾秒。從未碰過是 `.infinity`。

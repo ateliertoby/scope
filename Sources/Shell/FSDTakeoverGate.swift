@@ -1,12 +1,9 @@
 import Foundation
 
-/// FSD 接管的兩段式確認：第一下 `arm`，時限之內再來一下才接管。
+/// FSD 接管的兩段式確認：第一下 `arm`，時限之內再來一下才接管。時限由第一下的來源決定。
 ///
-/// 純狀態，沒有計時器（時鐘可注入，測試不用等）；畫面上的自動復原由
-/// `BrowserWindowController` 排程。綁住分頁：在 A 分頁按的第一下，不可以確認 B 分頁的接管。
-///
-/// `Esc` 與工具列按鈕共用同一個狀態：按了 `Esc` 之後按鈕變橙色寫著「再按一次」，
-/// 那一下點擊就要真的有效。時限由第一下的來源決定。
+/// 純狀態，沒有計時器；畫面復原由 `BrowserWindowController` 排程。綁住分頁：A 分頁的第一下不可以確認 B 分頁的接管。
+/// `Esc` 與工具列按鈕共用同一個狀態，可以互相確認。
 struct FSDTakeoverGate {
 
     enum Source {
@@ -22,14 +19,14 @@ struct FSDTakeoverGate {
     }
 
     private var armed: (tabID: UUID, deadline: TimeInterval)?
-    /// 單調時鐘（秒）：不受系統時間調整影響。
+    /// 單調時鐘（秒），不受系統時間調整影響。
     private let now: () -> TimeInterval
 
     init(now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.now = now
     }
 
-    /// 已按第一下、未過時限（剛好到時限仍然算）。
+    /// 剛好到時限仍然算。
     func isArmed(for tabID: UUID) -> Bool {
         guard let armed, armed.tabID == tabID else { return false }
         return now() <= armed.deadline

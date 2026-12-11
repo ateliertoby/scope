@@ -5,47 +5,26 @@ extension NSPasteboard.PasteboardType {
     static let scopeTab = NSPasteboard.PasteboardType("app.scope.tab")
 }
 
-/// tab strip。
-///
-/// **踩過的坑（值得記住）**：整條 strip 在實機上完全不顯示，但 layer 幾何、
-/// 掛載、opacity、子視圖 frame、`contents` 全部正確。我先後誤判為
-/// 「`drawRect` 在 layer-backed 樹裡失效」、「`isFlipped` 造成錯位」、
-/// 「Auto Layout + contentLayoutGuide 定位錯誤」，三次改寫都冇用。
-///
-/// 真正原因：**z-order 混用 layer-backed 與非 layer-backed 的同層視圖**。
-/// `TabStripView` 先 `addSubview`、`ContentContainerView`（`wantsLayer = true`）
-/// 後加，結果先加入那個被合成漏掉。把 strip 改成**最後加入**（即最上層）即刻正常。
-///
-/// 教訓：視圖唔顯示時，先懷疑 z-order 同 layer backing 的混用，
-/// 唔好一開始就懷疑自己的繪製程式碼。
+/// tab strip。**一定要在 `ContentContainerView` 之後加入**（位於上層）：
+/// 與 layer-backed 的同層視圖混用時，z-order 不對會令整條 strip 不顯示，而 frame 與 layer 看起來都正確。
 @MainActor
 final class TabStripView: NSView {
 
     static let height: CGFloat = 36
 
-    /// tab 被拖到新位置。參數為 (tab id, 目標索引)。
+    /// 參數為 (tab id, 目標索引)。
     var onMove: ((UUID, Int) -> Void)?
     var onSelect: ((UUID) -> Void)?
     var onClose: ((UUID) -> Void)?
     var onNewTab: (() -> Void)?
 
-    /// 由別的 app 拖進來的網址／檔案（C6）。
-    ///
-    /// 一次拖放最多一個網址，但用陣列是因為 Finder 對「多選檔案」會放多個
-    /// item 在同一個 pasteboard 上 —— 現在只取第一個，型別留著以免日後
-    /// 要支援多選時再改一次協定。
+    /// 由別的 app 拖進來的網址／檔案。
     var onOpenDroppedURLs: (([URL]) -> Void)?
 
-    /// 一個分頁被拖出所有視窗之後放手（C6，選項 A）。
-    ///
-    /// 殼層決定要不要真的開新視窗（它才知道所有視窗的位置），
-    /// 這裡只回報「拖到這裡放手了」。
+    /// 分頁被拖出所有視窗之後放手；要不要開新視窗由殼層決定。
     var onDragOutTab: ((UUID, NSPoint) -> Void)?
 
     /// 診斷用：最近一次外部拖放被拒絕的原因。
-    ///
-    /// 「拖過來沒有反應」在畫面上完全沒有痕跡，沒有這一行就只能猜
-    /// 「是不是沒有登記型別」。
     private(set) var lastDropRejection: String?
 
     private var tabs: [TabModel] = []
@@ -55,7 +34,7 @@ final class TabStripView: NSView {
     private var pills: [UUID: NSView] = [:]
     private var labels: [UUID: NSTextField] = [:]
     private var closers: [UUID: NSButton] = [:]
-    /// Agent 駕駛中的分頁標題前的小圓點（Co-Pilot：accent；FSD：紫色）。
+    /// Agent 駕駛中的分頁標題前的小圓點。
     private var autopilotDots: [UUID: NSView] = [:]
     private var computedFrames: [UUID: NSRect] = [:]
 
@@ -64,8 +43,7 @@ final class TabStripView: NSView {
     private var trackingAreaRef: NSTrackingArea?
 
     private var pendingDragID: UUID?
-    /// 正在被拖的那個分頁。與 `pendingDragID` 不同：那個是「按下了、還未拖」，
-    /// 這個是「已經開始拖」。放手時要用它才知道是哪一個分頁被拖出去。
+    /// 已經開始拖的分頁（`pendingDragID` 是按下了、還未拖）。
     private var activeDragID: UUID?
     private var dragStartPoint: NSPoint?
     private var currentInsertionIndex: Int?
@@ -83,7 +61,6 @@ final class TabStripView: NSView {
         static let indicatorWidth: CGFloat = 2
         static let dragThreshold: CGFloat = 3
         static let dragAlpha: CGFloat = 0.35
-        /// Autopilot 指示點的直徑與它和標題之間的距離。
         static let autopilotDotSize: CGFloat = 6
         static let autopilotDotGap: CGFloat = 5
         static let autopilotBorderWidth: CGFloat = 1
@@ -100,7 +77,7 @@ final class TabStripView: NSView {
         }
     }
 
-    /// 圓點與邊框的顏色；`nil` = 人類駕駛，不顯示。
+    /// `nil` = 人類駕駛，不顯示。
     static func indicatorColor(for control: TabControl) -> NSColor? {
         switch control {
         case .manual: return nil
@@ -109,7 +86,6 @@ final class TabStripView: NSView {
         }
     }
 
-    /// 測試用：一個分頁現在的圓點、邊框與提示。
     func debugIndicator(for id: UUID) -> (dot: CGColor?, border: CGColor?, borderWidth: CGFloat, toolTip: String?) {
         let dot = autopilotDots[id].flatMap { $0.isHidden ? nil : $0.layer?.backgroundColor }
         let pill = pills[id]
@@ -122,13 +98,8 @@ final class TabStripView: NSView {
         layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
         setUpIndicator()
         setUpNewTabButton()
-        // `.scopeTab` 是自己人之間的分頁排序；另外三個是外部拖放（C6）。
-        //
-        // **為甚麼分頁列收、內容區不收**：內容區上面蓋著 Chromium 自己的
-        // `WebContentsViewCocoa`，它已經登記了 `public.file-url` 與 `public.url`
-        // （實測見 `DragDiagnostics`）。我們在容器上再登記一次，會把「拖檔案
-        // 到頁面的 file input」整條路偷走 —— 那是一個比「拖網址到分頁列」
-        // 更常用的功能。
+        // `.scopeTab` 是分頁排序，其餘是外部拖放。
+        // **內容區不可以登記這些型別**：Chromium 自己的 view 已經登記，我們再收會偷走「拖檔案到頁面」。
         registerForDraggedTypes([.scopeTab, .URL, .fileURL, .string])
     }
 
@@ -189,7 +160,7 @@ final class TabStripView: NSView {
         }
         self.tabs = tabs
 
-        // 指示線必須在最上層（同一個 z-order 教訓）
+        // 指示線必須在最上層。
         addSubview(indicator, positioned: .above, relativeTo: nil)
 
         applyStyles()
@@ -234,8 +205,7 @@ final class TabStripView: NSView {
     }
 
     private func applyStyles() {
-        // layer 顏色是 `CGColor`，不跟外觀自動更新：要在目前外觀下解析一次，
-        // 而 `viewDidChangeEffectiveAppearance` 會再叫這裡。
+        // layer 顏色不跟外觀自動更新，要在目前外觀下解析。
         effectiveAppearance.performAsCurrentDrawingAppearance {
             for tab in tabs {
                 let color = Self.indicatorColor(for: tab.control)
@@ -281,7 +251,7 @@ final class TabStripView: NSView {
             computedFrames[tab.id] = frame
             pills[tab.id]?.frame = frame
 
-            // Agent 駕駛中：標題讓出圓點的位置，不會疊在一起。
+            // 標題讓出圓點的位置。
             let dotShift = tab.control.isAgentControlled ? Metrics.autopilotDotSize + Metrics.autopilotDotGap : 0
             autopilotDots[tab.id]?.frame = NSRect(
                 x: Metrics.labelInset,
@@ -454,8 +424,7 @@ final class TabStripView: NSView {
         return item
     }
 
-    /// 自己畫拖曳影像，不用 `cacheDisplay`：pill 的底色來自 layer 屬性，
-    /// `cacheDisplay` 抓不到；而且自己畫可以保證任何外觀下都一致。
+    /// 自己畫拖曳影像：`cacheDisplay` 抓不到來自 layer 的底色。
     private func dragImage(title: String, size: NSSize) -> NSImage {
         NSImage(size: size, flipped: false) { rect in
             let pill = NSBezierPath(
@@ -500,8 +469,7 @@ final class TabStripView: NSView {
 
 extension TabStripView: NSDraggingSource {
 
-    /// 只在應用程式內允許移動。拖出窗外會顯示「不可放置」，
-    /// 放手就彈回原位 —— 這樣 C3 不需要處理「拖出成新視窗」。
+    /// 只在應用程式內允許移動；拖出所有視窗由 `endedAt` 處理。
     func draggingSession(
         _ session: NSDraggingSession,
         sourceOperationMaskFor context: NSDraggingContext
@@ -519,7 +487,6 @@ extension TabStripView: NSDraggingSource {
         if let pending = pendingDragID {
             pills[pending]?.alphaValue = 1
         }
-        // 所有 pill 復原透明度（拖曳期間只有被拖那個變淡）
         for (_, pill) in pills {
             pill.alphaValue = 1
         }
@@ -528,30 +495,19 @@ extension TabStripView: NSDraggingSource {
         hideIndicator()
         applyStyles()
 
-        // `operation` 是空的話，代表「沒有任何目標接受這一下拖放」。
-        // 那一種結束才有可能是「拖出視窗」—— 在分頁列內部放手會是 `.move`，
-        // 拖回內容區也不會是空（Chromium 會接）。
-        //
-        // 「拖出視窗」與「按 ESC 取消」在 AppKit 是同一個 callback、同樣是
-        // 空 operation，所以殼層還要再分辨一次（見 `TabDragOut.decide`）。
+        // 空的 `operation` 代表沒有任何目標接受：可能是拖出視窗，也可能是按 ESC，
+        // AppKit 不分辨，由殼層再判斷（見 `TabDragOut.decide`）。
         if operation.isEmpty, let dragged {
             finishDragOut(dragged, at: screenPoint)
         }
     }
 
-    /// 拖曳以「沒有任何目標接受」結束。
-    ///
-    /// 抽出來是為了診斷：`NSDraggingSession` 沒有公開的 initializer，
-    /// 所以自動化只能從這一步接手（AppKit 把拖放送過來的那一段驗不到，
-    /// 由「`registeredDraggedTypes` 有登記」補一半）。
+    /// 抽出來給診斷用：`NSDraggingSession` 沒有公開的 initializer。
     func finishDragOut(_ id: UUID, at screenPoint: NSPoint) {
         onDragOutTab?(id, screenPoint)
     }
 
-    /// 診斷用：模擬一次「拖出去放手」。
-    ///
-    /// 它走的正是 `endedAt` 之後那一條路（同一個 `finishDragOut`），
-    /// 所以殼層的判定、開新視窗、關原分頁全部是真的。
+    /// 診斷用：與真的拖出走同一條路。
     func debugEndDragOut(_ id: UUID, at screenPoint: NSPoint) {
         finishDragOut(id, at: screenPoint)
     }
@@ -607,13 +563,9 @@ extension TabStripView {
         case openURLs([URL])
     }
 
-    /// 把「這一下拖放」分類。`nil` = 不接受（並且已記下原因）。
-    ///
-    /// 分開成一個方法而不是在 `draggingEntered` / `performDragOperation` 各自
-    /// 判斷：兩邊各寫一次，就一定會有一天不一致 —— 症狀是「拖過來有加號，
-    /// 放手卻沒有反應」，而且無法從畫面判斷是哪一邊錯。
+    /// `nil` = 不接受（已記下原因）。`draggingEntered` 與 `performDragOperation` 共用，判斷才會一致。
     private func dropKind(for sender: any NSDraggingInfo) -> DropKind? {
-        // 自己人之間：分頁排序。
+        // 分頁排序。
         if sender.draggingSource is TabStripView {
             updateInsertionIndex(for: sender)
             guard let raw = sender.draggingPasteboard.string(forType: .scopeTab),
@@ -635,8 +587,7 @@ extension TabStripView {
             return nil
         }
         lastDropRejection = nil
-        // 外部拖放一律「加到最後」：使用者拖到分頁列上任何一點，期望的都是
-        // 「多一個分頁」。指示線放在最後那個位置，視覺上才不會騙人。
+        // 外部拖放一律加到最後，指示線也放在那裡。
         if currentInsertionIndex != tabs.count {
             currentInsertionIndex = tabs.count
             positionIndicator(at: tabs.count)

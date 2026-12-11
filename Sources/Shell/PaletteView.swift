@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// 命令面板的外觀。純呈現，不處理按鍵（見 `PaletteModel` 的說明）。
+/// 純呈現，不處理按鍵（見 `PaletteModel`）。
 struct PaletteView: View {
 
     @Bindable var model: PaletteModel
@@ -16,8 +16,6 @@ struct PaletteView: View {
                     .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(.secondary)
 
-                // 佔位文字要講清楚「網址也可以」：這一條是使用者唯一會看到的
-                // 提示，而「打了網址會有一條前往」這件事只在打了之後才知道。
                 TextField("輸入命令、分頁名或網址…", text: $model.query)
                     .textFieldStyle(.plain)
                     .font(.system(size: 17))

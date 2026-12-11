@@ -1,29 +1,19 @@
 import AppKit
 import Foundation
 
-/// 不需要螢幕截圖權限的客觀驗證。
+/// 由引擎內部取得渲染證據。不用截圖：CEF 內容是 IOSurface 合成，`CALayer.render`／`cacheDisplay` 可能拍到空白。
 ///
-/// 為什麼不用截圖：CEF 的內容是 IOSurface 合成，`CALayer.render` 與
-/// `cacheDisplay` 很可能拍到空白 —— 那樣「看不到」與「沒有 render」
-/// 就分不開。所以改成從引擎內部拿兩樣東西：
-///
-/// | 環境變數 | 拿到什麼 | 證明什麼 |
-/// |---|---|---|
-/// | `SCOPE_DUMP_TEXT=<path>` | `GetMainFrame()->GetText()` | renderer 建了 DOM |
-/// | `SCOPE_DUMP_PDF=<path>` | `PrintToPDF` | layout 與 paint 都跑過 |
-/// | `SCOPE_TEST_URL=<url>` | 先導航到這個網址再 dump | 真實頁面而不只是新分頁 |
-/// | `SCOPE_DUMP_CEF_AFTER=<秒>` | 幾秒後開始（預設 4） | 給 renderer 時間 |
+/// - `SCOPE_DUMP_TEXT=<path>`：`GetText()`，證明 renderer 建了 DOM
+/// - `SCOPE_DUMP_PDF=<path>`：`PrintToPDF`，證明 layout 與 paint 都跑過
+/// - `SCOPE_TEST_URL=<url>`：先導航到這個網址再 dump
+/// - `SCOPE_DUMP_CEF_AFTER=<秒>`：幾秒後開始；未設定就不執行
 @MainActor
 public enum CEFDiagnostics {
 
     public static func scheduleIfRequested() {
         let environment = ProcessInfo.processInfo.environment
 
-        // `SCOPE_QUIT_AFTER=N`：N 秒後走一次正常的結束流程（`NSApp.terminate`）。
-        //
-        // 這一條驗的是「⌘Q 會不會 crash」：關 browser 是非同步的，順序錯了
-        // （先 CefShutdown 再關、或根本沒等 OnBeforeClose）就會在退出時炸。
-        // 用 AppleScript 送 quit 在這部機被權限擋掉，所以讓程式自己按。
+        // `SCOPE_QUIT_AFTER=N`：N 秒後走一次正常的結束流程，驗證退出時的 browser 關閉次序。
         if let seconds = environment["SCOPE_QUIT_AFTER"].flatMap(Double.init) {
             Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { _ in
                 MainActor.assumeIsolated {

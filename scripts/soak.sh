@@ -1,36 +1,16 @@
 #!/bin/bash
-#
-# 長時間 soak：10 個真實網站連續跑 N 分鐘，期間輪換分頁、定期重新載入。
-#
-# 用法：
-#   ./scripts/soak.sh              # 30 分鐘（M1 退出條件）
-#   ./scripts/soak.sh 2            # 2 分鐘（改動量測台之後的快速驗證）
-#
-# 它會開一個視窗 30 分鐘，期間不要關它。用 caffeinate 擋住系統睡眠 ——
-# 睡著了就不是 soak 了（計時器會停，量到的是一段空白）。
-#
-# 判定（全部寫在報告裡）：
-#   - main 進程活著、沒有新 crash report
-#   - renderer 非正常結束 0 次
-#   - 主執行緒卡頓 0 次
-#   - 記憶體相對基線增長 ≤ 35%
-#   - 10 個分頁仍然在、≥ 7 個網站 readyState 正常
-#
+# 長時間 soak：10 個真實網站，輪換分頁、定期重新載入。期間不要關視窗。
+# 用法： ./scripts/soak.sh [分鐘]    # 預設 30
+# 判定條件寫在報告裡。
 set -uo pipefail
 
-# C4 之後，app 啟動會讀／寫使用者的預設會話。量測與診斷要由**固定狀態**
-# 開始（否則上一次跑剩的分頁會改變 renderer 數與啟動時間），而且測試分頁
-# 不應該寫進日常使用的會話。這裡完全關掉它（連資料庫都不開）。
+# 由固定狀態開始，也不把測試分頁寫進使用者的會話。
 export SCOPE_SESSION_OFF=1
-# 同理：休眠預設關掉。soak 要跑「休眠循環」是 C8 的事（`SCOPE_SOAK_HIB=1`），
-# 而在此之前，若休眠偷偷生效，30 分鐘內的分頁會被關掉，renderer 曲線與
-# G5 的算術都會變成另一個故事。
+# 休眠預設關掉，否則 renderer 曲線會變；要跑休眠循環就設 `SCOPE_SOAK_HIB=1`。
 if [ "${SCOPE_SOAK_HIB:-0}" = "1" ]; then
   export SCOPE_HIB_OFF=0
   export SCOPE_HIB_AFTER="${SCOPE_HIB_AFTER:-60}"
-  # 休眠會寫快照 PNG。soak 是量測，不應該把九張圖留在使用者的
-  # Application Support 裡（那些圖沒有人會看，而且會令下一次啟動的
-  # 「快照清理」多一件事要做）。
+  # 快照不可以留在使用者的 Application Support。
   export SCOPE_HIB_DIR="${SCOPE_HIB_DIR:-/tmp/scope-soak/snapshots}"
 else
   export SCOPE_HIB_OFF=1
@@ -46,8 +26,7 @@ if [[ ! -x "$APP" ]]; then
   exit 1
 fi
 
-# 舊實例一定要殺：Chromium 的 process singleton 會令第二次 init 回 false，
-# 那時 app 照樣「跑得起來」但沒有引擎，soak 會量到一個空殼。
+# 舊實例一定要殺：process singleton 會令第二次 init 失敗，soak 會量到沒有引擎的空殼。
 pkill -f "Scope.app/Contents/MacOS/Scope" 2>/dev/null
 sleep 1
 

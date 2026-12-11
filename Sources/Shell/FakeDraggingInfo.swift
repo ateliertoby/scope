@@ -1,24 +1,8 @@
 import AppKit
 
-/// 一個假的拖放（`NSDraggingInfo` 是**協定**，所以可以自己實作）。
-///
-/// 為甚麼需要它：真拖放要有一個真的滑鼠按住、跨視窗移動、放手 —— 這在
-/// 自動化裡做不到（沒有人拿著滑鼠）。但「我們的放置目標會不會接受這個
-/// pasteboard」是**我們的程式碼**，可以逐條斷言。
-///
-/// 它驗得到與驗不到的分別要講清楚：
-/// - **驗得到**：分頁列有沒有登記那些型別、`draggingEntered` 回甚麼、
-///   `performDragOperation` 有沒有真的動手、拒絕時有沒有留下紀錄。
-/// - **驗不到**：AppKit 會不會把一次真的拖放送到這個 view。那一層由
-///   「`registeredDraggedTypes` 有登記」與真機手動各驗一半。
-///
-/// CEF 那一層（把檔案拖到頁面的 `<input type=file>`）**完全不在這條路上**：
-/// 拖放目標是 Chromium 自己的 `WebContentsViewCocoa`，我們只驗它真的登記了
-/// `public.file-url`（見 `DragDiagnostics`），不假裝自己測過 Chromium。
-///
-/// `@MainActor`：協定的成員（例如 `draggingPasteboard`）在 macOS SDK 裡是
-/// main actor isolated，`init` 要寫那幾個屬性，所以整個型別留在主執行緒 ——
-/// 拖放本來就只在主執行緒發生。
+/// 假的 `NSDraggingInfo`，用來驗我們的放置目標接受或拒絕哪些 pasteboard。
+/// 驗不到 AppKit 會不會把真的拖放送到這個 view，也驗不到 Chromium 那一層。
+/// `@MainActor`：協定的成員在 macOS SDK 裡是 main actor isolated。
 @MainActor
 final class FakeDraggingInfo: NSObject, NSDraggingInfo {
 
@@ -54,8 +38,6 @@ final class FakeDraggingInfo: NSObject, NSDraggingInfo {
     func resetSpringLoading() {}
 
     /// Chromium 的 `WebContentsViewCocoa` 會用這個方法逐項讀 drag contents。
-    /// 我們的實作只把 pasteboard 上讀得回來的東西包成 `NSDraggingItem`；
-    /// 對 CEF 那一層的驗證不依賴它（我們不假裝測過引擎）。
     func enumerateDraggingItems(options: NSDraggingItemEnumerationOptions,
                                 for view: NSView?,
                                 classes: [AnyClass],

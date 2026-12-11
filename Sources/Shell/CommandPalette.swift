@@ -1,13 +1,9 @@
 import AppKit
 import SwiftUI
 
-/// 命令面板的視窗。
-///
-/// 兩個關鍵覆寫：
-///  - `canBecomeKey`：borderless 視窗預設**不能**成為 key window，不改就永遠打不到字。
-///  - `sendEvent`：在事件到達 field editor 之前攔下方向鍵／Enter／Esc。
-///    SwiftUI 的 `onKeyPress` 在這裡不可靠，因為 TextField 背後的 field editor
-///    會先吃掉方向鍵。
+/// 命令面板的視窗。兩個覆寫都是必要的：
+///  - `canBecomeKey`：borderless 視窗預設**不能**成為 key window，不改就打不到字。
+///  - `sendEvent`：方向鍵／Enter／Esc 要在 field editor 之前攔下，SwiftUI 的 `onKeyPress` 收不到。
 @MainActor
 final class PalettePanel: NSPanel {
 
@@ -20,9 +16,7 @@ final class PalettePanel: NSPanel {
 
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown {
-            // 輸入法組字中（有 marked text）時，Enter 與方向鍵是「選字／翻頁」，
-            // 不是「執行／移動選取」。不讓開的話，中文輸入會無法選字，
-            // 或者打一半就意外執行了命令。
+            // 輸入法組字中（有 marked text），Enter 與方向鍵是選字，不是執行命令。
             if let editor = firstResponder as? NSTextView, editor.hasMarkedText() {
                 super.sendEvent(event)
                 return
@@ -53,7 +47,6 @@ final class PalettePanel: NSPanel {
     }
 }
 
-/// 命令面板的生命週期。
 @MainActor
 final class CommandPaletteController: NSObject, NSWindowDelegate {
 
@@ -62,11 +55,7 @@ final class CommandPaletteController: NSObject, NSWindowDelegate {
     private var panel: PalettePanel?
     private var lastParent: NSWindow?
 
-    /// 面板收起之後要做的事。
-    ///
-    /// 面板本身不知道「分頁」存在，所以「把鍵盤焦點交回頁面」由外面注入。
-    /// 沒有這一步，按完 Enter 之後焦點會留在一個已經 orderOut 的視窗上 ——
-    /// 使用者打字完全沒有反應，而且不會有任何錯誤訊息。
+    /// 面板收起之後要做的事（把鍵盤焦點交回頁面），否則焦點會留在已經 orderOut 的視窗上。
     var onHide: (() -> Void)?
 
     private static let panelSize = NSSize(width: 620, height: 372)
@@ -101,8 +90,7 @@ final class CommandPaletteController: NSObject, NSWindowDelegate {
     }
 
     func hide() {
-        // 守衛：`onHide` 會把焦點搶回頁面。若面板本來就沒開（例如視窗失焦
-        // 通知連環觸發），重複搶焦點會打斷使用者正在打的字。
+        // 面板本來就沒開時不可以呼叫 `onHide`，否則會重複搶焦點。
         guard let panel, panel.isVisible else { return }
         panel.orderOut(nil)
         onHide?()
@@ -193,10 +181,7 @@ final class CommandPaletteController: NSObject, NSWindowDelegate {
 
     // MARK: - 診斷
 
-    /// 目前畫面顯示的清單（依顯示順序）。
-    ///
-    /// 診斷要看的是**使用者見到的那一份**，不是 `items` 或 `filtered` ——
-    /// 「游標指著 A、Enter 執行 B」這種錯位只有比對顯示清單才驗得出來。
+    /// 使用者見到的那一份（依顯示順序），不是 `items` 或 `filtered`。
     var debugItems: [(id: String, title: String, subtitle: String?)] {
         model.visibleItems.map { (id: $0.id, title: $0.title, subtitle: $0.subtitle) }
     }
@@ -205,7 +190,7 @@ final class CommandPaletteController: NSObject, NSWindowDelegate {
         model.query = text
     }
 
-    /// 執行清單第一條，等於按下 Enter。
+    /// 等於按下 Enter。
     func debugRunFirst() {
         guard let item = model.visibleItems.first else { return }
         run(item)
@@ -213,7 +198,7 @@ final class CommandPaletteController: NSObject, NSWindowDelegate {
 
     // MARK: - NSWindowDelegate
 
-    /// 點了面板以外的地方 → 面板失去 key → 關閉。
+    /// 點了面板以外的地方就關閉。
     func windowDidResignKey(_ notification: Notification) {
         hide()
     }

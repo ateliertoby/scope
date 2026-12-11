@@ -1,25 +1,14 @@
 import AppKit
 
-/// 休眠分頁的內容層。
-///
-/// 恢復會話時（SPEC §8.2）只有 active 分頁真的載入，其餘停在這裡：
-/// 沒有 renderer、沒有網絡請求、沒有計時器，只有三個標籤。
-///
-/// **它幾乎不會被看到**：殼層在把分頁顯示出來之前就會先 hydrate（換成
-/// 真的 `CEFSurface`），所以使用者見到的是頁面本身。這個 view 存在的理由
-/// 是「hydrate 失敗時不要留下一片空白」—— 一片空白與「載入中」在畫面上
-/// 無法區分，而兩者要查的地方完全不同。
+/// 沒有 snapshot 的休眠分頁：沒有 renderer、網絡請求或計時器。
+/// 顯示前通常已換成真引擎；這個 view 是 hydrate 失敗時的後備畫面。
 @MainActor
 public final class HibernatedSurface: NSView, DormantSurface {
 
     public weak var delegate: (any ContentSurfaceDelegate)?
     public private(set) var currentURL: URL?
 
-    /// 休眠時記下的狀態。
-    ///
-    /// **可以係 nil**：會話恢復（C4）與「冇 snapshot 的降級路徑」都會用
-    /// `init(url:title:)` 建立它，那時沒有任何休眠狀態可言 —— 它不是「休眠了」，
-    /// 而是「啟動時就沒有載入」。
+    /// `nil` 代表從未真正休眠過（例如由會話恢復的分頁）。
     public let hibernatedState: HibernatedState?
 
     public var view: NSView { self }
@@ -42,7 +31,6 @@ public final class HibernatedSurface: NSView, DormantSurface {
         refreshLabels()
     }
 
-    /// 由休眠狀態建立。C3 的 coordinator 走這一條（冇圖的降級路徑）。
     public convenience init(state: HibernatedState) {
         self.init(url: state.url, title: state.title, state: state)
     }
@@ -101,11 +89,7 @@ public final class HibernatedSurface: NSView, DormantSurface {
         dirtyRect.fill()
     }
 
-    /// 對休眠分頁呼叫 `load` 只會更新顯示，**不會**觸發載入。
-    ///
-    /// 真正要載入的人要先把它換成真引擎（`TabStore.replaceSurface`）。
-    /// 若這裡偷偷叫 delegate 假裝開始載入，就會出現「標題轉圈但永遠不動」——
-    /// 比誠實地顯示「休眠中」更差。
+    /// 只更新顯示，**不會**觸發載入，也不發出 delegate 事件。要載入必須先換成真引擎（`TabStore.replaceSurface`）。
     public func load(_ url: URL) {
         guard url != currentURL else { return }
         currentURL = url

@@ -1,23 +1,9 @@
 import AppKit
 import Foundation
 
-/// M3 C2：快照儲存的驗收台。
-///
-/// 為甚麼需要它（而不是只寫單元測試）：單元測試可以驗「命名、清理、壞檔回 nil」，
-/// 但驗不到**像素**——而 C0 已經證明「拿到一張圖」與「拿到真正的畫面」是兩件事
-/// （`NSView.cacheDisplay` 在真實頁面上是一張白紙，卻完全沒有錯誤）。
-///
-/// 所以這一節的每一條像素斷言都走**完整路徑**：
-/// 真實視窗截圖 → 裁切內容區 → 寫 PNG → 讀回檔案 → 解碼 → 讀像素。
-/// 中間任何一步偷偷回一張空白圖，中心像素就不會是紅／藍，顏色種類也不會夠多。
-///
-/// 用法：
-/// ```
-/// SCOPE_HIB_DIR=/tmp/scope-snap SCOPE_SNAPSHOT_TEST=3 SCOPE_SNAPSHOT_QUIT=1 \
-///   ./build/Scope.app/Contents/MacOS/Scope
-/// ```
-/// `SCOPE_HIB_DIR` 是**必要**的：這一節會寫檔、刪檔、故意做壞檔。
-/// 沒有指定就不跑，而不是「跑在使用者的快照目錄裡」。
+/// 快照儲存診斷：截圖 → 裁切 → 寫 PNG → 讀回 → 解碼 → 讀像素，抓得到「有圖但空白」。
+/// 用法：`SCOPE_HIB_DIR=/tmp/scope-snap SCOPE_SNAPSHOT_TEST=3 SCOPE_SNAPSHOT_QUIT=1`
+/// `SCOPE_HIB_DIR` 是必要的：這一節會刪檔與故意做壞檔，沒有指定就不跑。
 @MainActor
 enum SnapshotDiagnostics {
 
@@ -43,8 +29,7 @@ enum SnapshotDiagnostics {
         <p>The quick brown fox jumps over the lazy dog. 0123456789</p>
         """, title: "Snap Rich")
 
-    /// 滿版雜訊。用途只有一個：令 PNG **一定**超過 3MB，從而驗「降尺寸」那條路。
-    /// 用 canvas 逐像素填隨機色，因為 PNG 對隨機資料幾乎沒有壓縮率。
+    /// 滿版雜訊：PNG 壓不下，一定超過 3MB，用來驗降尺寸。
     private static let noisePage = writePage("scope-snap-noise.html", body: """
         <body style="margin:0"><canvas id="c"></canvas>
         <script>
@@ -114,14 +99,13 @@ enum SnapshotDiagnostics {
         }
     }
 
-    /// 一種顏色的完整往返：截圖 → 寫 PNG → 讀回 → 讀中心像素。
     private static func stepColor(_ label: String, page: URL,
                                   expect: (Int, Int, Int), then next: @escaping () -> Void) {
         guard let c = controller, let store else { return finish() }
         c.debugCloseAllTabs()
         c.openNewTab(url: page)
         waitLoaded {
-            // 等合成器把新頁面畫出來（見 `waitForFrame`）。不等就會量到上一頁。
+            // 等合成器畫出新頁面，否則會量到上一頁。
             waitForFrame(label: label, until: { image in
                 guard let raster = rasterize(image) else { return false }
                 return near(raster.pixel(x: raster.width / 2, y: raster.height / 2), expect)
@@ -135,7 +119,7 @@ enum SnapshotDiagnostics {
                 check(false, "\(label)：寫入 snapshot")
                 return next()
             }
-            // 尺寸：內容區 1180×696 @2x → 2360×1392。差 2px 以內算對。
+            // 內容區的 2x 尺寸，差 2px 以內算對。
             let content = c.debugContentContainer.bounds
             let expectedW = Int(content.width * 2), expectedH = Int(content.height * 2)
             check(abs(record.width - expectedW) <= 2 && abs(record.height - expectedH) <= 2,
@@ -156,8 +140,7 @@ enum SnapshotDiagnostics {
         }
     }
 
-    /// 「有內容」與「空白」的分界：真實頁面顏色種類遠多於 50，且沒有任何一色
-    /// 佔超過 90%。純藍頁在同一個量尺下是 1 種顏色（控制組在上一步）。
+    /// 真實頁面的顏色種類多於 50，而且沒有一色佔超過 90%；純色頁做控制組。
     private static func stepRich(then next: @escaping () -> Void) {
         guard let c = controller, let store else { return finish() }
         c.debugCloseAllTabs()
@@ -186,8 +169,7 @@ enum SnapshotDiagnostics {
         }
     }
 
-    /// 3MB 上限。先印「不縮的話有多大」，再印「縮完多大」——
-    /// 只印後者的話，「上限沒有生效但剛好細」與「上限生效」分不開。
+    /// 3MB 上限。縮之前與之後都要印，才分得出上限有沒有生效。
     private static func stepNoise(then next: @escaping () -> Void) {
         guard let c = controller, let store else { return finish() }
         c.debugCloseAllTabs()
@@ -217,7 +199,7 @@ enum SnapshotDiagnostics {
                       "雜訊頁：縮完之後 ≤ 3MB（現在 \(record.bytes) bytes）")
                 check(record.width < image.width,
                       "雜訊頁：寬度真的變細（現在 \(record.width) < \(image.width)）")
-                // 縮過之後仍然是「這張圖」，不是一片白：顏色種類要夠多。
+                // 縮過之後仍然要有足夠的顏色種類，不是一片白。
                 if let decoded = store.read(named: record.name), let raster = rasterize(decoded) {
                     let stats = richness(raster)
                     check(stats.colors > 50,
@@ -230,7 +212,7 @@ enum SnapshotDiagnostics {
         }
     }
 
-    /// 真實網頁的 PNG 大小 —— 預算表 §4 那個「真實網頁 C2 量」的數字。
+    /// 真實網頁的 PNG 大小。
     private static func stepRealSite(then next: @escaping () -> Void) {
         guard let c = controller, let store else { return finish() }
         c.debugCloseAllTabs()
@@ -257,15 +239,14 @@ enum SnapshotDiagnostics {
         }
     }
 
-    /// 壞檔與缺檔：回 nil，不 crash。這是 D2「snapshot 是 cache，不是真相」的
-    /// 直接驗證 —— 沒有它，磁碟滿或斷電就會變成「開分頁即 crash」。
+    /// 壞檔與缺檔：回 nil，不 crash。snapshot 是 cache，不是真相。
     private static func stepCorrupt(then next: @escaping () -> Void) {
         guard let store else { return finish() }
 
         check(store.read(named: "does-not-exist-\(UUID().uuidString).png") == nil,
               "不存在的檔：read 回 nil")
 
-        // 做一個「截斷的 PNG」：真實檔案的頭 60%。
+        // 截斷的 PNG：真實檔案的頭 60%。
         let original = store.fileNames().first
         if let original,
            let data = try? Data(contentsOf: store.directory.appending(path: original)),
@@ -282,15 +263,14 @@ enum SnapshotDiagnostics {
             check(false, "截斷測試：找得到一個現成的 PNG 來截斷")
         }
 
-        // 內容是垃圾但檔名正確：同樣回 nil。
+        // 內容是垃圾但檔名正確。
         let junk = "not a png at all".data(using: .utf8)!
         let junkName = "junk-\(UUID().uuidString).png"
         try? junk.write(to: store.directory.appending(path: junkName))
         check(store.read(named: junkName) == nil, "垃圾內容：read 回 nil")
         _ = store.delete(named: junkName)
 
-        // 刪掉真檔之後再讀：回 nil。這條與上面兩條不同 —— 它驗的是「檔案不見了」
-        // 這條路（使用者清過 cache、備份軟件搬走了它）。
+        // 檔案不見了（例如使用者清過 cache）。
         if let name = store.fileNames().first {
             check(store.exists(named: name), "刪檔前：檔案存在")
             check(store.delete(named: name), "刪檔：成功")
@@ -301,11 +281,7 @@ enum SnapshotDiagnostics {
         next()
     }
 
-    /// 分頁關閉 → 它自己的快照檔要消失，**別人的不可以**。
-    ///
-    /// 這條刻意同時檢查「別人的還在」：只斷言「檔案不見了」的話，
-    /// 一個 `removeAll()` 的實作也會 PASS，而它會把其他分頁的快照一起清掉
-    /// （使用者回到那個分頁就變成空白）。
+    /// 關分頁只可以刪它自己的快照檔；同時檢查別人的還在，才抓得到 `removeAll()`。
     private static func stepTabClose(then next: @escaping () -> Void) {
         guard let c = controller, let store else { return finish() }
         store.removeAllForDiagnostics()
@@ -324,7 +300,6 @@ enum SnapshotDiagnostics {
                 check(false, "關分頁：寫入第一個分頁的快照")
                 return next()
             }
-            // 第二個分頁（要留下來的）也要有一個檔。
             c.openNewTab(url: bluePage)
             waitLoaded {
                 guard let second = c.debugTabs.last?.id, second != first,
@@ -336,7 +311,6 @@ enum SnapshotDiagnostics {
                 check(store.exists(named: keepRecord.name) && store.exists(named: otherRecord.name),
                       "關分頁：兩個分頁各有快照（現在 \(store.fileCount) 個檔）")
 
-                // 關掉第一個（非 active 的那一個）。
                 c.debugCloseTab(index: 0)
                 check(store.exists(named: keepRecord.name) == false,
                       "關分頁：被關那個的快照已刪（\(keepRecord.name)）")
@@ -379,7 +353,7 @@ enum SnapshotDiagnostics {
         return ok ? Raster(width: w, height: h, data: data) : nil
     }
 
-    /// 顏色種類與最常見一色的佔比（整張圖，每 4 點取一點）。
+    /// 顏色種類與最常見一色的佔比（每 4 點取一點）。
     private static func richness(_ raster: Raster) -> (colors: Int, topShare: Double) {
         guard raster.width > 0, raster.height > 0 else { return (0, 1) }
         var counts: [UInt32: Int] = [:]
@@ -399,22 +373,13 @@ enum SnapshotDiagnostics {
         abs(rgb.0 - expect.0) <= 12 && abs(rgb.1 - expect.1) <= 12 && abs(rgb.2 - expect.2) <= 12
     }
 
-    /// 等「新頁面的第一幀」。
-    ///
-    /// 為甚麼要等：`didFinishLoad` 只代表**主 frame 的資料載入完成**，不代表
-    /// 合成器已經把新頁面呈現在 window server 的表面上。實測藍頁在載入完成
-    /// 那一刻截圖會讀到 `rgb(17,17,33)`（上一頁與一層暗色仍在合成中），
-    /// 而 0.1–0.5 秒之後才是純藍。
-    ///
-    /// 這是量測的等待，不是產品的等待：產品在**休眠那一刻**截圖，那時頁面
-    /// 已經停了 15 分鐘。但如果這裡不等，斷言量到的就是「載入中的樣子」。
-    /// 每次截圖都印出花了多久 —— 「第一幀要 0.4 秒」是這一節的產出之一。
+    /// 等新頁面的第一幀：`didFinishLoad` 只代表主 frame 載入完成，
+    /// 合成器要再過 0.1–0.5 秒才把它畫出來。
     private static func waitForFrame(label: String, timeout: TimeInterval = 3.0,
                                      until predicate: @escaping (CGImage) -> Bool,
                                      then done: @escaping (CGImage?) -> Void) {
         let start = Date()
-        // 把「判定合格的那一張」留住，不再截第二次：兩次截圖之間畫面可能又變了，
-        // 而「用 A 判斷合格、再拿 B 去斷言」正是最難查的一種不一致。
+        // 留住判定合格的那一張，不再截第二次：兩次截圖之間畫面可能又變了。
         final class Box: @unchecked Sendable { var candidate: CGImage? }
         let box = Box()
         poll(timeout: timeout, until: {
@@ -495,8 +460,7 @@ enum SnapshotDiagnostics {
         }
     }
 
-    /// `Timer` 的 block 是 `@Sendable`；closure 捕捉 main-actor 的東西，
-    /// 包一層 unchecked 盒子（與 C6 的 DragDiagnostics 同一個做法）。
+    /// `Timer` 的 block 是 `@Sendable`；它一定在 main run loop 執行，所以 unchecked 成立。
     private static func after(_ seconds: TimeInterval, _ body: @escaping () -> Void) {
         final class Box: @unchecked Sendable {
             let body: () -> Void

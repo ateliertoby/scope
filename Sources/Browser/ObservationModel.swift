@@ -1,33 +1,22 @@
 import Foundation
 
-/// 一個數值的三種狀態。
-///
-/// 為什麼不是 `Double?`：C5 已經吃過一次虧（新分頁在 0 秒被判定「已載入」）。
-/// 「量到 0」與「量不到」在診斷場景裡是完全不同的結論，前者可能是「這個 tab
-/// 真的沒在用 CPU」，後者可能是「握手未完成」或「renderer 死了」。
-/// 用列舉強迫每一處顯示都要處理三態，就不會有人把 `nil` 當 `0` 印出來。
+/// 量測狀態。「量到 0」與「量不到」是不同的結論，不可以混為一談。
 public enum MeasurementState: String, Sendable, Equatable {
-    /// 這個 tab 還沒有任何 pid（握手未完成、或瀏覽器還沒建立）。
+    /// 還沒有任何 pid（握手未完成、或瀏覽器還沒建立）。
     case pending
-    /// 有 pid，而且進程都還活著。
+    /// 有 pid，而且至少一個進程還活著。
     case ok
-    /// 曾經有 pid，但現在一個都不在了（renderer 被換掉或死了）。
+    /// 曾經有 pid，但現在一個都不在（renderer 被換掉或死了）。
     case stale
-    /// 這個分頁休眠了 —— **沒有 renderer 是預期之內**，不是故障。
-    ///
-    /// 為甚麼一定要有第四態：休眠之後 browser 被關掉、pid 歸零，用 `pending`
-    /// 表示會令面板寫「等待」（握手未完成），用 `stale` 會寫「已停止」
-    /// （renderer 死了）。兩者都是**故障**的語義，而休眠是正常狀態 ——
-    /// 混在一起之後，查泄漏時會見到一堆假故障，而那些假故障會蓋住真的。
+    /// 分頁休眠了：沒有 renderer 是預期之內，不是故障。
     case hibernated
 }
 
-/// 一個進程在某一刻的資源用量。
 public struct ProcessResource: Sendable, Equatable {
     public let pid: Int32
-    /// `ProcessSampler.Role` 的字串值（renderer／gpu／network／storage／utility）。
+    /// `ProcessSampler.Role` 的字串值。
     public let role: String
-    /// nil 代表「這一個樣本沒有 CPU 數字」—— 第一個樣本沒有前值可以相減。
+    /// nil = 沒有 CPU 數字（第一個樣本沒有前值可以相減）。
     public let cpuPercent: Double?
     public let footprintBytes: UInt64
 
@@ -39,15 +28,12 @@ public struct ProcessResource: Sendable, Equatable {
     }
 }
 
-/// 歸因需要知道的 tab 身份。刻意不含 `TabModel`（那是 `@MainActor` 的 class），
-/// 這一層只收值，所以可以脫離主執行緒測試。
+/// 歸因需要的 tab 身份；只收值，可以脫離主執行緒使用。
 public struct TabIdentity: Sendable, Equatable {
     public let id: UUID
     public let browserID: Int
     public let title: String
-    /// 這個分頁現在沒有引擎（休眠中／啟動時未載入）。
-    /// 由殼層明確標記，**不由歸因層猜** —— 「browserID == 0」也可以是
-    /// 「握手未完成」，兩者要分得開。
+    /// 沒有引擎。由殼層明確標記：`browserID == 0` 也可以是握手未完成。
     public let isHibernated: Bool
 
     public init(id: UUID, browserID: Int, title: String, isHibernated: Bool = false) {
@@ -66,17 +52,14 @@ public struct TabResource: Sendable, Identifiable, Equatable {
     public let cpuPercent: Double?
     public let footprintBytes: UInt64?
     public let processCount: Int
-    /// 至少一個 pid 同時服務其他 tab。這時的數字是攤分出來的，不是量出來的。
+    /// 至少一個 pid 同時服務其他 tab，數字是攤分出來的。
     public let isShared: Bool
     public let state: MeasurementState
 }
 
-/// 沒有歸屬的資源。
-///
-/// 一定要分開列：這部分不是「誤差」，是實實在在的記憶體（GPU 往往比任何一個
-/// renderer 都大）。把它攤給 tab 會令排行失真，把它丟掉會令總數對不上。
+/// 沒有歸屬的資源。要分開列：攤給 tab 會令排行失真，丟掉會令總數對不上。
 public struct UnattributedResource: Sendable, Equatable {
-    /// 活著但沒有任何 tab 認領的 renderer（spare／預載）。
+    /// 沒有任何 tab 認領的 renderer（spare／預載）。
     public let rendererPIDs: [Int32]
     public let rendererBytes: UInt64
     public let gpuBytes: UInt64
@@ -84,7 +67,6 @@ public struct UnattributedResource: Sendable, Equatable {
     public let storageBytes: UInt64
 }
 
-/// 一次取樣的完整結果。
 public struct ResourceReport: Sendable {
     public let tabs: [TabResource]
     public let unattributed: UnattributedResource
@@ -93,15 +75,12 @@ public struct ResourceReport: Sendable {
     /// 已分給 tab 的 renderer 記憶體合計（攤分前，不會重複計）。
     public let attributedRendererBytes: UInt64
 
-    /// 歸因有沒有漏或重複。兩個數字必須相等。
-    ///
-    /// 這是整個 C1 最重要的一條不變式：它同時捉「漏算」（某個進程沒被歸到）
-    /// 與「重複算」（攤分時把同一個 pid 算給兩個 tab 各一份）。
+    /// 不變式：已歸因 ＋ 未歸屬 ＝ 總量，用來捉漏算與重複算。
     public var isConsistent: Bool {
         attributedRendererBytes + unattributed.rendererBytes == allRendererBytes
     }
 
-    /// 按 CPU 排序，未量到的排最後。
+    /// 未量到的排最後。
     public func rankedByCPU() -> [TabResource] {
         tabs.sorted { lhs, rhs in
             let left = lhs.cpuPercent ?? -1
@@ -111,7 +90,7 @@ public struct ResourceReport: Sendable {
         }
     }
 
-    /// 按記憶體排序，未量到的排最後。
+    /// 未量到的排最後。
     public func rankedByFootprint() -> [TabResource] {
         tabs.sorted { lhs, rhs in
             let left = lhs.footprintBytes ?? 0
@@ -122,11 +101,7 @@ public struct ResourceReport: Sendable {
     }
 }
 
-/// 把「一堆進程」對應到「一堆 tab」。
-///
-/// 輸入全部是值，所以這個函式可以完全脫離 CEF、脫離主執行緒測試。
-/// 這也是 M2 D3 選 C struct 而不是 `NSDictionary` 的原因：同樣的聚合邏輯
-/// 在 Swift 這邊是純函式。
+/// 把進程歸因到 tab 的純函式。
 public enum ResourceAttribution {
 
     public static func build(tabs: [TabIdentity],
@@ -138,7 +113,7 @@ public enum ResourceAttribution {
             byPID[process.pid] = process
         }
 
-        // 一個 pid 服務幾個 tab —— 攤分的分母。
+        // 一個 pid 服務幾個 tab（攤分的分母）。
         var tabsPerPID: [Int32: Int] = [:]
         for tab in tabs {
             for pid in Set(mapping[tab.browserID] ?? []) where byPID[pid] != nil {
@@ -155,13 +130,10 @@ public enum ResourceAttribution {
 
             let state: MeasurementState
             if tab.isHibernated {
-                // 休眠：沒有進程是**正確答案**。這一個分支要放在最前面，
-                // 否則下面的 `previouslyMapped` 會把它判成 `stale`。
+                // 要排在最前面，否則會被 `previouslyMapped` 判成 `stale`。
                 state = .hibernated
             } else if declared.isEmpty {
-                // 「從來沒有」與「曾經有、之後消失」一定要分開：
-                // 前者是握手未完成（等就好），後者是 renderer 死了（要處理）。
-                // 映射表中的 pid 會被定期清掉，所以不能只靠「有沒有 pid」判斷。
+                // 曾經有 pid、之後消失 = renderer 死了；從來沒有 = 握手未完成。
                 state = previouslyMapped.contains(tab.browserID) ? .stale : .pending
             } else if alive.isEmpty {
                 state = .stale
@@ -200,8 +172,7 @@ public enum ResourceAttribution {
         let renderers = processes.filter { $0.role == "renderer" }
         let unattributedRenderers = renderers.filter { !assignedPIDs.contains($0.pid) }
 
-        // 已分給 tab 的記憶體要在**攤分前**合計，否則「兩個 tab 各拿一半」
-        // 會被算成一份，`isConsistent` 就會永遠成立而失去意義。
+        // 在**攤分前**合計，否則 `isConsistent` 會失去意義。
         let attributedBytes = renderers
             .filter { assignedPIDs.contains($0.pid) }
             .reduce(UInt64(0)) { $0 + $1.footprintBytes }

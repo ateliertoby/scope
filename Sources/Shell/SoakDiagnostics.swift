@@ -2,33 +2,16 @@ import AppKit
 import CEFContent
 import Foundation
 
-/// C5：長時間 soak、啟動與記憶體量測。
-///
-/// 為什麼 soak 需要專門的工具，而不是「開著 30 分鐘看看」：
-///
-/// | 要證明的事 | 肉眼會看到 | 實際要量 |
-/// |---|---|---|
-/// | 沒有 crash | 有的話 app 會消失 | main 進程活著 + 沒有新 crash report |
-/// | 沒有 renderer 崩潰 | **完全看不出**（CEF 自己顯示 Aw, Snap!） | `OnRenderProcessTerminated` 計數 |
-/// | 沒有卡死 | 「好似慢了」 | 主執行緒心跳有沒有停 |
-/// | 沒有記憶體泄漏 | 30 分鐘內看不出 | footprint 的時間序列與趨勢 |
-/// | 10 個網站真的載入了 | 只有正在看的那個 | 每個分頁的 title / url / isLoading |
-///
-/// 報告即時寫入檔案（每次取樣都覆寫整份），所以**即使中途崩潰也留有最後一刻的
-/// 數據** —— 這一點比事後整理重要，因為崩潰的現場只有那一次。
-///
-/// 環境變數：
-/// - `SCOPE_SOAK_MINUTES=30`：soak 時長（分鐘，可以是小數）
-/// - `SCOPE_SOAK_CYCLE=25`：每幾秒切換一次分頁
-/// - `SCOPE_SOAK_SAMPLE=15`：每幾秒取樣一次
+/// 長時間 soak、啟動與記憶體量測。報告每次取樣都整份覆寫，中途崩潰也留有最後的數據。
+/// - `SCOPE_SOAK_MINUTES=30`：時長（分鐘，可以是小數）
+/// - `SCOPE_SOAK_CYCLE=25`／`SCOPE_SOAK_SAMPLE=15`：切換分頁／取樣的間隔（秒）
 /// - `SCOPE_SOAK_REPORT=/path`：報告檔（預設 `/tmp/scope-soak/report.txt`）
-/// - `SCOPE_SOAK_TIMEOUT=90`：所有分頁完成載入的上限（秒）
-/// - `SCOPE_MEM_TEST=1`：只做單一分頁的記憶體量測（不 soak）
+/// - `SCOPE_SOAK_TIMEOUT=90`：等全部分頁載入的上限（秒）
+/// - `SCOPE_MEM_TEST=1`：只量單一分頁的記憶體
 @MainActor
 enum SoakDiagnostics {
 
-    /// 10 個真實網站。刻意混合靜態／動態、純文字／大量資源：
-    /// 全部挑同一類（例如 10 個靜態頁）就測不到 compositor 與計時器的行為。
+    /// 10 個真實網站，刻意混合靜態／動態、純文字／大量資源。
     static let sites: [String] = [
         "https://example.com/",
         "https://en.wikipedia.org/wiki/Web_browser",
@@ -50,7 +33,7 @@ enum SoakDiagnostics {
             return
         }
 
-        // `SCOPE_IDLE_PROBE=<秒>`：閒置探針（C5 用來量觀測層自己的成本）。
+        // `SCOPE_IDLE_PROBE=<秒>`：閒置探針。
         if let seconds = environment["SCOPE_IDLE_PROBE"].flatMap(Double.init), seconds > 0 {
             IdleProbe.start(environment, seconds: seconds)
             return
@@ -66,11 +49,7 @@ enum SoakDiagnostics {
 
 // MARK: - 執行緒之間共用的小狀態
 
-/// 取樣結果需要由主執行緒寫入、由背景看門狗讀取。
-///
-/// `@unchecked Sendable` + `NSLock` 是刻意的：這些是純量與字串，不是模型物件；
-/// 用 actor 會令看門狗（必須能在主執行緒卡住時仍然運行）無法工作 —— 那正是它
-/// 存在的理由。
+/// 主執行緒寫入、背景看門狗讀取。用鎖而不是 actor：主執行緒卡住時看門狗仍然要讀得到。
 final class SoakSharedState: @unchecked Sendable {
 
     private let lock = NSLock()
@@ -95,7 +74,6 @@ final class SoakSharedState: @unchecked Sendable {
         return Date().timeIntervalSince(lastHeartbeat)
     }
 
-    /// 記一次卡頓。回傳目前累計次數。
     func recordStall(_ seconds: Double) -> Int {
         lock.lock()
         stallCount += 1
@@ -111,10 +89,7 @@ final class SoakSharedState: @unchecked Sendable {
         return stallCount
     }
 
-    /// 追加一行並**立即整份寫回檔案**。
-    ///
-    /// 每次覆寫整份檔案（而不是 append）是為了讓檔案永遠是完整的：append 到一半
-    /// 被砍掉會留下半行，而那半行正好是最後一刻的數據。
+    /// 追加一行並立即整份寫回：append 到一半被殺會留下半行。
     func append(_ line: String) {
         lock.lock()
         lines.append(line)
@@ -159,7 +134,6 @@ private final class SoakRun {
     private var activeIndex = 0
     private var cycles = 0
 
-    /// CPU 百分比用增量算，所以要有上一次的累計值。
     private var previousCPUTime: UInt64 = 0
     private var previousSampleTime = Date()
 
@@ -171,18 +145,13 @@ private final class SoakRun {
     private var lastHelperCount = 0
     private var lastMainFootprint: UInt64 = 0
 
-    /// 這次 soak 有沒有開休眠（`SCOPE_SOAK_HIB=1`）。
-    ///
-    /// 開了之後**三件事都不一樣**：footprint 會大幅震盪（九個分頁醒著與
-    /// 睡著相差一整個 renderer 農場）、「網站載入 10/10」只在開始那一刻
-    /// 有意義、而「記憶體有沒有泄漏」要用峰值對比早期窗口的最高一格，
-    /// 而不是用最後一格。三件都寫在 `sample()` 與 `finish()` 裡。
+    /// 有沒有開休眠（`SCOPE_SOAK_HIB=1`）。開了之後 footprint 會大幅震盪，
+    /// 所以要用峰值對比早期窗口的最高一格，不是用最後一格。
     private let hibernationMode: Bool
     /// 早期窗口內的最高一格（休眠模式的基線）。
     private var baselineWindowMax: UInt64 = 0
-    /// 取過幾次「前台不是引擎」的樣本（休眠誤判的第一條獨立證據）。
+    /// 取過幾次「前台不是引擎」的樣本（休眠誤判的證據）。
     private var activeNotEngineSamples = 0
-    /// 連續幾次見到「前台不是引擎」。
     private var activeNotEngineStreak = 0
 
     private var crashReportsBefore = 0
@@ -190,11 +159,7 @@ private final class SoakRun {
     private var baselineElapsed: Double = 0
     private var siteStatus: [(url: String, title: String, loaded: Bool, readyState: String)] = []
 
-    /// 每次取樣的整機 CPU %（全部本 app 的進程合計）。
-    ///
-    /// 為什麼要留全部樣本而不是只在總結時讀一個瞬時值：C5 要答的是
-    /// 「觀測層有沒有令瀏覽變慢」，而這個問題只有**分佈**答得到 ——
-    /// 兩個瞬時值比出來的差距，大部份是「剛好有人在載入」而不是觀測層。
+    /// 每次取樣的整機 CPU %（本 app 全部進程）。保留全部樣本：比較要看分佈，不是瞬時值。
     private var cpuSamples: [Double] = []
 
     init(environment: [String: String], minutes: Double) {
@@ -221,8 +186,7 @@ private final class SoakRun {
             String(format: "計劃：%.1f 分鐘 / %d 個網站 / 每 %.0fs 切換 / 每 %.0fs 取樣",
                    minutes, SoakDiagnostics.sites.count, cycle, sampleInterval),
             "報告：\(reportPath)",
-            // 這一行看似多餘，但一份沒有寫明條件的 soak 報告，兩天後
-            // 完全無法與另一份比較 —— 而 C5 的全部結論都建立在可比性上。
+            // 條件要寫進報告，否則兩份報告無法比較。
             "觀測層：\(environment["SCOPE_OBS_OFF"] != nil ? "關（SCOPE_OBS_OFF=1）" : "開")",
             "休眠：" + (hibernationMode
                        ? "開（SCOPE_SOAK_HIB=1，門檻 "
@@ -270,7 +234,6 @@ private final class SoakRun {
         shared.append("載入 \(SoakDiagnostics.sites.count) 個網站…")
         openStartedAt = Date()
 
-        // 第一個分頁已經存在（about:blank），直接導航；其餘開新分頁。
         if let first = SoakDiagnostics.sites.first, let url = URL(string: first) {
             controller.debugActiveSurface?.load(url)
         }
@@ -283,14 +246,8 @@ private final class SoakRun {
         waitForLoads(deadline: Date().addingTimeInterval(loadTimeout))
     }
 
-    /// 等所有分頁完成載入。
-    ///
-    /// **不可以只看 `isLoading == false`。** 剛開的分頁 `isLoading` 本來就是
-    /// false（請求都未開始），所以第一版在 0 秒就得出「10/10 已載入」——
-    /// 一個完全錯、但看起來很合理的結果。所以：
-    ///   1. 至少等 3 秒，才信「全部 loading 結束」
-    ///   2. 之後逐個分頁用 JS 讀 `document.readyState` 與 `location.href`
-    ///      （`isLoading` 分不出「載完」與「失敗」，`readyState` 分得出）
+    /// 等所有分頁完成載入。剛開的分頁 `isLoading` 本來就是 false，所以至少等 3 秒，
+    /// 再用 `document.readyState` 分辨「載完」與「失敗」。
     private func waitForLoads(deadline: Date) {
         guard let controller else { return }
         let pending = controller.debugTabs.filter(\.isLoading).count
@@ -304,10 +261,7 @@ private final class SoakRun {
         after(0.5) { self.waitForLoads(deadline: deadline) }
     }
 
-    /// 逐個分頁問 renderer：`readyState|location.href`。
-    ///
-    /// 序列而不是並行：`probeJavaScript` 靠 `console.log` 回話，一次問 10 個
-    /// 會令輸出交錯難讀；而這一步只做一次，慢一兩秒不影響結果。
+    /// 逐個分頁問 renderer：`readyState|location.href`。序列執行，免得 console 輸出交錯。
     private func probeAllTabs() {
         guard let controller else { return }
         let surfaces = controller.debugCEFSurfaces
@@ -383,28 +337,21 @@ private final class SoakRun {
         print("[soak] 開始計時：\(minutes) 分鐘")
     }
 
-    /// 主執行緒心跳。看門狗跑在背景隊列，所以主執行緒卡住時它仍然活著 ——
-    /// 「app 沒有 crash 但已經不能動」是 soak 必須抓到的一種失敗。
+    /// 主執行緒心跳。看門狗在背景隊列，主執行緒卡住時仍然活著。
     private func startWatchdog() {
         let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
         let threshold = max(sampleInterval * 2, 20)
-        // 明確用區域常數捕捉：`[shared]` 這種寫法在 Swift 6 會變成捕捉 self
-        // 的屬性，而 `DispatchSource` 的 handler 是 @Sendable —— 那會編不過。
+        // 用區域常數捕捉，避免 `@Sendable` handler 捕捉 self。
         let state = shared!
         timer.schedule(deadline: .now() + threshold, repeating: 2)
 
-        // **一定要標明 `@Sendable`。** 這個 method 是 `@MainActor`，而在
-        // actor 隔離的上下文裡建立的非 Sendable closure 會**繼承**該隔離。
-        // 於是 handler 形式上是 MainActor，實際在背景隊列執行 —— 編譯器不會
-        // 阻止，但 Swift 6 runtime 每次呼叫都會印：
-        //   warning: data race detected: @MainActor function ... was not called on the main thread
-        // 實測在 48 秒的短跑裡就印了 15 次（每 2 秒一次）。
-        // 加 `@Sendable` 之後它才是真正的 nonisolated 閉包。
+        // 一定要標明 `@Sendable`：否則 closure 會繼承 `@MainActor` 隔離，
+        // 在背景隊列執行時 runtime 每次都會報 data race。
         let handler: @Sendable () -> Void = {
             let gap = state.secondsSinceHeartbeat()
             if gap > threshold {
                 _ = state.recordStall(gap)
-                // 心跳歸零，避免同一次卡頓每 2 秒被記一次。
+                // 歸零，避免同一次卡頓被重複記錄。
                 state.heartbeat()
             }
         }
@@ -436,19 +383,13 @@ private final class SoakRun {
         lastMainFootprint = own.footprint
         peakFootprint = max(peakFootprint, footprint)
 
-        // 5 分鐘之後才當作「穩定基線」：前幾分鐘瀏覽器仍在建快取、開連線，
-        // 用第一秒的數字去判斷泄漏，所有東西都會「泄漏」。
+        // 5 分鐘之後才取穩定基線：前幾分鐘仍在建快取、開連線。
         if baselineFootprint == 0, elapsed >= min(300, minutes * 60 / 6) {
             baselineFootprint = footprint
             baselineElapsed = elapsed
         }
 
-        // 休眠模式：同一個早期窗口，但取**最高**一格。
-        //
-        // 為甚麼不是單一格：開了休眠之後 footprint 每幾十秒就大幅震盪
-        // （九個分頁睡著 → 醒一個 → 再睡回去），隨手取一格得到的是「剛好
-        // 那一刻有幾個 renderer」。峰值對比的對象也必須是同類的「最多
-        // renderer」狀態，即早期窗口內的最高一格。
+        // 休眠模式取早期窗口的最高一格：footprint 會隨醒著的 renderer 數大幅震盪。
         if hibernationMode, elapsed <= min(300, minutes * 60 / 6) {
             if footprint > baselineWindowMax {
                 baselineWindowMax = footprint
@@ -458,12 +399,8 @@ private final class SoakRun {
 
         let hibernated = controller.debugHibernatedCount
         let engines = controller.debugRealSurfaceCount
-        // 「前台不是引擎」：休眠誤判的第一條獨立證據。
-        //
-        // **要排除正在還原那一刻。** 還原的第一幀是 snapshot 那一層，那時
-        // 前台分頁「不是引擎」是**正確**的（C4 的設計就是這樣），而一次還原
-        // 只要 40–200ms。所以：正在飛的就跳過，而且要連續兩次取樣都見到
-        // 才算一次 —— 一次 15 秒的取樣剛好撞進兩次還原的中間，機率極低。
+        // 「前台不是引擎」= 休眠誤判。還原那一刻前台是 snapshot 屬正常，
+        // 所以跳過正在還原的，而且要連續兩次取樣都見到才算。
         if hibernationMode {
             let active = controller.debugTabs.first(where: \.isActive)
             let waking = active.map { controller.debugPendingWakeIDs.contains($0.id) } ?? false
@@ -475,16 +412,12 @@ private final class SoakRun {
             }
         }
 
-        // `wall` 太短就不要算百分比：結束取樣與上一個樣本可能只差 20ms，
-        // 除以極小的分母會得出「124% CPU」這種看起來像 bug 的數字（實測見過）。
+        // `wall` 太短不算百分比：分母太小會得出假的尖峰。
         let cpuPercent = wall > 0.5 ? Double(cpuDelta) / 1e9 / wall * 100 : 0
-        // 只在有真實時間窗時記錄。第一個樣本的 `wall` 可能是 20ms，那時的
-        // 百分比是除出來的噪音（實測見過 124%），放進中位數會污染整個分佈。
         if wall > 0.5 {
             cpuSamples.append(cpuPercent)
         }
-        // 不用 `String(format:)` 拼 `%@`：`formatBytes` 回 Swift String，
-        // 而 `%@` 的寬度修飾在不同平台上行為不一致。直接插值最穩。
+        // 不用 `%@`：它的寬度修飾對 Swift String 不可靠。
         let line = "t=" + String(format: "%5.0fs", elapsed)
             + " 分頁=\(String(format: "%2d", controller.tabCount))"
             + (hibernationMode
@@ -512,8 +445,7 @@ private final class SoakRun {
         controller.debugActivate(index: activeIndex)
 
         if activeIndex == 0 {
-            // 每完成一輪（10 個分頁各看過一次）就重新載入當前頁，
-            // 令 soak 不只是「靜態開著」—— 有導航、有網絡、有新的 renderer 工作。
+            // 每完成一輪就重新載入當前頁，令 soak 有導航與網絡活動。
             cycles += 1
             controller.debugActiveSurface?.reload()
             shared.append("  ↻ 第 \(cycles) 輪完成，重新載入第 1 個分頁")
@@ -539,8 +471,7 @@ private final class SoakRun {
 
         let growth: Double
         if hibernationMode {
-            // 休眠模式：峰值對早期窗口最高一格。最後一格是「剛好幾個
-            // renderer 醒著」，它與「有沒有泄漏」無關（見 `sample()`）。
+            // 最後一格只反映當時有幾個 renderer 醒著，與泄漏無關。
             growth = baselineWindowMax > 0
                 ? (Double(peakFootprint) - Double(baselineWindowMax))
                     / Double(baselineWindowMax) * 100
@@ -557,8 +488,7 @@ private final class SoakRun {
         let activeHibernations = controller?.debugActiveHibernationCount ?? 0
         let dormantTabs = controller?.debugHibernatedStates ?? []
         let tabs = controller?.debugTabs ?? []
-        // 「分頁仍然在原本的網址」：休眠不會改網址，醒來會重新導航到同一個。
-        // 任何一個分頁跑去了 about:blank，就是「使用者失去了那一頁」。
+        // 休眠不會改網址；跑去 about:blank 就代表使用者失去了那一頁。
         let strayURLs = tabs.filter { tab in
             tab.url.isEmpty || tab.url == "about:blank"
         }.count
@@ -595,8 +525,7 @@ private final class SoakRun {
             lines.append("網址跑掉的分頁 \(strayURLs) 個；休眠分頁冇快照 \(missingSnapshots) 個")
         }
 
-        // CPU 分佈。這一段是 C5 的「觀測層有沒有拖慢」的證據來源：
-        // 同一個 soak、同一個網站清單，只差 `SCOPE_OBS_OFF` 一個開關。
+        // CPU 分佈，用來對照 `SCOPE_OBS_OFF` 開與關。
         let sortedCPU = cpuSamples.sorted()
         let cpuMedian = sortedCPU.isEmpty ? 0 : sortedCPU[sortedCPU.count / 2]
         let cpuMean = sortedCPU.isEmpty ? 0 : sortedCPU.reduce(0, +) / Double(sortedCPU.count)
@@ -606,8 +535,7 @@ private final class SoakRun {
 
         let observationOff = ProcessInfo.processInfo.environment["SCOPE_OBS_OFF"] != nil
         let cost = ObservationSampler.shared.current().cost
-        // 三段成本分開列。soak 的整機 CPU 裡，觀測層只是其中一小塊 ——
-        // 但這一塊正是 C5 要交代的，所以要能單獨讀出來。
+        // 觀測層的成本分開列。
         let feedResourceMS = controller?.debugObservationFeed.resourceMeanMilliseconds ?? 0
         let feedNetworkMS = controller?.debugObservationFeed.networkMeanMilliseconds ?? 0
         if observationOff {
@@ -620,8 +548,7 @@ private final class SoakRun {
                                 (cost.averageMilliseconds + feedResourceMS + feedNetworkMS) / 10))
         }
 
-        // 兩行機器可讀的鍵值：`scripts/soak-ab.sh` 用它做 A/B。人看的資訊在上面，
-        // 這一行只服務對照腳本 —— 混在一起會令上面的句子愈來愈難讀。
+        // 機器可讀的鍵值，`scripts/soak-ab.sh` 會解析這一行。
         lines.append(String(format: "AB cpu median=%.2f mean=%.2f max=%.2f samples=%d",
                             cpuMedian, cpuMean, cpuMax, sortedCPU.count))
         if observationOff {
@@ -631,7 +558,6 @@ private final class SoakRun {
                                 cost.samples, cost.medianMilliseconds, cost.averageMilliseconds))
         }
 
-        // 判定。每一條都對應一個「肉眼看不到」的失敗模式。
         var failures: [String] = []
         if sampleIndex < Int(Double(expectedSamples) * 0.8) {
             failures.append("取樣數不足（\(sampleIndex)/\(expectedSamples)）")
@@ -655,9 +581,7 @@ private final class SoakRun {
             failures.append("只有 \(loadedSites)/10 個網站載入成功")
         }
 
-        // 休眠模式的四條。**第一條是空集合對照**：如果整場 soak 一次休眠
-        // 都沒有發生，「誤休眠 0 次」就只是「什麼都沒有發生」，而兩者在
-        // 一個只看後者的斷言裡長得一模一樣（C6 的第 5 條發現）。
+        // 先驗真的有休眠發生過，否則「誤休眠 0 次」會空真通過。
         if hibernationMode {
             if (hib?.hibernated ?? 0) < 10 {
                 failures.append("休眠循環沒有真的發生（\(hib?.hibernated ?? 0) 次，期望 ≥ 10）")
@@ -696,8 +620,7 @@ private final class SoakRun {
         }
 
         if failures.isEmpty {
-            // 走正常的退出流程：這裡同時測「帶著 10 個已載入網站 quit」，
-            // 那是 C1 修過的那條路，值得每次 soak 都再走一次。
+            // 走正常退出流程，同時驗到帶著 10 個已載入網站 quit。
             print("[soak] PASS，走正常退出流程")
             NSApp.terminate(nil)
         } else {
@@ -716,19 +639,10 @@ private final class SoakRun {
 // MARK: - 閒置探針（觀測層自己的成本）
 
 /// `SCOPE_IDLE_PROBE=<秒>`：一個空白分頁、不做任何事，量整機 CPU。
-///
-/// **為什麼要另開一個模式**：用 soak 的 A/B（10 個真實網站）直接比 ON／OFF
-/// 是不行的 —— 每次載入的頁面內容都不同（廣告、追蹤、跨站 iframe），實測兩臂
-/// 可以是 19 與 18 個 renderer。多出的那一個進程本身就要 CPU，而它與觀測層
-/// 完全無關。於是差值裡混進了內容差異（實測 8.2pp），而觀測層自己的成本是
-/// 0.2% 等級 —— 兩者相差 40 倍，任何「結論」都只是在描述網頁而不是觀測層。
-///
-/// 閒置探針把內容固定成一個內建新分頁（不碰網絡），於是兩臂唯一的分別就是
-/// `SCOPE_OBS_OFF`。**這是唯一能把「觀測層的成本」從「網頁的成本」分出來的量法。**
+/// 真實網站每次載入的內容都不同，差異遠大過觀測層的成本，所以要固定內容才量得到。
 @MainActor
 private enum IdleProbe {
 
-    /// 取樣間隔。5 秒足夠長到 CPU 時間差有意義，短到 60 秒內有 12 個樣本。
     private static let interval: Double = 5
 
     static func start(_ environment: [String: String], seconds: Double) {
@@ -744,7 +658,7 @@ private enum IdleProbe {
         ])
 
         waitForWindow(attempt: 0) {
-            // 等一拍：新分頁頁面載入 + 首次繪製。
+            // 等新分頁載入與首次繪製。
             after(3.0) {
                 // 第一個樣本只建立基準，不計入分佈。
                 var previous = cpuTime()
@@ -752,9 +666,7 @@ private enum IdleProbe {
                 var samples: [Double] = []
                 let total = Int(seconds / interval)
 
-                // 區域函式不繼承外層 closure 的 actor 隔離（同 ReportExport 的
-                // `finish`）—— 少了 `@MainActor`，`after()` 與 `interval` 都會
-                // 被當成 nonisolated 而編不過。
+                // 區域函式不繼承外層 closure 的 actor 隔離，所以要標明 `@MainActor`。
                 @MainActor func tick(_ index: Int) {
                     guard index <= total else {
                         finish(shared, samples: samples, observationOff: observationOff,
@@ -803,8 +715,7 @@ private enum IdleProbe {
         }
     }
 
-    /// 全部本 app 進程的累計 CPU 時間（奈秒）。與 soak 用同一個來源，
-    /// 這樣兩個模式的數字才可以直接比較。
+    /// 全部本 app 進程的累計 CPU 時間（奈秒），與 soak 用同一個來源。
     private static func cpuTime() -> UInt64 {
         let processes = ProcessSampler.bundleProcesses()
         return processes.reduce(0) { $0 + $1.cpuTime } + ProcessSampler.ownFootprint().cpuTime
@@ -835,9 +746,7 @@ private enum IdleProbe {
         if observationOff {
             lines.append("觀測層：關（SCOPE_OBS_OFF=1）")
         } else {
-            // 三段分開列：取樣（背景隊列）／資源歸因／網路報告（兩者都在主執行緒）。
-            // 「合計」換算成「一個核心的百分比」—— 那個數字才可以與觀測到的
-            // CPU 差值直接對照，而不是各自猜。
+            // 取樣在背景隊列，資源歸因與網路報告在主執行緒；合計換算成一個核心的百分比。
             let feed = NSApp.windows
                 .compactMap { $0.windowController as? BrowserWindowController }
                 .first?.debugObservationFeed
@@ -870,11 +779,7 @@ private enum IdleProbe {
 
 // MARK: - 單一分頁記憶體
 
-/// `SCOPE_MEM_TEST=1`：量「1 個分頁」的成本。
-///
-/// 分兩次：新分頁頁面（引擎本身的底），然後載入一個真實網站。兩個數字的差
-/// 才是「一個網頁」的成本，而 baseline 是「就算不開網頁也要付」的部分 ——
-/// 之後 M3 做休眠時，能省的只有前者。
+/// `SCOPE_MEM_TEST=1`：先量新分頁頁面（引擎的底），再量一個真實網站，差值就是一個網頁的成本。
 @MainActor
 private enum MemoryProbe {
 
@@ -918,7 +823,7 @@ private enum MemoryProbe {
 
     private static func baseline(_ controller: BrowserWindowController,
                                  _ next: @escaping @MainActor () -> Void) {
-        // 新分頁頁面（about:blank 換成的內建頁）已經載入，等一拍讓 renderer 完成首次繪製。
+        // 等 renderer 完成首次繪製。
         after(1.5) {
             let snapshot = measure(label: "新分頁（內建頁）")
             print("[mem] 新分頁：總 \(formatBytes(snapshot.total))"
@@ -935,7 +840,6 @@ private enum MemoryProbe {
         }
         controller.debugActiveSurface?.load(url)
 
-        // 等載入完成：`isLoading` 由 store 更新，輪詢它比猜時間可靠。
         var waited = 0.0
         func poll() {
             after(0.25) {
@@ -984,11 +888,8 @@ private enum MemoryProbe {
     }
 }
 
-/// 在主執行緒延後執行。
-///
-/// 用 `DispatchQueue.main.asyncAfter` 而不是 `Timer`：`Timer` 需要 run loop
-/// 轉動才觸發，而診斷流程有時在 `CefInitialize` 阻塞期間排程 —— 那段時間
-/// run loop 不轉，一次過排的 timer 會在恢復時全部補跑（C2 踩過）。
+/// 用 `DispatchQueue.main.asyncAfter` 而不是 `Timer`：`CefInitialize` 阻塞期間
+/// 排的 timer 會在 run loop 恢復時一次過補跑。
 @MainActor
 private func after(_ seconds: Double, _ body: @escaping @MainActor () -> Void) {
     DispatchQueue.main.asyncAfter(deadline: .now() + seconds) {

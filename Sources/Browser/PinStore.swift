@@ -1,14 +1,7 @@
 import Foundation
 
-// M4 M3：瀏覽器原生「指／框」批註的資料與儲存。
-//
-// 格式刻意跟 `tools/ui-pin-vite/plugins/bridge.js` 的 `.ui/pins.jsonl` + `.ui/TASK.md`
-// 一致：同一個專案可以一時用 Vite 插件、一時用 Scope 批註，Agent 讀的是同一份真相。
-// 不同的只有兩點：
-// 1. 不要求 `file`（外部網站沒有 `data-src`，靠 `selector` + 鄰近文字 + computed style）
-// 2. `shot` 是 Scope 視窗的**真實像素**裁切，不是 `html-to-image` 近似圖
-//
-// 這一層純 Foundation，不碰 AppKit／CEF，所以每一條規則都能直接單元測試。
+// 「指／框」批註的資料與儲存。
+// 格式與 `tools/ui-pin-vite/plugins/bridge.js` 的 `pins.jsonl` + `TASK.md` 相容，但不要求 `file`。
 
 // MARK: - 資料形狀
 
@@ -116,7 +109,7 @@ public struct PinEntry: Codable, Sendable, Equatable {
     public var rel: PinRect?
     public var area: PinRect?
 
-    /// 相對於儲存位置的截圖路徑（`shots/p001.png` 或 `.ui/shots/p001.png`）。
+    /// 相對路徑（`shots/p001.png` 或 `.ui/shots/p001.png`）。
     public var shot: String?
 
     public init(id: String, status: PinStatus = .open, kind: PinKind, url: String, origin: String,
@@ -155,9 +148,7 @@ public struct PinEntry: Codable, Sendable, Equatable {
         self.shot = shot
     }
 
-    /// 寬鬆解碼：`ui-pin-vite` 寫的舊 pin 沒有 `url`／`origin`，也可能帶我們不認識的欄位
-    /// （`raw`、`elText`）。缺的補預設值，型別不對的欄位當作沒有 —— 一條壞欄位
-    /// 不應該令整個列表讀不出來。只有 `id` 是必要的。
+    /// 寬鬆解碼：只有 `id` 是必要的，缺少或型別不對的欄位用預設值，與 `ui-pin-vite` 的舊 pin 相容。
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         func opt<T: Decodable>(_ type: T.Type, _ key: CodingKeys) -> T? {
@@ -194,15 +185,14 @@ public struct PinEntry: Codable, Sendable, Equatable {
     /// `p001` → 1。格式不對回 nil。
     public var number: Int? { PinStore.idNumber(id) }
 
-    /// 頁面上那一塊的 CSS rect（element 用 `box`，region 用 `area`）。
+    /// element 用 `box`，region 用 `area`。
     public var cssRect: PinRect? { kind == .region ? (area ?? box) : (box ?? area) }
 }
 
-/// Overlay 經 `SCOPE:PIN:` 送來的草稿。**不可信**（頁面可以讀寫自己的 console）：
-/// 每個欄位都截長度，`origin` 由 Swift 從 `url` 重算，不收頁面自己說的。
+/// Overlay 經 `SCOPE:PIN:` 送來的草稿。**不可信**：每個欄位都截長度，`origin` 由 Swift 從 `url` 重算。
 public struct PinDraft: Codable, Sendable, Equatable {
     public var type: String?
-    /// 每次開批註模式時 Scope 發給 overlay 的隨機值（見 `PinCoordinator`）。
+    /// 每次開批註模式時發給 overlay 的隨機值（見 `PinCoordinator`）。
     public var nonce: String?
     public var kind: PinKind?
     public var text: String
@@ -266,10 +256,9 @@ public struct PinDraft: Codable, Sendable, Equatable {
         case tooLarge
     }
 
-    /// 解析 overlay 的 payload 上限。正常的 pin 只有幾 KB。
     public static let maxPayloadBytes = 64 * 1024
 
-    /// 解析並驗證：`text` 去空白後不可以是空的。
+    /// `text` 去空白後不可以是空的。
     public static func decode(_ payload: String) throws -> PinDraft {
         let data = Data(payload.utf8)
         guard data.count <= maxPayloadBytes else { throw DecodeError.tooLarge }
@@ -299,17 +288,11 @@ public enum PinStoreError: Error, Equatable {
     case io(String)
 }
 
-/// `pins.jsonl` + `TASK.md` + `shots/`。
+/// `pins.jsonl` + `TASK.md` + `shots/`。只由主執行緒上的 `PinCoordinator` 使用。
 ///
-/// **位置**：預設 `~/Library/Application Support/Scope/Default/pins/`；若 pin 的 origin
-/// 在 `~/.config/scope/pin-projects.json` 有映射到一個存在的目錄，就寫進 `<專案>/.ui/`
-/// —— 正是 `ui-pin-vite` 用的位置，Agent 在 repo 裡 `cat .ui/TASK.md` 就看得到。
-///
-/// **ID**：跨所有位置取最大號 +1。這樣 `PATCH /pins/p007` 不需要知道 pin 在哪個專案。
-///
-/// **永遠不刪 pin**：只改 `status`／`note`（跟 `AGENT.md` 的約定一樣 —— 刪了就沒有 review 紀錄）。
-///
-/// 不是執行緒安全的：只由主執行緒上的 `PinCoordinator` 使用。
+/// - 位置：預設 `defaultRoot`；origin 在 `pin-projects.json` 有映射時寫進 `<專案>/.ui/`。
+/// - ID：跨所有位置取最大號 +1。
+/// - **永遠不刪 pin**：只改 `status`／`note`。
 public final class PinStore {
 
     public static var defaultRoot: URL {
@@ -322,7 +305,7 @@ public final class PinStore {
             .appendingPathComponent(".config/scope/pin-projects.json")
     }
 
-    /// 截圖讀取上限（防一個被替換的超大檔案）。
+    /// 截圖讀取上限，防止被替換成超大檔案。
     static let maxShotBytes = 32 * 1024 * 1024
 
     public let root: URL
@@ -356,10 +339,9 @@ public final class PinStore {
 
     // MARK: 位置
 
-    /// 一個儲存位置：資料夾 + `shot` 欄位要加的前綴。
     struct Bucket: Equatable {
         let directory: URL
-        /// `shots/` 或 `.ui/shots/`（相對於使用者會看的那個根目錄）。
+        /// `shots/` 或 `.ui/shots/`。
         let shotPrefix: String
 
         var pinsFile: URL { directory.appendingPathComponent("pins.jsonl") }
@@ -382,7 +364,7 @@ public final class PinStore {
         return origin
     }
 
-    /// origin → 專案根目錄。只收存在的目錄；設定檔壞了就當沒有（照樣寫到預設位置）。
+    /// origin → 專案根目錄。只收存在的目錄；設定檔壞了就當沒有。
     public func projectMap() -> [String: URL] {
         guard let configURL = projectsConfigURL,
               let data = try? Data(contentsOf: configURL),
@@ -411,7 +393,7 @@ public final class PinStore {
         return defaultBucket
     }
 
-    /// 預設位置排第一，專案按路徑排序；同一個專案被兩個 origin 映射只算一次。
+    /// 預設位置排第一，專案按路徑排序並去重。
     func allBuckets(map: [String: URL]) -> [Bucket] {
         var buckets = [defaultBucket]
         let projects = Set(map.values.map { $0.path }).sorted()
@@ -425,7 +407,7 @@ public final class PinStore {
 
     // MARK: 讀
 
-    /// 原始行（保留我們不認識的欄位，改 status 時原樣寫回）。
+    /// 原始行：改 status 時要保留不認識的欄位。
     func readLines(_ bucket: Bucket) -> [String] {
         guard let text = try? String(contentsOf: bucket.pinsFile, encoding: .utf8) else { return [] }
         return text.split(separator: "\n", omittingEmptySubsequences: true)
@@ -438,10 +420,7 @@ public final class PinStore {
         return readLines(bucket).compactMap { try? decoder.decode(PinEntry.self, from: Data($0.utf8)) }
     }
 
-    /// 所有位置的 pin，按編號排（同號按位置次序）。
-    ///
-    /// `url`：比對時去掉 `#fragment`；pin 的網址以它**開頭**就算（所以
-    /// `?url=http://localhost:5273` 可以列出整個站）。
+    /// 所有位置的 pin，按編號排。`url` 是前綴比對，忽略 `#fragment`。
     public func list(status: PinStatus? = nil, url: String? = nil) -> [PinEntry] {
         let buckets = allBuckets(map: projectMap())
         var all: [(Int, Int, PinEntry)] = []
@@ -475,7 +454,7 @@ public final class PinStore {
     }()
 
     private func timestamp() -> String {
-        // ISO8601DateFormatter 不是 Sendable，但只在這個（主執行緒）物件裡用。
+        // ISO8601DateFormatter 不是 Sendable，只可以在主執行緒用。
         Self.timestampFormatter.string(from: now())
     }
 
@@ -485,7 +464,7 @@ public final class PinStore {
         return trimmed.isEmpty ? nil : String(trimmed.prefix(limit))
     }
 
-    /// 頁面給的 rect 只收有限數字（`NaN` 會令 JSONEncoder 失敗）。
+    /// 只收有限數字：`NaN` 會令 JSONEncoder 失敗。
     private static func finite(_ rect: PinRect?) -> PinRect? {
         guard let rect, rect.isFinite else { return nil }
         return rect
@@ -500,7 +479,7 @@ public final class PinStore {
         return anchor
     }
 
-    /// 由草稿建立 pin：配號 → 寫截圖 → 原子更新 `pins.jsonl` 與 `TASK.md`。
+    /// 配號 → 寫截圖 → 原子更新 `pins.jsonl` 與 `TASK.md`。
     @discardableResult
     public func create(draft: PinDraft, screenshotPNG: Data?) throws -> PinEntry {
         let map = projectMap()
@@ -569,9 +548,7 @@ public final class PinStore {
         return pin
     }
 
-    /// 改 `status`／`note`。找不到回 nil；ID 格式不對丟 `invalidID`。
-    ///
-    /// 只改那一行的三個欄位，其他欄位（包括我們不認識的）原樣保留。
+    /// 改 `status`／`note`（與 `updatedAt`），其他欄位原樣保留。找不到回 nil；ID 格式不對丟 `invalidID`。
     public func update(id: String, status: PinStatus?, note: String?) throws -> PinEntry? {
         guard Self.isValidID(id) else { throw PinStoreError.invalidID(id) }
         for bucket in allBuckets(map: projectMap()) {
@@ -594,9 +571,8 @@ public final class PinStore {
         return nil
     }
 
-    /// `shots/<id>.png` 的內容。ID 格式不對、檔案是 symlink、太大：一律 nil。
-    ///
-    /// 刻意**不用** pin 的 `shot` 欄位組路徑：那是寫進檔案的字串，可以被改成 `../../x`。
+    /// ID 格式不對、檔案是 symlink、太大：一律 nil。
+    /// 安全：**不用** pin 的 `shot` 欄位組路徑，它可以被改成 `../../x`。
     public func screenshotData(for id: String) -> Data? {
         guard Self.isValidID(id) else { return nil }
         for bucket in allBuckets(map: projectMap()) {
@@ -649,10 +625,7 @@ public final class PinStore {
 
     // MARK: TASK.md
 
-    /// 人讀／Agent 讀版。結構跟 `ui-pin-vite` 的 `toTaskMarkdown` 一樣（待處理詳列、
-    /// 已完成一行一條），多了外部網站（沒有 `data-src`）的寫法：用網址 + selector 定位。
-    ///
-    /// 沒有「產生時間」：用 pin 自己最後的時間戳，同一份資料永遠產生同一份檔案。
+    /// 給人與 Agent 讀的版本。時間戳取自 pin，同一份資料永遠產生同一份檔案。
     public func renderTaskMarkdown(_ pins: [PinEntry]) -> String {
         Self.renderTaskMarkdown(pins)
     }
@@ -689,7 +662,7 @@ public final class PinStore {
         return lines.joined(separator: "\n")
     }
 
-    /// Markdown 裡不能讓頁面給的字串換行（否則一條 pin 可以偽造另一條的標題）。
+    /// 頁面給的字串不可以換行，否則可以偽造另一條 pin 的標題。
     static func oneLine(_ text: String) -> String {
         text.split(whereSeparator: \.isNewline).joined(separator: " ")
             .replacingOccurrences(of: "`", with: "'")

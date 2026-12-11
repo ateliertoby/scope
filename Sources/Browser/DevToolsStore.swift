@@ -1,10 +1,7 @@
 import Foundation
 
-// M7 M1：Agent 原生 DevTools 的純邏輯部分（脫敏、CDP JSON 解析、每分頁環形緩衝）。
-//
-// 放在 `Browser`：這一層決定「Agent 看得到頁面的哪些東西」，所以每一條規則
-// （哪些 header 要遮、body 截多長、錯誤怎樣算「新的」）都要能**不開 CEF** 就測到。
-// `ScopeBrowserView.mm` 只負責把 CDP 事件的原始 bytes 搬過來。
+// Agent 原生 DevTools 的純邏輯：脫敏、CDP JSON 解析、每分頁環形緩衝。
+// 這一層是信任邊界：決定 Agent 看得到頁面的哪些東西。
 
 // MARK: - 脫敏
 
@@ -12,24 +9,21 @@ public enum DevToolsRedaction {
 
     public static let placeholder = "[REDACTED]"
 
-    /// 一律遮蔽的 header（比對時不分大小寫）。
+    /// 一律遮蔽的 header（不分大小寫）。
     public static let sensitiveHeaders: Set<String> = [
         "authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key",
         "x-auth-token", "x-csrf-token", "x-xsrf-token", "x-session-token",
     ]
 
-    /// 長而獨特的字：key **包含**它就遮（`client_secret`、`X-Amz-Signature`、`sessionId`）。
+    /// key **包含**它就遮（`client_secret`、`X-Amz-Signature`、`sessionId`）。
     static let sensitiveSubstrings = [
         "token", "secret", "password", "passwd", "session", "signature", "jwt", "apikey",
         "api_key", "access_token", "refresh_token", "credential",
     ]
 
-    /// 短而常見的字：只在 key 的某一**段**剛好等於它時才遮（`api_key`、`auth_code`、`sig`）。
-    /// 用「包含」的話 `author`、`design`、`monkey`、`postcode` 全部會被誤遮，
-    /// 而開發除錯最需要看的正是這些普通參數。
+    /// 只在 key 的某一**段**剛好等於它時才遮（`api_key`、`auth_code`），免得誤遮 `author`、`postcode`。
     static let sensitiveSegments: Set<String> = ["key", "auth", "code", "sig", "pwd"]
 
-    /// query／表單 key 是不是敏感的。
     public static func isSensitiveKey(_ raw: String) -> Bool {
         let key = (raw.removingPercentEncoding ?? raw)
         let lower = key.lowercased()
@@ -60,8 +54,7 @@ public enum DevToolsRedaction {
         return parts
     }
 
-    /// 敏感 header 的值換成 `[REDACTED]`。也順便限制數量與長度：
-    /// header 來自頁面與伺服器，不可以變成由頁面控制的記憶體用量。
+    /// 遮蔽敏感 header 的值，並限制數量與長度，令記憶體用量不由頁面控制。
     public static func redactHeaders(_ headers: [String: String],
                                      maxCount: Int = 64, maxValueLength: Int = 1_000) -> [String: String] {
         var result: [String: String] = [:]
@@ -76,15 +69,13 @@ public enum DevToolsRedaction {
         return result
     }
 
-    /// 遮蔽敏感 query 值，**保留**其他參數（`?page=2&filter=active` 是除錯要看的）。
-    /// 也去掉 fragment 與 userinfo。`data:` 網址只留 MIME 前綴。
+    /// 遮蔽敏感 query 值，保留其他參數；去掉 fragment 與 userinfo。`data:` 只留 MIME 前綴。
     public static func sanitizeURL(_ raw: String) -> String {
         if raw.hasPrefix("data:") {
             let head = raw.prefix(while: { $0 != "," && $0 != ";" })
             return String(head.prefix(64)) + ",…"
         }
-        // 自己切 query 與 fragment：`[REDACTED]` 的方括號不是合法的 query 字元，
-        // 塞回 `URLComponents.percentEncodedQuery` 會被拒絕。
+        // 自己切 query：`[REDACTED]` 的方括號會被 `URLComponents.percentEncodedQuery` 拒絕。
         var base = Substring(raw)
         if let hash = base.firstIndex(of: "#") { base = base[..<hash] }
         var query: Substring?
@@ -104,7 +95,7 @@ public enum DevToolsRedaction {
         return String(result.prefix(2_048))
     }
 
-    /// `a=1&token=x` → `a=1&token=[REDACTED]`（原樣保留未編碼／已編碼的寫法）。
+    /// `a=1&token=x` → `a=1&token=[REDACTED]`。
     public static func redactFormEncoded(_ text: String) -> String {
         text.split(separator: "&", omittingEmptySubsequences: false).map { pair -> String in
             guard let eq = pair.firstIndex(of: "=") else { return String(pair) }
@@ -118,14 +109,13 @@ public enum DevToolsRedaction {
     /// JSON 字串值：`"password": "hunter2"` → `"password": "[REDACTED]"`。
     private static let jsonStringField = #""([^"\\]{1,128})"\s*:\s*"((?:[^"\\]|\\.)*)""#
 
-    /// body 的脫敏：JSON 字串欄位與 `application/x-www-form-urlencoded`。
-    /// 不追求完整（任意格式都可能藏秘密），但常見的登入／token 回應要遮得住。
+    /// body 的脫敏：JSON 字串欄位與表單編碼。盡力而為，其他格式**不保證**遮得住。
     public static func redactBody(_ text: String) -> String {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("{") || trimmed.hasPrefix("[") {
             guard let regex = try? NSRegularExpression(pattern: jsonStringField) else { return text }
             let result = NSMutableString(string: text)
-            // 由後往前換：前面的 NSRange 不受影響。
+            // 由後往前換，前面的 NSRange 不受影響。
             for match in regex.matches(in: text, range: NSRange(location: 0, length: result.length)).reversed()
             where isSensitiveKey(result.substring(with: match.range(at: 1))) {
                 result.replaceCharacters(in: match.range(at: 2), with: placeholder)
@@ -154,7 +144,7 @@ public enum DevToolsRedaction {
 
 // MARK: - 模型
 
-/// 一條 console 訊息或未捕捉例外（CDP `Runtime.*`，或 `OnConsoleMessage` 的後備）。
+/// 一條 console 訊息或未捕捉例外（CDP `Runtime.*`，或後備的 `OnConsoleMessage`）。
 public struct DevToolsConsoleEntry: Sendable, Equatable, Codable {
     public static let maxMessageLength = 4_000
     public static let maxStackFrames = 8
@@ -164,7 +154,7 @@ public struct DevToolsConsoleEntry: Sendable, Equatable, Codable {
     public let level: String
     public let message: String
     public let source: String
-    /// 1 起算；不知道是 0。
+    /// 1 起算；0 = 不知道。
     public let line: Int
     public let column: Int
     /// 最多 8 格：`"fn (url:line:col)"` 或 `"url:line:col"`。
@@ -191,18 +181,17 @@ public struct DevToolsConsoleEntry: Sendable, Equatable, Codable {
     public var isWarningOrError: Bool { level == "error" || level == "warning" }
 }
 
-/// 一條網路請求（CDP `Network.*`）。URL 與 header 在進來時就已脫敏。
+/// 一條網路請求。URL 與 header 在進來時就已脫敏。
 public struct DevToolsNetworkEntry: Sendable, Equatable, Codable {
-    /// 最後一次**狀態改變**的序號（開始、失敗、完成都會更新），
-    /// 所以「動作之前開始、動作之後失敗」的請求也算新的錯誤。
+    /// 最後一次**狀態改變**的序號，所以動作之前開始、之後才失敗的請求也算新錯誤。
     public var seq: UInt64
-    /// 每分頁的短 ID（`r1`、`r2`……），給 `net-body` 用。
+    /// 每分頁的短 ID（`r1`、`r2`……）。
     public let id: String
     public let cdpRequestID: String
     public let method: String
     public var url: String
     public var type: String
-    /// 0 = 還沒有回應（或根本沒有）。
+    /// 0 = 沒有回應。
     public var status: Int
     public var statusText: String
     public var mimeType: String
@@ -240,7 +229,7 @@ public struct DevToolsNetworkEntry: Sendable, Equatable, Codable {
         self.timestamp = timestamp
     }
 
-    /// `net-body` 的 ID 格式（`r` + 正整數）。之後會出現在 URL 路徑裡，所以嚴格。
+    /// `r` + 正整數。會出現在 URL 路徑裡，所以嚴格檢查。
     public static func isValidID(_ raw: String) -> Bool {
         guard raw.count >= 2, raw.count <= 10, raw.first == "r" else { return false }
         let digits = raw.dropFirst()
@@ -250,7 +239,6 @@ public struct DevToolsNetworkEntry: Sendable, Equatable, Codable {
 
 // MARK: - CDP 解析
 
-/// 解析後的 CDP 事件（只留 M7 需要的欄位）。
 public enum CDPDevToolsEvent: Sendable, Equatable {
     case console(DevToolsConsoleEntry)
     case requestWillBeSent(Request)
@@ -268,7 +256,7 @@ public enum CDPDevToolsEvent: Sendable, Equatable {
         public let hasPostData: Bool
         /// CDP 的單調時鐘（秒），只用來算耗時。
         public let timestamp: Double
-        /// 同一個 requestId 的轉址：上一跳的回應狀態。
+        /// 轉址時上一跳的回應狀態（沿用同一個 requestId）。
         public let redirectStatus: Int?
     }
 
@@ -284,7 +272,7 @@ public enum CDPDevToolsEvent: Sendable, Equatable {
 
 public enum CDPMessageParser {
 
-    /// `nil` = 不是我們要的事件、格式不對，或者是 Scope 自己的 `SCOPE:` 通道。
+    /// `nil` = 不支援的事件、格式不對，或者是 Scope 自己的 `SCOPE:` 通道。
     public static func parse(method: String, paramsJSON: Data,
                              now: TimeInterval = Date().timeIntervalSince1970) -> CDPDevToolsEvent? {
         guard let params = (try? JSONSerialization.jsonObject(with: paramsJSON)) as? [String: Any] else {
@@ -309,7 +297,7 @@ public enum CDPMessageParser {
         }
     }
 
-    /// Scope 自己的回程通道（捲動回報、JS 探針、批註）走 `console.log('SCOPE:…')`。
+    /// Scope 自己的回程通道（捲動回報、JS 探針、批註）。
     public static func isInternalMessage(_ message: String) -> Bool {
         message.hasPrefix("SCOPE:")
     }
@@ -321,7 +309,7 @@ public enum CDPMessageParser {
         let text = details["text"] as? String ?? "Uncaught"
         var detail = ""
         if let exception = details["exception"] as? [String: Any] {
-            // `description` 是 "TypeError: x\n    at …"：第一行就是 OnConsoleMessage 的寫法。
+            // 只取 `description` 的第一行，與 `OnConsoleMessage` 的寫法一致。
             if let description = exception["description"] as? String {
                 detail = description.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? ""
             } else {
@@ -348,7 +336,7 @@ public enum CDPMessageParser {
 
     private static func consoleAPICalled(_ params: [String: Any], now: TimeInterval) -> CDPDevToolsEvent? {
         let type = params["type"] as? String ?? "log"
-        // 這些沒有內容，只會佔掉環的位置。
+        // 沒有內容，不佔環的位置。
         if ["clear", "endGroup", "profile", "profileEnd"].contains(type) { return nil }
         let level = consoleLevel(type)
         let args = params["args"] as? [[String: Any]] ?? []
@@ -402,7 +390,7 @@ public enum CDPMessageParser {
         }
     }
 
-    /// CDP `RemoteObject` → 一段可讀文字（字串原樣，數字／bool 用值，物件用預覽）。
+    /// CDP `RemoteObject` → 可讀文字。
     static func formatRemoteObject(_ object: [String: Any]) -> String {
         let type = object["type"] as? String ?? ""
         if type == "string", let value = object["value"] as? String { return value }
@@ -497,21 +485,19 @@ public enum CDPMessageParser {
 // MARK: - 每分頁的環
 
 /// 每個分頁最近 100 條 console 與 100 條網路請求，加上單調遞增的序號。
-///
-/// 主執行緒使用（CDP 事件、console 回呼與 bridge 的讀取都在主執行緒），不加鎖。
 @MainActor
 public final class TabDevToolsStore {
 
     public static let consoleCapacity = 100
     public static let networkCapacity = 100
-    /// `OnConsoleMessage` 與 CDP `Runtime.*` 對同一條訊息的配對時限。
+    /// `OnConsoleMessage` 與 CDP `Runtime.*` 對同一條訊息的配對時限（秒）。
     public static let dedupWindow: TimeInterval = 1.0
 
     private struct ConsoleRecord {
         var entry: DevToolsConsoleEntry
         /// 來自 `OnConsoleMessage`（沒有 stack）。
         var fromFallback: Bool
-        /// 已經與另一個來源配對過（不可以再配一次）。
+        /// 已經與另一個來源配對過，不可以再配一次。
         var paired: Bool
     }
 
@@ -525,9 +511,9 @@ public final class TabDevToolsStore {
     private struct TabState {
         var console: [ConsoleRecord] = []
         var network: [NetworkRecord] = []
-        /// 短 ID 的計數器：導航清空時**不**歸零，舊的 `r3` 永遠不會指到新請求。
+        /// 導航清空時**不**歸零，舊的短 ID 永遠不會指到新請求。
         var nextRequestNumber = 1
-        /// 上一次清空之後出現的最新 `Document` 請求的 loaderId。
+        /// 最新 `Document` 請求的 loaderId。
         var pendingDocumentLoaderID: String?
     }
 
@@ -551,7 +537,7 @@ public final class TabDevToolsStore {
         case .requestWillBeSent(let request):
             if let index = state.network.lastIndex(where: { $0.entry.cdpRequestID == request.requestID }),
                let status = request.redirectStatus {
-                // 轉址：同一個 requestId 的上一跳到此為止。
+                // 轉址：上一跳到此為止。
                 networkSeq += 1
                 state.network[index].entry.seq = networkSeq
                 state.network[index].entry.status = status
@@ -597,12 +583,12 @@ public final class TabDevToolsStore {
             state.network[index].entry.seq = networkSeq
             state.network[index].entry.errorText = errorText
             state.network[index].entry.durationMS = duration(from: state.network[index].startTime, to: timestamp)
-            // 被取消（換頁、使用者按停止）不是錯誤，與 `IsBenignLoadError` 同一個判斷。
+            // 被取消（換頁、使用者按停止）不是錯誤。
             if !canceled { state.network[index].entry.failed = true }
         }
     }
 
-    /// `OnConsoleMessage` 的後備（只有 warning／error）。CDP 已經記了同一條就不重複。
+    /// `OnConsoleMessage` 的後備。CDP 已經記了同一條就不重複。
     public func recordConsoleFallback(level: String, message: String, source: String, line: Int,
                                       for tabID: UUID) {
         guard !CDPMessageParser.isInternalMessage(message) else { return }
@@ -618,10 +604,8 @@ public final class TabDevToolsStore {
         appendConsole(ConsoleRecord(entry: candidate, fromFallback: true, paired: false), to: &state)
     }
 
-    /// 導航開始：上一頁的紀錄不屬於這一頁。序號**不**歸零（進行中的 delta 游標仍然有效）。
-    ///
-    /// 例外：導航本身的 `Document` 請求（與同一個 loader 的子資源）比
-    /// `OnLoadStart` 更早送出，清掉的話新頁面的主文件 404 就看不到了。
+    /// 導航開始時清掉上一頁的紀錄，序號**不**歸零。
+    /// 保留同一個 loader 的請求：導航的 `Document` 請求比 `OnLoadStart` 更早送出。
     public func clear(for tabID: UUID) {
         guard var state = tabs[tabID] else { return }
         state.console.removeAll()
@@ -640,8 +624,7 @@ public final class TabDevToolsStore {
 
     // MARK: 讀取
 
-    /// `level`：`"error"` 只要 error；`"warn"`（預設）error + warning；`"all"` 全部。
-    /// 回傳最新的 `limit` 條，由舊到新。
+    /// `level`：`"error"`、`"warn"`（error + warning）或 `"all"`。回傳最新的 `limit` 條，由舊到新。
     public func consoleEntries(for tabID: UUID, level: String = "warn", limit: Int = 50) -> [DevToolsConsoleEntry] {
         let all = (tabs[tabID]?.console ?? []).map(\.entry)
         let filtered: [DevToolsConsoleEntry]
@@ -653,7 +636,7 @@ public final class TabDevToolsStore {
         return Array(filtered.suffix(max(0, limit)))
     }
 
-    /// `filter`：網址（不分大小寫）的子字串。回傳最新的 `limit` 條，由舊到新。
+    /// `filter` 是網址的子字串（不分大小寫）。回傳最新的 `limit` 條，由舊到新。
     public func networkEntries(for tabID: UUID, failedOnly: Bool = false, filter: String? = nil,
                                limit: Int = 50) -> [DevToolsNetworkEntry] {
         var entries = (tabs[tabID]?.network ?? []).map(\.entry)
@@ -668,17 +651,17 @@ public final class TabDevToolsStore {
         tabs[tabID]?.network.last(where: { $0.entry.id == id })?.entry
     }
 
-    /// 這個分頁收過 CDP 網路事件（`errors` 端點據此決定用 CDP 還是觀察層的失敗請求）。
+    /// 這個分頁收過 CDP 網路事件。
     public func hasNetworkCapture(for tabID: UUID) -> Bool {
         tabs[tabID]?.nextRequestNumber ?? 1 > 1
     }
 
-    /// 動作開始前記下的游標。序號全 store 共用、單調遞增，所以對每個分頁都成立。
+    /// 動作開始前記下的游標。序號全 store 共用。
     public func currentCursors(for tabID: UUID) -> (consoleSeq: UInt64, networkSeq: UInt64) {
         (consoleSeq, networkSeq)
     }
 
-    /// 游標之後新增的 console error 與失敗請求。兩邊都沒有就回 `nil`。
+    /// 游標之後新增的 console error 與失敗請求。都沒有就回 `nil`。
     public func deltaErrors(for tabID: UUID, sinceConsoleSeq: UInt64,
                             sinceNetworkSeq: UInt64) -> BridgeDeltaErrors? {
         guard let state = tabs[tabID] else { return nil }
@@ -688,7 +671,7 @@ public final class TabDevToolsStore {
         return BridgeDeltaErrors(console: console, network: network)
     }
 
-    /// 這一頁的錯誤數（console error + 失敗請求）。工具列徽章用。
+    /// console error + 失敗請求。
     public func errorCount(for tabID: UUID) -> Int {
         guard let state = tabs[tabID] else { return 0 }
         return state.console.lazy.filter(\.entry.isError).count
@@ -710,9 +693,7 @@ public final class TabDevToolsStore {
         appendConsole(ConsoleRecord(entry: entry, fromFallback: false, paired: false), to: &state)
     }
 
-    /// 找另一個來源、未配對、時限內、看起來是同一條的紀錄。
-    /// 「同一條」：級別相同，而且訊息相同或位置（來源 + 行）相同 ——
-    /// 物件參數在兩邊的字串寫法不一樣，只比訊息會重複計數。
+    /// 找另一個來源、未配對、時限內的同一條紀錄：級別相同，而且訊息或位置（來源 + 行）相同。
     private func pairIndex(for entry: DevToolsConsoleEntry, in state: TabState, fromFallback: Bool) -> Int? {
         let cutoff = entry.timestamp - Self.dedupWindow
         for index in state.console.indices.reversed() {
@@ -733,7 +714,7 @@ public final class TabDevToolsStore {
         record.entry.seq = consoleSeq
         state.console.append(record)
         guard state.console.count > Self.consoleCapacity else { return }
-        // 先丟最舊的 log／info／debug：洗版的 `console.log` 不可以把錯誤擠掉。
+        // 先丟最舊的 log／info／debug，不可以讓它們把錯誤擠掉。
         if let noisy = state.console.firstIndex(where: { !$0.entry.isWarningOrError }) {
             state.console.remove(at: noisy)
         } else {
@@ -741,7 +722,7 @@ public final class TabDevToolsStore {
         }
     }
 
-    /// 還沒有結束的那一條（轉址會讓同一個 requestId 有多條）。
+    /// 轉址會令同一個 requestId 有多條，取最後一條。
     private func activeRequestIndex(_ requestID: String, in state: TabState) -> Int? {
         state.network.lastIndex { $0.entry.cdpRequestID == requestID }
     }

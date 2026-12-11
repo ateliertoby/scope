@@ -1,9 +1,6 @@
 import Foundation
 
-/// 頁面的一條 console 警告／錯誤（M4 M2：給外部 Agent 看的「這頁哪裡壞了」）。
-///
-/// 只收 warning 與 error：`log`／`info` 量大而且幾乎都是噪音，
-/// 把它們放進來，50 條的環幾秒就被洗掉，真正的錯誤反而看不到。
+/// 頁面的一條 console 警告／錯誤。不收 `log`／`info`，免得把真正的錯誤擠出環外。
 public struct ConsoleEntry: Sendable, Equatable, Codable {
     /// `"warning"` 或 `"error"`。
     public let level: String
@@ -11,11 +8,10 @@ public struct ConsoleEntry: Sendable, Equatable, Codable {
     public let source: String
     public let line: Int
     public let timestamp: TimeInterval
-    /// M7 M1：CDP 收到的 call stack（最多 8 格）。沒有 CDP 時是 `nil`（JSON 裡不出現，向後相容）。
+    /// CDP 的 call stack（最多 8 格）。沒有 CDP 時是 `nil`（JSON 裡不出現，向後相容）。
     public let stack: [String]?
 
-    /// 單條訊息的長度上限。頁面可以 `console.error` 一個幾 MB 的字串，
-    /// 50 條 × 幾 MB 就變成由頁面控制的記憶體用量。
+    /// 單條訊息的長度上限，令記憶體用量不由頁面控制。
     public static let maxMessageLength = 4_000
 
     public init(level: String, message: String, source: String, line: Int,
@@ -35,9 +31,9 @@ public struct ConsoleEntry: Sendable, Equatable, Codable {
 
 /// 一條失敗的網路請求（`httpStatus >= 400` 或 `0` = 沒有回應）。
 public struct FailedRequestEntry: Sendable, Equatable, Codable {
-    /// 已消毒（去掉 query 與 fragment）——與 `ResourceEvent.url` 同一把尺。
+    /// 已消毒（去掉 query 與 fragment）。
     public let url: String
-    /// `ResourceType.rawValue`（`document`、`xhr`、`script`…）。
+    /// `ResourceType.rawValue`。
     public let type: String
     public let httpStatus: Int
     public let durationMS: Double
@@ -52,16 +48,13 @@ public struct FailedRequestEntry: Sendable, Equatable, Codable {
         self.timestamp = timestamp
     }
 
-    /// 「失敗」的定義只寫在這裡一次：4xx／5xx，或者根本沒有回應（0）。
+    /// 4xx／5xx，或者沒有回應（0）。
     public static func isFailure(httpStatus: Int) -> Bool {
         httpStatus >= 400 || httpStatus == 0
     }
 }
 
 /// 每個 key 各自一個固定容量的環（保留最近 `capacity` 條）。
-///
-/// 純值型別，`ConsoleEntry` 與失敗請求共用同一個實作 —— 兩份各自寫的
-/// 「超過就丟最舊」遲早會在邊界差一格。
 public struct PerTabRing<Element: Sendable>: Sendable {
     public let capacity: Int
     private var storage: [UUID: [Element]] = [:]
@@ -92,13 +85,10 @@ public struct PerTabRing<Element: Sendable>: Sendable {
         storage.removeAll()
     }
 
-    /// 目前有資料的分頁數（診斷／測試用）。
     public var tabCount: Int { storage.count }
 }
 
 /// 每個分頁最近 50 條 console 警告／錯誤。
-///
-/// 主執行緒使用（console 回呼與 bridge 的讀取都在主執行緒），所以不加鎖。
 @MainActor
 public final class TabConsoleStore {
 
@@ -122,7 +112,7 @@ public final class TabConsoleStore {
         ring.clear(for: tabID)
     }
 
-    /// 分頁關閉。語義上與 `clear` 相同，分開命名是為了讓呼叫點讀得出意圖。
+    /// 分頁關閉時呼叫。
     public func remove(tabID: UUID) {
         ring.clear(for: tabID)
     }

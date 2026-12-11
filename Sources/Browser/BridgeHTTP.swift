@@ -1,11 +1,8 @@
 import Foundation
 import Security
 
-// M4 M2：本機 Agent Bridge 的純邏輯部分（token、HTTP 解析、安全閘、回應序列化）。
-//
-// 放在 `Browser` 而不是 Shell：這一層決定「誰可以讀使用者的頁面」，
-// 所以每一條規則都要能**不開 socket** 就測到。Shell 的 `AgentBridgeServer`
-// 只負責搬 bytes，不做任何判斷。
+// 本機 Agent Bridge 的純邏輯：token、HTTP 解析、安全閘、回應序列化。
+// 這一層是信任邊界：決定誰可以讀使用者的頁面。`AgentBridgeServer` 只搬 bytes，不做判斷。
 
 // MARK: - Token
 
@@ -33,11 +30,8 @@ public enum BridgeToken {
             .appendingPathComponent(".config/scope/bridge-token")
     }
 
-    /// 寫 token：父目錄 `0700`，檔案**一出生就是** `0600`，最後原子 `rename`。
-    ///
-    /// 為甚麼不是 `Data.write(to:options:.atomic)` 再 `chmod`：那樣中間有一段
-    /// 時間檔案是 `0644`（umask 決定），同一台機的其他使用者可以在那一刻讀到。
-    /// `open(..., 0600)` 令檔案在任何時刻都不可被別人讀。
+    /// 父目錄 `0700`，檔案由 `open(..., 0600)` 建立，最後原子 `rename`。
+    /// 不可以先寫再 `chmod`：中間有一段時間其他使用者讀得到。
     public static func writeToken(_ token: String, to url: URL) throws {
         let directory = url.deletingLastPathComponent()
         let fm = FileManager.default
@@ -53,7 +47,7 @@ public enum BridgeToken {
         guard fd >= 0 else { throw BridgeTokenError.posix("open", errno) }
 
         var failure: BridgeTokenError?
-        // umask 只會拿走權限，不會加；但明確 fchmod 一次，不依賴這個推理。
+        // 明確設定一次，不依賴 umask。
         if fchmod(fd, 0o600) != 0 { failure = .posix("fchmod", errno) }
         if failure == nil {
             let bytes = Array((token + "\n").utf8)
@@ -78,14 +72,14 @@ public enum BridgeToken {
         }
     }
 
-    /// 讀回 token（去掉行尾）。檔案不在／讀不到回 nil。
+    /// 檔案不在、讀不到或是空的回 nil。
     public static func readToken(at url: URL) -> String? {
         guard let raw = try? String(contentsOf: url, encoding: .utf8) else { return nil }
         let token = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return token.isEmpty ? nil : token
     }
 
-    /// 常數時間比較：執行時間只取決於**較長**那一邊的長度，不取決於第幾個字元不同。
+    /// 常數時間比較：執行時間只取決於較長那一邊的長度。
     public static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
         let lhs = Array(a.utf8)
         let rhs = Array(b.utf8)
@@ -102,22 +96,17 @@ public enum BridgeToken {
 
 // MARK: - 設定
 
-/// Bridge 要不要開、開在哪。
 public struct BridgeConfig: Sendable, Equatable {
     public static let defaultPort: UInt16 = 19222
 
     public let enabled: Bool
     public let port: UInt16
     public let tokenPath: URL
-    /// 為甚麼停用（log 用）。`enabled == true` 時為 nil。
+    /// `enabled == true` 時為 nil。
     public let disabledReason: String?
 
-    /// 診斷／探針模式的環境變數特徵。
-    ///
-    /// 為甚麼診斷模式預設不開：回歸腳本會在使用者自己的 Scope 開著時
-    /// 再起一個實例。兩個都開的話，第二個要不是搶不到 port，就是**覆寫使用者
-    /// 正在用的 token**（令 `scope-ctx` 突然 401）。要在診斷裡驗 bridge，
-    /// 明確設 `SCOPE_BRIDGE_PORT` 即可。
+    /// 診斷模式的環境變數特徵。預設不開 bridge，免得第二個實例覆寫使用者正在用的 token；
+    /// 要開就明確設 `SCOPE_BRIDGE_PORT`。
     static let diagnosticMarkers = ["TEST", "DUMP", "PROBE", "SOAK", "QUIT", "SEED",
                                     "EXPORT", "SEND_KEYS", "VISIT_SITES", "SELFTEST",
                                     "SESSION_PATH", "SESSION_OFF", "NO_BROWSER", "DIAGNOSTIC"]
@@ -143,7 +132,7 @@ public struct BridgeConfig: Sendable, Equatable {
         if let raw = environment["SCOPE_BRIDGE_PORT"]?.trimmingCharacters(in: .whitespaces) {
             guard let value = UInt16(raw) else { return disabled("SCOPE_BRIDGE_PORT=\(raw) 無效") }
             guard value != 0 else { return disabled("SCOPE_BRIDGE_PORT=0") }
-            // 明確指定 port = 明確要它，診斷模式也開。
+            // 明確指定 port 時，診斷模式也開。
             return BridgeConfig(enabled: true, port: value, tokenPath: tokenPath, disabledReason: nil)
         }
         if isDiagnostic(environment: environment, arguments: arguments) {
@@ -162,7 +151,7 @@ public struct BridgeRequest: Sendable, Equatable {
     public let queryItems: [String: String]
     /// key 一律小寫。
     public let headers: [String: String]
-    /// 只有 `PATCH`／`POST` 會有（`GET`／`DELETE` 永遠是空的）。
+    /// 只有 `PATCH`／`POST` 會有。
     public let body: Data
 
     public init(method: String, path: String, queryItems: [String: String] = [:],
@@ -176,7 +165,7 @@ public struct BridgeRequest: Sendable, Equatable {
 }
 
 public enum BridgeParseResult: Sendable, Equatable {
-    /// 標頭還沒收完，繼續讀。
+    /// 還沒收完，繼續讀。
     case incomplete
     case complete(BridgeRequest)
     /// 不合法：回這個回應然後關連線。
@@ -185,13 +174,10 @@ public enum BridgeParseResult: Sendable, Equatable {
 
 public enum BridgeHTTPParser {
 
-    /// 整個請求（標頭 + body）的上限。M3 的 body 只有 `PATCH /pins/:id` 的
-    /// `{"status","note"}`（note 上限 2000 字），M5 加上 `POST /tabs` 的
-    /// `{"url","background"}`，16 KB 仍然綽綽有餘。
+    /// 整個請求（標頭 + body）的上限。
     public static let maxRequestSize = 16 * 1024
 
-    /// 這三個標頭出現兩次就拒絕：哪一個「才算數」是代理與伺服器之間
-    /// 經典的分歧點（request smuggling 的起點）。
+    /// 這些標頭重複出現就拒絕，防止 request smuggling。
     static let singletonHeaders: Set<String> = ["host", "authorization", "origin", "content-length"]
 
     public static func parse(_ data: Data) -> BridgeParseResult {
@@ -251,18 +237,15 @@ public enum BridgeHTTPParser {
             }
         }
 
-        // chunked 一律不收（不論方法）：body 長度只由 Content-Length 決定，
-        // 「兩種長度定義互相矛盾」是 request smuggling 的另一個起點。
+        // 一律不收 chunked：body 長度只由 Content-Length 決定，防止 request smuggling。
         if headers["transfer-encoding"] != nil {
             return .failure(.error(status: 400, message: "transfer-encoding is not supported"))
         }
         let body = data[end.upperBound...]
         let path = components.path.isEmpty ? "/" : components.path
 
-        // 只有 PATCH／POST 可以帶 body（M3：`PATCH /pins/:id`；M5：`POST /tabs`）。
-        // 其他方法（GET、DELETE……）維持 M2：拒絕任何 trailing bytes 或非零
-        // Content-Length。方法本身合不合法由安全閘決定（token 驗過之前不透露
-        // 哪些方法存在）。
+        // 只有 PATCH／POST 可以帶 body，其他方法拒絕 trailing bytes 與非零 Content-Length。
+        // 方法本身合不合法由安全閘決定：token 驗過之前不透露哪些方法存在。
         guard method == "PATCH" || method == "POST" else {
             if !body.isEmpty {
                 return .failure(.error(status: 400, message: "unexpected request body"))
@@ -276,9 +259,7 @@ public enum BridgeHTTPParser {
                                            headers: headers))
         }
 
-        // POST 沒有 body 時可以不送 Content-Length（`POST /tabs/:id/release`、
-        // 空的 `POST /tabs`）—— 但只限「真的沒有任何 trailing bytes」。
-        // 沒有長度卻有 bytes，就是「body 到哪裡結束」說不清，一律拒絕。
+        // POST 沒有 body 時可以不送 Content-Length；沒有長度卻有 bytes 一律拒絕。
         if method == "POST", headers["content-length"] == nil {
             guard body.isEmpty else {
                 return .failure(.error(status: 400, message: "content-length is required"))
@@ -312,20 +293,16 @@ public enum BridgeHTTPParser {
 
 public enum BridgeSecurity {
 
-    /// `nil` = 放行；否則回這個錯誤。
-    ///
-    /// 次序是刻意的：先擋「這是瀏覽器發出的請求」（Origin、Host），
-    /// 再驗 token，最後才看方法 —— 沒有 token 的人不該知道哪些方法存在。
+    /// `nil` = 放行。次序：Origin → Host → token → 方法；沒有 token 的人不該知道哪些方法存在。
     public static func validate(request: BridgeRequest,
                                 expectedToken: String,
                                 port: UInt16) -> BridgeHTTPResponse? {
-        // 1. 有 Origin（即使空字串）= 網頁或異常客戶端。CLI 與 Agent 不送它。
+        // 1. 有 Origin（即使空字串）= 網頁或異常客戶端，一律拒絕。
         if request.headers["origin"] != nil {
             return .error(status: 403, message: "cross-origin requests are not allowed")
         }
 
-        // 2. Host 必須是我們自己（擋 DNS rebinding：evil.com 解析到 127.0.0.1 時，
-        //    瀏覽器送的 Host 仍然是 evil.com）。
+        // 2. Host 必須是我們自己，防止 DNS rebinding。
         guard let host = request.headers["host"], isAllowedHost(host, port: port) else {
             return .error(status: 403, message: "invalid host")
         }
@@ -339,15 +316,7 @@ public enum BridgeSecurity {
             return .error(status: 401, message: "unauthorized")
         }
 
-        // 4. 逐路由的方法白名單。GET 到處都可以（未知路徑由路由層回 404）；
-        //    寫操作只有明確列出的幾條：
-        //    - `PATCH /pins/:id`（改 pin 的 status／note）
-        //    - `POST /tabs`、`POST /tabs/:id/release`（M5：開 Autopilot 分頁、交還控制權）
-        //    - `DELETE /tabs/:id`（M5：關 Agent 自己的 Autopilot 分頁）
-        //    - `POST /tabs/:id/act`（M5 M2：結構化動作，只對 Autopilot 分頁生效）
-        //    - `POST /tabs/:id/viewport`（M6 M2：視口，只對 Autopilot 分頁生效）
-        //    - `POST /window/dock`（M6 M2：把視窗停靠在終端機旁邊）
-        //    - `POST /app/relaunch`（自我重啟；忙碌時由 `RelaunchGuard` 拒絕）
+        // 4. 逐路由的方法白名單。GET 到處都可以（未知路徑由路由層回 404），寫操作只有明確列出的幾條。
         let route = BridgeRoute(method: request.method, path: request.path)
         let allowed: Bool
         switch (request.method, route) {
@@ -369,7 +338,7 @@ public enum BridgeSecurity {
         return ["127.0.0.1:\(port)", "localhost:\(port)", "127.0.0.1", "localhost"].contains(host)
     }
 
-    /// `Bearer <token>`（scheme 不分大小寫，token 原樣）。
+    /// scheme 不分大小寫，token 原樣。
     static func bearerToken(_ header: String) -> String? {
         let trimmed = header.trimmingCharacters(in: .whitespaces)
         guard trimmed.count > 7, trimmed.prefix(7).lowercased() == "bearer " else { return nil }
@@ -444,8 +413,7 @@ public struct BridgeHTTPResponse: Sendable, Equatable {
         }
     }
 
-    /// 完整的 HTTP/1.1 回應。**刻意沒有** `Access-Control-Allow-*`：
-    /// 瀏覽器裡的頁面不應該讀得到這些回應。
+    /// **刻意沒有** `Access-Control-Allow-*`：網頁不應該讀得到這些回應。
     public func serialized() -> Data {
         var head = "HTTP/1.1 \(status) \(Self.reasonPhrase(status))\r\n"
         head += "Content-Type: \(contentType)\r\n"
@@ -475,48 +443,47 @@ public enum BridgeRoute: Sendable, Equatable {
     case pinShot(String)
     /// `PATCH /pins/:id`，body `{"status": ..., "note": ...}`
     case patchPin(String)
-    /// M5：`POST /tabs`，body `{"url": ..., "background": ...}`（皆可省）
+    /// `POST /tabs`，body `{"url": ..., "background": ...}`（皆可省）
     case createTab
-    /// M5：`GET /tabs/:id`（與 `/active` 同形狀）
+    /// `GET /tabs/:id`（與 `/active` 同形狀）
     case tabContext(UUID)
-    /// M5：`GET /tabs/:id/errors`
+    /// `GET /tabs/:id/errors`
     case tabErrors(UUID)
-    /// M5：`GET /tabs/:id/screenshot`（只有 active 分頁截得到，否則 409）
+    /// `GET /tabs/:id/screenshot`（只有 active 分頁截得到，否則 409）
     case tabScreenshot(UUID)
-    /// M5：`DELETE /tabs/:id`（只限 Agent 開的 Autopilot 分頁）
+    /// `DELETE /tabs/:id`（只限 Agent 開的、而且仍由 Agent 駕駛的分頁）
     case deleteTab(UUID)
-    /// M5：`POST /tabs/:id/release`（Agent 交還控制權）
+    /// `POST /tabs/:id/release`（Agent 交還控制權）
     case releaseTab(UUID)
-    /// M5 M2：`GET /tabs/:id/snapshot`（互動元素快照，`@e1`…）
+    /// `GET /tabs/:id/snapshot`
     case tabSnapshot(UUID)
-    /// M5 M2：`POST /tabs/:id/act`（結構化動作）
+    /// `POST /tabs/:id/act`
     case actTab(UUID)
-    /// M6 M2：`POST /tabs/:id/viewport`
+    /// `POST /tabs/:id/viewport`
     case viewportTab(UUID)
-    /// M6 M2：`POST /window/dock`
+    /// `POST /window/dock`
     case dockWindow
     /// `POST /app/relaunch`（重啟到磁碟上的最新 build，並恢復所有視窗）
     case relaunchApp
-    /// M7 M1：`GET /active/console`、`GET /tabs/:id/console`（`?level=error|warn|all&limit=N`）
+    /// `GET /active/console`、`GET /tabs/:id/console`（`?level=error|warn|all&limit=N`）
     case activeConsole
     case tabConsole(UUID)
-    /// M7 M1：`GET /active/network`、`GET /tabs/:id/network`（`?failed=1&filter=<substr>&limit=N`）
+    /// `GET /active/network`、`GET /tabs/:id/network`（`?failed=1&filter=<substr>&limit=N`）
     case activeNetwork
     case tabNetwork(UUID)
-    /// M7 M1：`GET /tabs/:id/network/:reqId/body`（reqId 是 `r1` 這種短 ID）
+    /// `GET /tabs/:id/network/:reqId/body`（reqId 是 `r1` 這種短 ID）
     case tabNetworkBody(UUID, String)
-    /// M7 M2：`GET /active/inspect`、`GET /tabs/:id/inspect`（`?ref=@e3` 或 `?selector=.card`）
+    /// `GET /active/inspect`、`GET /tabs/:id/inspect`（`?ref=@e3` 或 `?selector=.card`）
     case activeInspect
     case tabInspect(UUID)
-    /// M7 M2：`GET /active/audit`、`GET /tabs/:id/audit`（Web Vitals + DOM 健康度 + 資源 + 錯誤數）
+    /// `GET /active/audit`、`GET /tabs/:id/audit`
     case activeAudit
     case tabAudit(UUID)
-    /// M7 M2：`GET /active/storage`、`GET /tabs/:id/storage`（storage key／bytes 與 cookie 中繼資料）
+    /// `GET /active/storage`、`GET /tabs/:id/storage`
     case activeStorage
     case tabStorage(UUID)
     case notFound
 
-    /// 這條路由指名的分頁（沒有就 nil）。
     public var tabID: UUID? {
         switch self {
         case .tabContext(let id), .tabErrors(let id), .tabScreenshot(let id), .deleteTab(let id),
@@ -529,13 +496,11 @@ public enum BridgeRoute: Sendable, Equatable {
         }
     }
 
-    /// GET 的路由（M2 的介面，保留給既有呼叫者）。
     public init(path: String) {
         self.init(method: "GET", path: path)
     }
 
-    /// pin ID 在這裡就驗格式（`p` + 三位以上數字）：之後會被拿去組檔案路徑。
-    /// 分頁 ID 一律 `UUID(uuidString:)` 嚴格解析，不合法的直接 `.notFound`。
+    /// pin ID（之後會組成檔案路徑）與分頁 UUID 都在這裡嚴格驗證，不合法的直接 `.notFound`。
     public init(method: String, path: String) {
         var normalized = path
         while normalized.count > 1, normalized.hasSuffix("/") { normalized.removeLast() }
@@ -621,7 +586,7 @@ public enum BridgeRoute: Sendable, Equatable {
         }
     }
 
-    /// 這個路徑實際支援哪些 HTTP 方法（給 `405 Allow` 標頭用）。
+    /// 這個路徑支援的 HTTP 方法（給 `405` 的 `Allow` 標頭用）。
     public static func allowedMethods(for path: String) -> String {
         var methods: [String] = []
         for method in ["GET", "POST", "PATCH", "DELETE"] {
@@ -633,7 +598,7 @@ public enum BridgeRoute: Sendable, Equatable {
     }
 }
 
-/// `PATCH /pins/:id` 的 body。兩個欄位都可省，但至少要有一個。
+/// `PATCH /pins/:id` 的 body。兩個欄位至少要有一個。
 public struct BridgePinPatch: Sendable, Equatable {
     public let status: PinStatus?
     public let note: String?
@@ -665,19 +630,17 @@ public struct BridgePinPatch: Sendable, Equatable {
     }
 }
 
-/// `POST /tabs` 的 body（M5 M1）。整個 body 可省（= `{}`）。
+/// `POST /tabs` 的 body，可以整個省略。
 ///
-/// - `url`：只收 `http`／`https`（要有 host）與 `about:blank`。`file:`、
-///   `javascript:`、`data:`、`ftp:`…… 一律 400 —— Agent 開的分頁不可以
-///   讀本機檔案或在新分頁裡執行任意腳本。
-/// - `background`：預設 `true`（不搶人類的前景分頁），只收 JSON bool。
+/// - `url`：只收 `http`／`https` 與 `about:blank`：Agent 不可以讀本機檔案或執行任意腳本。
+/// - `background`：預設 `true`，不搶人類的前景分頁。
 /// - `control`：`"autopilot"`（預設）或 `"fsd"`。
 public struct BridgeCreateTabRequest: Sendable, Equatable {
     public static let blank = URL(string: "about:blank")!
 
     public let url: URL
     public let background: Bool
-    /// M6 M2：機型名／`WxH`／`desktop`。`nil` = 不指定。
+    /// 機型名／`WxH`／`desktop`。`nil` = 不指定。
     public let viewport: String?
     public let landscape: Bool
     public let control: TabControl
@@ -715,8 +678,7 @@ public struct BridgeCreateTabRequest: Sendable, Equatable {
         }
         var background = true
         if let raw = object["background"] {
-            // `JSONSerialization` 把 bool 與數字都給成 `NSNumber`；`1`／`0` 不可以
-            // 被當成 bool 收下，所以要看底層是不是 `CFBoolean`。
+            // `JSONSerialization` 的 bool 與數字都是 `NSNumber`；`1`／`0` 不可以當成 bool。
             guard let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
                 throw ParseError.malformed("background must be a boolean")
             }
@@ -734,9 +696,7 @@ public struct BridgeCreateTabRequest: Sendable, Equatable {
     }
 
     /// scheme 白名單（不分大小寫）。回 nil = 拒絕。
-    ///
-    /// 先拒絕任何空白／控制字元：新版 Foundation 的 `URL(string:)` 會把空白
-    /// 自動百分比編碼，令 `" javascript:..."` 之類的字串「看起來」解析成功。
+    /// 先拒絕空白／控制字元：`URL(string:)` 會自動編碼空白，令 `" javascript:..."` 之類解析成功。
     public static func allowedURL(_ raw: String) -> URL? {
         guard !raw.isEmpty,
               !raw.unicodeScalars.contains(where: {
@@ -750,8 +710,7 @@ public struct BridgeCreateTabRequest: Sendable, Equatable {
             guard let host = url.host(), !host.isEmpty else { return nil }
             return url
         case "about":
-            // 只收「剛好」`about:blank`（scheme 不分大小寫），不收 `about:blank#x`、
-            // `about:config` 之類。
+            // 只收剛好 `about:blank`，不收 `about:blank#x`、`about:config`。
             let rest = raw.dropFirst(scheme.count + 1)
             return rest == "blank" ? blank : nil
         default:
@@ -760,14 +719,13 @@ public struct BridgeCreateTabRequest: Sendable, Equatable {
     }
 }
 
-// MARK: - 視口與停靠（M6 M2）
+// MARK: - 視口與停靠
 
 public enum BridgeBodyError: Error, Equatable {
     case malformed(String)
 }
 
-/// JSON body 的嚴格取值：欄位可省，但型別不對或明確 `null` 一律拒絕。
-/// 多個名字是同一欄位的別名，第一個出現的算數。
+/// JSON body 的嚴格取值：欄位可省，但型別不對或明確 `null` 一律拒絕。別名以第一個出現的為準。
 struct BridgeBodyFields {
     private let object: [String: Any]
 
@@ -785,7 +743,7 @@ struct BridgeBodyFields {
     }
 
     private func value(_ names: [String]) throws -> (name: String, raw: Any)? {
-        // 別名也要驗 null：不可以靠另一個名字矇混過去。
+        // 每個別名都要驗 null。
         for name in names where object[name] is NSNull {
             throw BridgeBodyError.malformed("\(name) must not be null")
         }
@@ -800,7 +758,7 @@ struct BridgeBodyFields {
         return string
     }
 
-    /// 預設 `default`。`1`／`0` 不算 bool（見 `BridgeCreateTabRequest.parse`）。
+    /// `1`／`0` 不算 bool。
     func bool(_ names: String..., default fallback: Bool = false) throws -> Bool {
         guard let (name, raw) = try value(names) else { return fallback }
         guard let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
@@ -820,7 +778,6 @@ struct BridgeBodyFields {
         return int
     }
 
-    /// 有限的非負數。
     func nonNegativeNumber(_ names: String...) throws -> Double? {
         guard let (name, raw) = try value(names) else { return nil }
         guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
@@ -835,7 +792,7 @@ struct BridgeBodyFields {
         }
     }
 
-    /// `ViewportProfile.parse` 認得的字串，原樣返回。
+    /// 只收 `ViewportProfile.parse` 認得的字串，原樣返回。
     func viewport(_ names: String...) throws -> String? {
         guard let string = try string(names) else { return nil }
         guard ViewportProfile.parse(string) != nil else {
@@ -847,7 +804,7 @@ struct BridgeBodyFields {
         return string
     }
 
-    /// Agent 開分頁用的駕駛模式。預設 `.autopilot`；`manual` 不收（那不是 Agent 的分頁）。
+    /// 預設 `.autopilot`；不收 `manual`。
     func agentControl(_ names: String...) throws -> TabControl {
         guard let string = try string(names) else { return .autopilot }
         guard let control = TabControl(rawValue: string), control.isAgentControlled else {
@@ -857,7 +814,6 @@ struct BridgeBodyFields {
     }
 }
 
-/// `POST /tabs/:id/viewport` 的 body。
 public struct BridgeViewportRequest: Sendable, Equatable {
     public let profile: ViewportProfile
     public let resizeWindow: Bool
@@ -873,7 +829,7 @@ public struct BridgeViewportRequest: Sendable, Equatable {
     }
 }
 
-/// `POST /tabs/:id/viewport` 成功時的回應。寬高是旋轉後的；桌面是 0。
+/// 寬高是旋轉後的；桌面是 0。
 public struct BridgeViewportResult: Codable, Sendable, Equatable {
     public let ok: Bool
     public let tabID: String
@@ -901,12 +857,12 @@ public struct BridgeViewportResult: Codable, Sendable, Equatable {
     }
 }
 
-/// `POST /window/dock` 的 body。整個 body 可省（= `{}`）。
+/// `POST /window/dock` 的 body，可以整個省略。
 public struct BridgeWindowDockRequest: Sendable, Equatable {
     public static let widthRange = 360...2560
 
     public let anchorPID: Int?
-    /// 錨點 app 的 bundle id。沙箱裡的 shell 查不到 PID（`ps` 被擋）時靠它。
+    /// 錨點 app 的 bundle id，給查不到 PID 的沙箱 shell 用。
     public let anchorBundleID: String?
     public let side: DockSide
     public let width: Int?
@@ -914,9 +870,9 @@ public struct BridgeWindowDockRequest: Sendable, Equatable {
     public let landscape: Bool
     public let newWindow: Bool
     public let activate: Bool
-    /// 停靠後在那個視窗開一個前景 Agent 分頁。只收 http(s)。
+    /// 停靠後開一個前景 Agent 分頁。只收 http(s)。
     public let url: URL?
-    /// 那個分頁的駕駛模式（沒有 `url` 時沒有作用）。
+    /// 沒有 `url` 時沒有作用。
     public var control: TabControl = .autopilot
 
     /// `parse` 已經驗過，所以 `viewport != nil` 時一定有值。
@@ -955,7 +911,7 @@ public struct BridgeWindowDockRequest: Sendable, Equatable {
     }
 }
 
-/// `POST /window/dock` 成功時的回應。`frame` 是 AppKit 座標（左下原點）。
+/// `frame` 是 AppKit 座標（左下原點）。
 public struct BridgeWindowDockResult: Codable, Sendable, Equatable {
     public struct Frame: Codable, Sendable, Equatable {
         public let x: Double
@@ -990,7 +946,6 @@ public struct BridgeWindowDockResult: Codable, Sendable, Equatable {
 
 // MARK: - 自我重啟
 
-/// App 級動作做不到時的原因（HTTP 狀態碼 + 給 Agent 看的訊息）。
 public struct BridgeActionError: Error, Sendable, Equatable {
     public let status: Int
     public let message: String
@@ -1001,16 +956,12 @@ public struct BridgeActionError: Error, Sendable, Equatable {
     }
 }
 
-/// `POST /app/relaunch` 的 body。整個 body 可省（= `{}`）。
-///
-/// 不認得的欄位一律拒絕：`{"forced": true}` 這種筆誤若被靜靜忽略，
-/// 呼叫者會以為自己送的是另一個請求。
+/// `POST /app/relaunch` 的 body，可以整個省略。不認得的欄位一律拒絕，避免筆誤被忽略。
 public struct BridgeRelaunchRequest: Sendable, Equatable {
     public static let idleSecondsRange = 0.0...300.0
 
     public let force: Bool
     public let idleSeconds: Double
-    /// 重啟之後要不要把 Scope 帶到前景。
     public let activate: Bool
 
     public init(force: Bool = false, idleSeconds: Double = RelaunchGuard.defaultIdleThreshold,
@@ -1031,7 +982,7 @@ public struct BridgeRelaunchRequest: Sendable, Equatable {
     }
 }
 
-/// `POST /app/relaunch` 成功時的回應。送出之後舊進程才開始退出。
+/// 回應送出之後舊進程才開始退出。
 public struct BridgeRelaunchPayload: Codable, Sendable, Equatable {
     public let status: String
     /// **舊**進程的 pid：呼叫者輪詢 `/health` 直到 pid 變了。
@@ -1050,10 +1001,9 @@ public struct BridgeRelaunchPayload: Codable, Sendable, Equatable {
     }
 }
 
-// MARK: - 結構化動作（M5 M2）
+// MARK: - 結構化動作
 
-/// `press` 的按鍵白名單。只有導航／編輯用的鍵 —— 沒有修飾鍵組合，
-/// Agent 不可以藉此觸發瀏覽器或系統的快捷鍵。
+/// `press` 的按鍵白名單。沒有修飾鍵組合：Agent 不可以觸發瀏覽器或系統的快捷鍵。
 public enum BridgeKey: String, Sendable, Equatable, CaseIterable {
     case enter = "Enter"
     case tab = "Tab"
@@ -1070,7 +1020,7 @@ public enum BridgeKey: String, Sendable, Equatable, CaseIterable {
     case pageUp = "PageUp"
     case pageDown = "PageDown"
 
-    /// CEF 的 `CefKeyEvent`：Windows 虛擬鍵碼、macOS 硬體鍵碼（`kVK_*`）、字元。
+    /// Windows 虛擬鍵碼、macOS 硬體鍵碼（`kVK_*`）、字元。
     public var codes: (windowsKeyCode: Int, nativeKeyCode: Int, character: UInt16) {
         switch self {
         case .enter: return (13, 36, 13)
@@ -1091,8 +1041,7 @@ public enum BridgeKey: String, Sendable, Equatable, CaseIterable {
     }
 }
 
-/// `POST /tabs/:id/act` 的 body。**嚴格**：未知動作、未知欄位、型別不對、
-/// 明確 `null`、越界一律 400 —— Agent 打錯字要立刻知道，而不是被靜默忽略。
+/// `POST /tabs/:id/act` 的 body。**嚴格**：未知動作或欄位、型別不對、明確 `null`、越界一律 400。
 public enum BridgeActRequest: Sendable, Equatable {
     case navigate(URL)
     case reload
@@ -1112,7 +1061,6 @@ public enum BridgeActRequest: Sendable, Equatable {
         case malformed(String)
     }
 
-    /// 回應裡的 `action` 欄位。
     public var name: String {
         switch self {
         case .navigate: return "navigate"
@@ -1127,7 +1075,7 @@ public enum BridgeActRequest: Sendable, Equatable {
         }
     }
 
-    /// M7 M1：會引發頁面活動（腳本、請求）的動作，結果要等一下才收集 `newErrors`。
+    /// 會引發頁面活動的動作，要等一下才收集 `newErrors`。
     public var triggersPageActivity: Bool {
         switch self {
         case .click, .type, .press, .navigate, .reload, .back, .forward: return true
@@ -1241,13 +1189,12 @@ public enum BridgeActRequest: Sendable, Equatable {
     }
 }
 
-/// `POST /tabs/:id/act` 成功時的回應。
 public struct BridgeActResult: Codable, Sendable, Equatable {
     public let ok: Bool
     public let tabId: String
     public let action: String
     public let url: String
-    /// M7 M1：動作期間（含短暫 settle）新冒出來的 JS error 與失敗請求。沒有就不出現在 JSON 裡。
+    /// 動作期間新增的 JS error 與失敗請求。沒有就不出現在 JSON 裡。
     public var newErrors: BridgeDeltaErrors?
 
     public init(ok: Bool = true, tabID: UUID, action: String, url: String,
@@ -1260,9 +1207,8 @@ public struct BridgeActResult: Codable, Sendable, Equatable {
     }
 }
 
-// MARK: - DevTools（M7 M1）
+// MARK: - DevTools
 
-/// 某個游標之後新增的錯誤（`act` 的 `newErrors`）。
 public struct BridgeDeltaErrors: Codable, Equatable, Sendable {
     public let console: [DevToolsConsoleEntry]
     public let network: [DevToolsNetworkEntry]
@@ -1282,7 +1228,6 @@ private func parseLimit(_ query: [String: String]) throws -> Int {
     return value
 }
 
-/// `GET …/console` 的 query。
 public struct BridgeConsoleQuery: Sendable, Equatable {
     /// `"error"`、`"warn"` 或 `"all"`。
     public let level: String
@@ -1302,7 +1247,6 @@ public struct BridgeConsoleQuery: Sendable, Equatable {
     }
 }
 
-/// `GET …/network` 的 query。
 public struct BridgeNetworkQuery: Sendable, Equatable {
     public let failedOnly: Bool
     public let filter: String?
@@ -1348,7 +1292,7 @@ public struct BridgeNetworkPayload: Codable, Sendable, Equatable {
     }
 }
 
-/// `GET /tabs/:id/network/:reqId/body`。header 已脫敏；body 脫敏並截到 16 KB。
+/// header 已脫敏；body 脫敏並截到 16 KB。
 public struct BridgeNetworkBodyPayload: Codable, Sendable, Equatable {
     public let tabId: String
     public let id: String
@@ -1367,7 +1311,7 @@ public struct BridgeNetworkBodyPayload: Codable, Sendable, Equatable {
     /// `responseBody` 是 base64（圖片等二進位內容）。
     public let base64Encoded: Bool
     public let truncated: Bool
-    /// body 取不到的原因（引擎已丟棄、請求失敗、分頁休眠……）。
+    /// body 取不到的原因。
     public let note: String?
 
     public init(tabID: UUID, entry: DevToolsNetworkEntry, requestBody: String?, responseBody: String?,
@@ -1391,8 +1335,7 @@ public struct BridgeNetworkBodyPayload: Codable, Sendable, Equatable {
         self.note = note
     }
 
-    /// CDP `Network.getResponseBody`／`getRequestPostData` 的結果 → 脫敏、截斷後的 body。
-    /// 解析失敗回 `nil`。base64 內容不做文字脫敏（只截斷）。
+    /// CDP 的結果 → 脫敏、截斷後的 body，解析失敗回 `nil`。**base64 內容不脫敏，只截斷。**
     public static func parseBody(_ resultJSON: String?, key: String) -> (text: String, base64: Bool, truncated: Bool)? {
         guard let resultJSON,
               let object = (try? JSONSerialization.jsonObject(with: Data(resultJSON.utf8))) as? [String: Any],
@@ -1404,7 +1347,6 @@ public struct BridgeNetworkBodyPayload: Codable, Sendable, Equatable {
     }
 }
 
-/// `DELETE /tabs/:id` 的回應。
 public struct BridgeDeleteTabResult: Sendable, Codable, Equatable {
     public let ok: Bool
     public let id: String
@@ -1435,10 +1377,9 @@ public struct BridgeHealth: Sendable, Codable, Equatable {
     public let buildId: String?
     public let pid: Int32?
     public let userActive: Bool?
-    /// 使用者這次啟動之後還沒碰過 Scope 時是 nil。
+    /// 這次啟動之後使用者還沒碰過 Scope 時是 nil。
     public let idleSeconds: Double?
-    /// 正在跑的 .app。CLI 要用它找「磁碟上的 build」：電腦上可以同時有幾份 Scope，
-    /// 比錯一份的話永遠是「過期」，於是每一次 `open` 都會重啟。
+    /// 正在跑的 .app。CLI 用它找磁碟上的 build：電腦上可以同時有幾份 Scope。
     public let appPath: String?
 
     public init(ok: Bool = true, version: String = "m7-m2", buildId: String? = nil, pid: Int32? = nil,
@@ -1462,13 +1403,11 @@ public struct BridgeTabInfo: Sendable, Codable, Equatable {
     public let isLoading: Bool
     public let isHibernated: Bool
     public let scrollY: Double?
-    /// M5：`"manual" | "autopilot" | "fsd"`。
     public let control: TabControl
-    /// M5：`"user" | "agent"`。
     public let origin: TabOrigin
-    /// M6：視口的顯示名，例如 `"iPhone 16 (393×852)"`；桌面是 `"desktop"`。
+    /// 顯示名，例如 `"iPhone 16 (393×852)"`；桌面是 `"desktop"`。
     public let viewport: String
-    /// M6：`ViewportPreset` 的 rawValue。
+    /// `ViewportPreset` 的 rawValue。
     public let viewportPreset: String
 
     public init(id: UUID, index: Int, title: String, url: String, isActive: Bool,
@@ -1504,7 +1443,7 @@ public struct BridgeActiveContext: Sendable, Codable, Equatable {
     public let text: String
     public let truncated: Bool
 
-    /// 頁面讀不到（休眠、逾時）時 `page == nil`：只回分頁的中繼資料。
+    /// `page == nil` 代表頁面讀不到（休眠、逾時）。
     public init(tab: BridgeTabInfo, page: ExtractedPageContext?) {
         self.id = tab.id
         self.title = tab.title

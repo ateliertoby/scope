@@ -1,21 +1,10 @@
 #!/bin/bash
-#
-# 產生一份真實的用量報告（M2 C4 的產物）。
-#
-# 用法：
-#   ./scripts/report.sh                        # 5 個固定站，寫到 docs/reports/
-#   ./scripts/report.sh /tmp/my.md             # 指定輸出路徑（.md 或 .json）
-#   SCOPE_REPORT_SITES="https://a,https://b" ./scripts/report.sh
-#   SCOPE_REPORT_SECONDS=120 ./scripts/report.sh    # 量久一點（預設 75 秒）
-#
-# 為什麼需要一支腳本而不是手按 ⌘⇧S：
-#   手按的話，每次量的網站、等待時間、有沒有先清快取都不一樣，於是兩份報告
-#   不能比。這一支把那些全部寫死，報告之間才有可比性。
+# 產生一份真實的用量報告，網站與等待時間固定，報告之間才可以比較。
+# 用法： ./scripts/report.sh [輸出路徑 .md|.json]    # 預設寫到 docs/reports/
+# 環境變數：SCOPE_REPORT_SITES="https://a,https://b"、SCOPE_REPORT_SECONDS（預設 75）
 set -euo pipefail
 
-# C4 之後，app 啟動會讀／寫使用者的預設會話。量測與診斷要由**固定狀態**
-# 開始（否則上一次跑剩的分頁會改變 renderer 數與啟動時間），而且測試分頁
-# 不應該寫進日常使用的會話。這裡完全關掉它（連資料庫都不開）。
+# 由固定狀態開始，也不把測試分頁寫進使用者的會話。
 export SCOPE_SESSION_OFF=1
 
 cd "$(dirname "$0")/.."
@@ -36,23 +25,19 @@ fi
 mkdir -p "$(dirname "$OUT")"
 JSON_OUT="${OUT%.*}.json"
 
-# 1) 收掉舊實例並清單例鎖。
-#    沒清的話 CefInitialize 會回 false，app 靜靜退回 StubSurface，
-#    報告會是一份「有格式、全 0」的檔案（C4 之前就是這樣被騙過一次）。
+# 1) 收掉舊實例並清單例鎖，否則 app 退回 StubSurface，報告會全部是 0。
 pkill -f "Scope.app/Contents/MacOS/Scope" 2>/dev/null || true
 sleep 1
 rm -f "$HOME/Library/Caches/app.scope.browser/Singleton"{Lock,Socket,Cookie} 2>/dev/null || true
 rm -f "$OUT" "$JSON_OUT"
 
-# 2) 清掉 shell 的代理環境變數。
-#    真實使用時 app 由 Finder 啟動，不會繼承這些；由腳本啟動會。
-#    實測同一個主文件的 TTFB：經代理 10120ms、直連 102ms。
+# 2) 清掉 shell 的代理：由 Finder 啟動時不會繼承，而代理會大幅扭曲 TTFB。
 unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
 
 echo "==> 量測 ${SECONDS_TO_SAMPLE} 秒；站點："
 echo "$SITES" | tr ',' '\n' | sed 's/^/    /'
 
-# 3) 跑。`SCOPE_EXPORT_AFTER` 要比載入時間長，否則匯出的是一份載入中的報告。
+# 3) 跑。`SCOPE_EXPORT_AFTER` 要比載入時間長，否則會匯出載入中的報告。
 SCOPE_VISIT_SITES="$SITES" \
 SCOPE_EXPORT_REPORT="$OUT" \
 SCOPE_EXPORT_JSON="$JSON_OUT" \

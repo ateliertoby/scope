@@ -1,10 +1,5 @@
 import Foundation
 
-/// 面板的排序方式。
-///
-/// 為什麼只有三種：這三種對應三個不同的問題 ——「邊個食 CPU」、「邊個食記憶體」、
-/// 「邊個食網路」。加第四種（例如「第三方佔比」）會令排序變成一條可以任意定義的
-/// 光譜，而每一種都要解釋。需要更多，就等真的需要的時候再加。
 public enum PanelSortMode: String, CaseIterable, Sendable, Equatable {
     case cpu
     case memory
@@ -19,10 +14,7 @@ public enum PanelSortMode: String, CaseIterable, Sendable, Equatable {
     }
 }
 
-/// 可觀測性的三個級別（SPEC §6.2）。
-///
-/// **寫進 UI 是刻意的**：使用者（包括我）看到數字時，要同時知道這個數字
-/// 是哪一級量出來的、下一級能回答什麼。只寫在文件裡，就等於只有寫的人知道。
+/// 可觀測性的三個級別。
 public enum ObservabilityLevel: String, CaseIterable, Sendable, Equatable {
     case sampling
     case trace
@@ -44,20 +36,16 @@ public enum ObservabilityLevel: String, CaseIterable, Sendable, Equatable {
         }
     }
 
-    /// 現在真的做得到的那一級。改變它之前，先改變事實。
+    /// 現在真的做得到的那一級。
     public static let current: ObservabilityLevel = .sampling
 }
 
-/// 面板上的一行（一個分頁）。
-///
-/// 與 `TabResource`／`TabNetwork` 的關係：這一層是「合併後的視圖資料」，
-/// 只為顯示而存在，不含任何聚合邏輯。合併時**不補 0** ——
-/// 一個沒有網路事件的分頁，`networkBytes` 是 `nil`（顯示 `—`），不是 0。
+/// 面板上的一行（一個分頁）。合併時**不補 0**：沒有資料就是 `nil`（顯示 `—`）。
 public struct PanelRow: Sendable, Identifiable, Equatable {
     public let id: UUID
     public let title: String
 
-    // 以下三個的 nil 各有不同意思，UI 必須分開顯示：
+    // 三個 nil 各有不同意思，UI 必須分開顯示：
     public let cpuPercent: Double?      // nil = 未量到（pending/stale）
     public let footprintBytes: UInt64?  // nil = 未量到
     public let networkBytes: UInt64?    // nil = 這頁沒有網路事件（不是 0）
@@ -68,21 +56,16 @@ public struct PanelRow: Sendable, Identifiable, Equatable {
     public let isShared: Bool
     public let processCount: Int
 
-    /// 這個分頁還開著嗎？
-    ///
-    /// 網路記帳會保留已關閉分頁的流量（總量要對得上，而且「關掉之後才發現
-    /// 它下載了 3MB」是有用的資訊）。但**它已經不是一個可以點進去的分頁** ——
-    /// 把它當成開著，會令面板停在一個不存在的來源清單，按「返回」也不知去哪。
+    /// `false` = 分頁已關閉，只保留流量令總量對得上，不可以點進去。
     public let isOpen: Bool
 
-    /// 已按 bytes 由大到小排序的來源（面板取 12 個，多過匯出的 5 個）。
+    /// 按 bytes 由大到小排序。
     public let origins: [OriginTotal]
-    /// 沒有列出的來源數。
     public let hiddenOriginCount: Int
     /// 沒有列出的來源的 bytes 合計（有名 + 被上限擠掉的）。
     public let restBytes: UInt64
 
-    /// 單一來源的 bytes 佔這個分頁的比例。nil = 這個分頁沒有量到 bytes。
+    /// nil = 這個分頁沒有量到 bytes。
     public func share(ofOrigin bytes: UInt64) -> Double? {
         guard let total = networkBytes, total > 0 else { return nil }
         return Double(bytes) / Double(total)
@@ -91,11 +74,7 @@ public struct PanelRow: Sendable, Identifiable, Equatable {
 
 extension PanelRow {
 
-    /// 主要數字的顯示字串。
-    ///
-    /// **放在這裡而不是 SwiftUI 裡**，因為「量不到顯示 `—`、量到 0 顯示 `0`」
-    /// 是規則，不是畫法。寫在 view 裡的話，診斷只能斷言資料是 nil，
-    /// 卻斷言不到畫面有沒有把 nil 印成 0 —— 而後者才是使用者看到的東西。
+    /// 主要數字的顯示字串：量不到顯示 `—`，量到 0 顯示 `0`。
     public func displayValue(for mode: PanelSortMode,
                              byteFormatter: (UInt64) -> String = formatByteCount) -> String {
         switch mode {
@@ -111,16 +90,12 @@ extension PanelRow {
         }
     }
 
-    /// 量不到時顯示甚麼。
-    ///
-    /// 休眠分頁寫「休眠」而不是 `—`：`—` 在面板上的意思是「應該量得到但
-    /// 量不到」（握手未完成、renderer 死了），而休眠是**预期之内**。
-    /// 兩者用同一個符號，之後查泄漏時會見到一堆假故障。
+    /// 休眠寫「休眠」而不是 `—`：`—` 代表應該量得到但量不到。
     private var missingValue: String {
         state == .hibernated ? "休眠" : "—"
     }
 
-    /// 次要資訊（跟著排序模式換）。
+    /// 次要資訊，跟著排序模式換。
     public func secondaryValue(for mode: PanelSortMode,
                                byteFormatter: (UInt64) -> String = formatByteCount) -> String {
         var parts: [String] = []
@@ -139,8 +114,6 @@ extension PanelRow {
     }
 }
 
-/// 面板的網路總量。與 `TabNetwork` 分開，因為面板要顯示的「總量」是
-/// 一次快照的屬性，不是某個分頁的。
 public struct PanelTotals: Sendable, Equatable {
     public let bytes: UInt64
     public let requests: Int
@@ -151,25 +124,23 @@ public struct PanelTotals: Sendable, Equatable {
     public let slowest: [SlowResource]
 }
 
-/// 面板的一份完整快照。
 public struct PanelModel: Sendable, Equatable {
     public let rows: [PanelRow]
     public let unattributed: UnattributedResource?
     public let totals: PanelTotals?
-    /// 資源歸因的不變式（C1）。false 代表排行與總量至少有一個是錯的。
+    /// 資源歸因的不變式。false 代表排行與總量至少有一個是錯的。
     public let resourceConsistent: Bool
-    /// 網路歸因的不變式（C2）。
+    /// 網路歸因的不變式。
     public let networkConsistent: Bool
     public let builtAt: Date
 
     public var isConsistent: Bool { resourceConsistent && networkConsistent }
 
-    /// 仍然開著的分頁。導航用它判斷「正在看的分頁還在不在」。
     public var openTabIDs: Set<UUID> {
         Set(rows.filter(\.isOpen).map(\.id))
     }
 
-    /// 按指定模式排序。**未量到的一律排最後**，不是當成 0 排在前面。
+    /// 未量到的一律排最後，不當成 0。
     public func ranked(by mode: PanelSortMode) -> [PanelRow] {
         switch mode {
         case .cpu:
@@ -196,7 +167,7 @@ public struct PanelModel: Sendable, Equatable {
         }
     }
 
-    /// 排序後的最大值，用來把長條圖正規化。nil 代表「這一個模式全部未量到」。
+    /// 最大值，用來把長條圖正規化。nil = 全部未量到。
     public func peak(for mode: PanelSortMode) -> Double? {
         let values: [Double] = rows.compactMap { row in
             switch mode {
@@ -212,13 +183,8 @@ public struct PanelModel: Sendable, Equatable {
         rows.first { $0.id == id }
     }
 
-    /// 把兩份報告合併成面板資料。兩邊都可以是 nil（第一次 tick 之前）。
-    ///
-    /// 分頁以**資源報告**為主（它涵蓋所有 tab），網路報告只是補充。
-    ///
-    /// 只出現在網路報告、沒有資源資料的分頁**仍然要顯示**，但標記為「已關閉」：
-    /// 它是關掉之後才結算完的流量。藏起來會令「每行加總 ≠ 總量」，
-    /// 而那個差額沒有任何地方解釋得了。
+    /// 合併兩份報告，以資源報告為主；兩邊都是 nil 時回 nil。
+    /// 只出現在網路報告的分頁仍然列出，標記為已關閉，令加總等於總量。
     public static func build(resources: ResourceReport?,
                              network: NetworkReport?,
                              at date: Date = Date()) -> PanelModel? {
@@ -290,15 +256,7 @@ public struct PanelModel: Sendable, Equatable {
     }
 }
 
-/// 面板的三層導航。
-///
-/// 「3 次點擊到單一來源」的定義寫死在這裡，不靠記憶：
-/// **第 1 次 `⌘⇧E`（開面板）→ 第 2 次點分頁 → 第 3 次點來源。**
-/// `interactionCount` 由殼層在開啟面板時加一，進入 origin 時應該等於 3。
-///
-/// 為什麼要有一個獨立狀態機而不是讓 SwiftUI 用 `@State` 自己管：
-/// 三層的返回、分頁被關掉之後要回到哪一層、診斷要斷言「第幾層」——
-/// 這些都是邏輯，不是畫面。放在這裡可以用單元測試鎖住。
+/// 面板的三層導航：總覽 → 分頁的來源清單 → 單一來源。
 public struct PanelNavigator: Sendable, Equatable {
 
     public enum Level: Sendable, Equatable {
@@ -319,13 +277,11 @@ public struct PanelNavigator: Sendable, Equatable {
         return true
     }
 
-    /// 目前在看的來源（只有在 `.origin` 才有）。
     public var focusedOrigin: String? {
         if case let .origin(_, origin) = level { return origin }
         return nil
     }
 
-    /// 目前在看的來源清單屬於哪個分頁。
     public var focusedTabID: UUID? {
         switch level {
         case .overview: return nil
@@ -334,25 +290,23 @@ public struct PanelNavigator: Sendable, Equatable {
         }
     }
 
-    /// 面板被開啟。殼層每次真的顯示面板時呼叫。
+    /// 殼層每次真的顯示面板時呼叫。
     public mutating func panelOpened() {
         level = .overview
         interactionCount = 1
     }
 
-    /// 點一個分頁 → 來源清單。
     public mutating func openOrigins(tabID: UUID) {
         level = .origins(tabID: tabID)
         interactionCount += 1
     }
 
-    /// 點一個來源 → 單一來源。
     public mutating func openOrigin(_ origin: String, tabID: UUID) {
         level = .origin(tabID: tabID, origin: origin)
         interactionCount += 1
     }
 
-    /// 返回上一層。在 overview 時不動（呼叫端應該先判斷 `canGoBack`）。
+    /// 在 overview 時不動。
     public mutating func back() {
         switch level {
         case .overview:
@@ -364,16 +318,12 @@ public struct PanelNavigator: Sendable, Equatable {
         }
     }
 
-    /// 分頁被關掉／資料換了一輪時回到總覽。
-    ///
-    /// **不清 `interactionCount`**：它記錄的是「這一個人點了幾次」，
-    /// 不是「畫面上有幾層」。清掉的話，診斷就再也說不出「3 次點擊」。
+    /// 回到總覽。**不清 `interactionCount`**：它記錄的是點擊次數，不是層數。
     public mutating func resetToOverview() {
         level = .overview
     }
 
-    /// 若目前在看的分頁已經不存在（被關掉），回到總覽。
-    /// 回傳是否真的重置了 —— 診斷用它斷言「不會顯示一個已死的分頁」。
+    /// 正在看的分頁已經不存在就回到總覽；回傳是否真的重置了。
     @discardableResult
     public mutating func reconcile(existingTabIDs: Set<UUID>) -> Bool {
         guard let tabID = focusedTabID, !existingTabIDs.contains(tabID) else {

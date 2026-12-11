@@ -1,13 +1,5 @@
-// 網路記帳的固定環（M2 C2）。
-//
-// 三條設計限制：
-//
-// 1. **寫入端在 IO 執行緒。** 每個請求一次，所以這裡不能配置 Foundation 物件、
-//    不能等鎖太久。固定佈局 + 一把 `std::mutex` 就夠。
-// 2. **URL 一定要截斷。** 真實網址可以長過 8KB（data: URI、帶簽名的 CDN 連結）。
-//    不截斷就等於讓遠端決定我們每個事件的記憶體用量。
-// 3. **截斷要說出來。** `ScopeResourceFlagURLTruncated` 不是裝飾 —— 沒有它，
-//    「最慢的一條」可能是一條被切掉一半、看起來正常的網址。
+// 網路記帳的固定環。寫入端在 IO 執行緒（每個請求一次）：不可配置 Foundation 物件、不可長時間持鎖。
+// URL 長度由遠端決定，必須截斷並標記 `ScopeResourceFlagURLTruncated`。
 
 #include <atomic>
 #include <cstdio>
@@ -20,11 +12,7 @@
 
 namespace {
 
-/// 環的容量。
-///
-/// 為什麼是 2048：排空是每秒一次，實測 5 個真實網站滿載時每秒最多幾十條；
-/// 2048 給了約 30 倍餘裕。真的滿了會累加 `dropped`，而報告一定要印它 ——
-/// 覆蓋最舊的而不出聲，會令「最慢 5 條」悄悄變成「最後 5 條」。
+/// 每秒排空一次；滿了會覆蓋最舊的並累加 `dropped`。
 constexpr int kRingCapacity = 2048;
 
 constexpr size_t kURLBytes = 512;
@@ -75,7 +63,7 @@ std::atomic<int64_t> g_started{0};
 std::atomic<int64_t> g_completed{0};
 std::atomic<int64_t> g_cancelled{0};
 
-/// 複製字串到固定緩衝，回傳「有沒有被截斷」。
+/// 回傳 1 代表被截斷。
 int32_t CopyTruncated(char *destination, size_t capacity, const char *source) {
   if (source == nullptr) {
     destination[0] = '\0';

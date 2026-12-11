@@ -1,29 +1,10 @@
 #!/bin/bash
-#
 # 觀測層的 A/B：同一個 soak，只差 `SCOPE_OBS_OFF` 一個開關。
-#
-# 為什麼要這樣量：H2 假設「1Hz 取樣 + 每請求記帳」對瀏覽的影響量不到
-# （< 1% CPU）。要驗它，唯一的辦法是有一個**真的關掉觀測層**的對照組。
-# 拿今天的數字去比 M1 的基線不算 —— 那兩者相隔幾天，CEF 版本、網站內容、
-# 機器狀態都不同，量到的差異不能歸給觀測層。
-#
-# 用法：
-#   ./scripts/soak-ab.sh          # 每邊 5 分鐘（預設）
-#   ./scripts/soak-ab.sh 10       # 每邊 10 分鐘（更穩，但要 20 分鐘）
-#
-# 判定（**先寫死，才量**）：
-#   |中位 CPU 差| ≤ 1.5 個百分點  → PASS
-#     1.5 = H2 的 1% 預算 + 0.5pp 量測噪音餘裕。
-#     差距 < 0.3pp 會另外標「不可區分」—— 那是比「剛好合格」更強的結論，
-#     不應該被當成同一個結果。
-#   任一邊 soak 本身 FAIL、或兩邊條件不一致 → 整輪 FAIL
-#     （條件不一致 = 這個對照沒有意義，不是「差距小」）
-#
+# 用法： ./scripts/soak-ab.sh [每邊分鐘數]    # 預設 5；`MODE=idle` 改為閒置模式（每邊 60 秒）
+# 判定：|中位 CPU 差| 在預算內 → PASS；任一邊 soak FAIL 或兩邊條件不一致 → 整輪 FAIL。
 set -uo pipefail
 
-# C4 之後，app 啟動會讀／寫使用者的預設會話。量測與診斷要由**固定狀態**
-# 開始（否則上一次跑剩的分頁會改變 renderer 數與啟動時間），而且測試分頁
-# 不應該寫進日常使用的會話。這裡完全關掉它（連資料庫都不開）。
+# 由固定狀態開始，也不把測試分頁寫進使用者的會話。
 export SCOPE_SESSION_OFF=1
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -31,21 +12,12 @@ APP="$ROOT/build/Scope.app/Contents/MacOS/Scope"
 MINUTES="${1:-5}"
 DIR=/tmp/scope-soak
 
-# 兩種模式，量的是兩個不同的問題：
-#
-#   soak（預設）  10 個真實網站連續跑 —— 「觀測層會不會令瀏覽變慢」的整體答案，
-#                 但**噪音大**：每次載入的廣告與 iframe 都不同，兩臂的 renderer
-#                 數目可以差一個（實測 19 vs 18），那一個進程本身就要 CPU。
-#                 同條件校準顯示噪音下限約 1.3pp。
-#   idle         一個空白分頁、不碰網絡 —— 內容固定，兩臂唯一分別是觀測層。
-#                 這是唯一能把「觀測層的成本」從「網頁的成本」分出來的量法。
-#
-# 用法：`MODE=idle ./scripts/soak-ab.sh`（每邊 60 秒）
+# soak（預設）：10 個真實網站，答整體影響，但每次載入的內容不同，噪音大。
+# idle：一個空白分頁、不碰網絡，唯一能分出觀測層本身成本的量法。
 MODE="${MODE:-soak}"
 IDLE_SECONDS="${IDLE_SECONDS:-60}"
 if [[ "$MODE" == "idle" ]]; then
-  # H2 的原話就是 < 1% CPU，所以預算直接用 1.0pp，不加噪音餘裕。
-  # 閒置時觀測層是主導項，這個量法解析度足夠（見 §12 的校準）。
+  # 閒置時噪音小，預算直接用 1.0pp，不加餘裕。
   BUDGET="${BUDGET:-1.0}"
   ON_REPORT="$DIR/idle-on.txt"
   OFF_REPORT="$DIR/idle-off.txt"
@@ -55,12 +27,7 @@ else
   OFF_REPORT="$DIR/ab-off.txt"
 fi
 
-# 校準模式（`SOAK_AB_CONTROL=1`）：兩臂**條件相同**（都是觀測層開）。
-#
-# 為什麼要有它：這個方法量的是「兩次獨立 soak 的整機 CPU 中位數差」。那個差
-# 有多少是觀測層、多少是「先跑的那一臂比較冷」（磁碟快取、DNS、JIT、Spotlight）
-# —— 只有跑一次同條件的對照才知道。第一次跑 A/B 得到 +8.2pp，而取樣成本實測
-# 只有 0.24% 一個核心，兩者相差 30 倍，所以必須先量噪音才判斷。
+# 校準模式（`SOAK_AB_CONTROL=1`）：兩臂都開觀測層，用來量這個方法本身的噪音。
 if [[ "${SOAK_AB_CONTROL:-}" == "1" ]]; then
   ON_REPORT="$DIR/control-1.txt"
   OFF_REPORT="$DIR/control-2.txt"
@@ -88,8 +55,7 @@ run_arm() {
   fi
   pkill -f "Scope.app/Contents/MacOS/Scope" 2>/dev/null
   sleep 1
-  # SingletonLock 殘留會令 CefInitialize 回 false，app 靜靜退回 StubSurface
-  # —— 那時 soak 照樣跑完，但量到的是一個空殼（2026-11-01 踩過）。
+  # 殘留的 Singleton 會令 app 靜靜退回 StubSurface，soak 會量到空殼。
   rm -f "$HOME/Library/Caches/app.scope.browser/Singleton"{Lock,Socket,Cookie} 2>/dev/null
   rm -f "$report"
 
@@ -133,12 +99,7 @@ else
 fi
 fi
 
-# `SKIP_RUN=1`：不重跑，直接判讀現有的兩份報告。
-#
-# 它有兩個用途，兩個都是真的：
-#   1. 兩天後想用同一套標準重新判讀，不必再花 20 分鐘。
-#   2. **驗這個腳本本身**：餵它兩份差距很大的假報告，它必須判 FAIL。
-#      少了這條路，這個腳本只能永遠印 PASS，而我沒有辦法知道。
+# `SKIP_RUN=1`：不重跑，直接判讀現有的兩份報告；也可以餵假報告，驗這個腳本會判 FAIL。
 if [[ "${SKIP_RUN:-}" == "1" ]]; then
   echo ""
   echo "== 跳過量測，判讀現有報告 =="
@@ -170,8 +131,7 @@ for pair in "A:$ON_REPORT:$on_code" "B:$OFF_REPORT:$off_code"; do
   fi
 done
 
-# 開關真的有生效嗎？——沒有這一步，兩邊可能都是「開」，
-# 而我會把「0 差距」寫成「觀測層免費」。
+# 先確認開關真的有生效，否則兩邊可能都是「開」。
 if [[ "${SOAK_AB_CONTROL:-}" == "1" ]]; then
   echo "  （校準模式：兩臂條件相同，跳過開關檢查）"
 elif grep -q '^AB obs on' "$ON_REPORT" 2>/dev/null && grep -q '^AB obs off' "$OFF_REPORT" 2>/dev/null; then

@@ -2,21 +2,10 @@ import AppKit
 import Browser
 import Foundation
 
-/// C5 的驗收台：系統開啟網址（預設瀏覽器那條路）。
-///
-/// 分兩種模式，因為「送網址給我們」有兩條完全不同的入口：
-///
-/// - `SCOPE_OPENURL_TEST=N`：**模擬**。直接呼叫 `OpenURLRouter.deliver`，
-///   驗「網址 → 決策 → 分頁」這一段接線（換掉空白分頁、開新分頁、
-///   忽略 `javascript:`、去重）。不需要外部程式配合，可以放進回歸。
-/// - `SCOPE_OPENURL_WARM_TEST=N`：**真實 Apple Event**。app 起好之後，
-///   外殼用 `open -a Scope <url>` 送一個真的 `GURL` 事件進來（暖啟動）。
-///   這一條驗的是「`NSAppleEventManager` 有沒有登記對、scheme 有沒有在
-///   `Info.plist` 宣告」，而那兩件事模擬測試永遠驗不到。
-///
-/// 冷啟動那一條（app 未開時 `open -a Scope <url>`）沒有環境變數可用
-/// （實測 `open` 不繼承 shell 的 env），所以由 `scripts/browser-test.sh`
-/// 直接讀會話資料庫核對。
+/// 系統開啟網址的診斷。
+/// `SCOPE_OPENURL_TEST=N`：直接呼叫 `OpenURLRouter.deliver`，驗「網址 → 決策 → 分頁」。
+/// `SCOPE_OPENURL_WARM_TEST=N`：等外部 `open -a Scope <url>` 送真的 Apple Event。
+/// 冷啟動由 `scripts/browser-test.sh` 驗，因為 `open` 不繼承 shell 的 env。
 @MainActor
 enum OpenURLDiagnostics {
 
@@ -108,8 +97,7 @@ enum OpenURLDiagnostics {
         }
         self.controller = controller
 
-        // 由已知狀態開始：一個空白分頁。其他診斷留下的分頁會令
-        // 「有沒有重用空白分頁」這一條失去意義。
+        // 由一個空白分頁開始，否則驗不到「有沒有重用空白分頁」。
         controller.debugCloseAllTabs()
         controller.openNewTab()
         guard controller.debugTabs.count == 1 else {
@@ -130,7 +118,7 @@ enum OpenURLDiagnostics {
         check(!controller.debugTabs.contains { $0.url == "about:blank" },
               "沒有留下 about:blank")
 
-        // 第二個網址：已經不是空白分頁了，一定要開新分頁。
+        // 已經不是空白分頁，一定要開新分頁。
         let b = url("https://two.example/beta")
         OpenURLRouter.shared.deliver([b])
         check(controller.debugTabs.count == 2,
@@ -142,7 +130,7 @@ enum OpenURLDiagnostics {
         check(controller.debugTabs.last?.isActive == true,
               "新分頁取得焦點（使用者按了連結就應該看到它）")
 
-        // 一次兩個：第一個前景、第二個背景。
+        // 第一個前景、第二個背景。
         let c = url("https://three.example/gamma")
         let d = url("https://four.example/delta")
         OpenURLRouter.shared.deliver([c, d])
@@ -153,13 +141,13 @@ enum OpenURLDiagnostics {
         check(controller.debugTabs[2].isActive && !controller.debugTabs[3].isActive,
               "只有第一個取得焦點（兩個都搶焦點會令使用者不知道自己在哪一頁）")
 
-        // 不認識的 scheme：不處理，也不可以開一個空白分頁。
+        // 不認識的 scheme：不處理，也不可以開空白分頁。
         let script = url("javascript:alert(1)")
         OpenURLRouter.shared.deliver([script])
         check(controller.debugTabs.count == 4,
               "javascript: 被忽略，沒有開分頁（現在 \(controller.debugTabs.count)）")
 
-        // 同一個網址送兩次（Finder 有時會這樣）：只開一個。
+        // 同一個網址送兩次只開一個。
         let e = url("https://five.example/epsilon")
         OpenURLRouter.shared.deliver([e, e])
         check(controller.debugTabs.count == 5,
@@ -183,13 +171,11 @@ enum OpenURLDiagnostics {
         }
         self.controller = controller
 
-        // 刻意令分頁數 > 1 而且不是空白頁：這樣「開新分頁」與
-        // 「換掉空白分頁」兩條路徑的結果不同，斷言才有分辨能力。
+        // 分頁數 > 1 而且不是空白頁，才分得出「開新分頁」與「換掉空白分頁」。
         controller.openNewTab(url: testPage)
         baseline = controller.debugTabs.count
 
-        // 這一行是給外殼的握手訊號：見到它才可以送 Apple Event，
-        // 否則事件可能在視窗接手之前就到（那條路徑由冷啟動測試覆蓋）。
+        // 給外殼的握手訊號：見到它才可以送 Apple Event。
         print("OPENURL-READY tabs=\(baseline)")
         poll(until: { controller.debugTabs.count > baseline },
              timeout: 25) {

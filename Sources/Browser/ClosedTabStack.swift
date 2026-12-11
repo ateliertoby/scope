@@ -27,7 +27,6 @@ struct ClosedTabStack {
     var isEmpty: Bool { records.isEmpty }
     var count: Int { records.count }
 
-    /// 推入並在超出上限時丟棄最舊的。
     mutating func push(_ record: ClosedTabRecord) {
         records.append(record)
         if records.count > limit {

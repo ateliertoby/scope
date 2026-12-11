@@ -2,37 +2,27 @@ import AppKit
 import Browser
 import SwiftUI
 
-/// 面板的狀態。
-///
-/// 與 `PaletteModel` 一樣，這裡只存狀態、不處理事件；導航邏輯在
-/// `PanelNavigator`（純值型別，有單元測試）。這樣「第 3 次點擊应该落在哪一層」
-/// 不需要開視窗就能驗。
+/// 只存狀態；導航邏輯在 `PanelNavigator`。
 @Observable
 @MainActor
 final class ObservationPanelStore {
 
-    /// 最新一份合併後的資料。nil = 連一份都還沒有（顯示「等待樣本」，不是 0）。
+    /// nil = 還沒有樣本（顯示「等待樣本」，不是 0）。
     private(set) var model: PanelModel?
 
     private(set) var navigator = PanelNavigator()
     var sortMode: PanelSortMode = .cpu
 
-    /// 最近一次「建模型 → 推給 SwiftUI → 排版」的同步耗時（毫秒）。
-    ///
-    /// 這個數字只包含**我們自己**的工作。SwiftUI 的 body 求值與繪製會被
-    /// 合併到之後的 run loop，所以它必然偏小 —— 不可以拿它來回答
-    /// 「更新一次要幾毫秒」。要回答那個問題，看 `lastSettledMilliseconds`。
+    /// 同步耗時（毫秒），不含 SwiftUI 延後的求值與繪製；完整的看 `lastSettledMilliseconds`。
     private(set) var lastUpdateMilliseconds: Double = 0
 
-    /// 由 tick 開始，到主執行緒再次空閒（SwiftUI 已完成同一輪更新）的時間。
+    /// 由 tick 到主執行緒再次空閒的時間。
     private(set) var lastSettledMilliseconds: Double = 0
 
-    /// 關閉面板。
     var onClose: (() -> Void)?
-    /// 雙擊分頁 → 切到那個分頁。
+    /// 雙擊分頁時觸發。
     var onSelectTab: ((UUID) -> Void)?
 
-    /// 目前顯示的列（已排序）。
     var visibleRows: [PanelRow] {
         model?.ranked(by: sortMode) ?? []
     }
@@ -43,13 +33,8 @@ final class ObservationPanelStore {
                                       at: snapshot.sampledAt)
         model = merged
         if let merged {
-            // 分頁被關掉時，正在看的那一層要退回總覽 —— 否則會停在一個
-            // 不存在的來源清單，而且按「返回」也回不到任何地方。
-            //
-            // **用 `openTabIDs` 而不是 `rows` 的全部 id**：網路記帳會保留
-            // 已關閉分頁的流量（總量要對得上），那些行的 id 仍然在 `rows` 裡。
-            // 用全部 id 判斷，關掉的分頁就永遠「還存在」，面板會停在它的
-            // 來源清單 —— C3 第一版就是這樣，被斷言抓到。
+            // 分頁被關掉時，正在看的那一層要退回總覽。
+            // **用 `openTabIDs` 而不是 `rows` 的 id**：`rows` 會保留已關閉分頁的流量。
             navigator.reconcile(existingTabIDs: merged.openTabIDs)
         }
     }
@@ -80,12 +65,11 @@ final class ObservationPanelStore {
         navigator.back()
     }
 
-    /// 目前在看的分頁。
     var focusedRow: PanelRow? {
         navigator.focusedTabID.flatMap { model?.row(id: $0) }
     }
 
-    /// 目前在看的那個來源（只有在 `.origin` 才有）。
+    /// 只有在 `.origin` 層才有。
     var focusedOrigin: OriginTotal? {
         guard let name = navigator.focusedOrigin,
               let row = focusedRow else { return nil }
@@ -95,7 +79,7 @@ final class ObservationPanelStore {
 
 // MARK: - 外觀
 
-/// 右側 inspector 的內容。純呈現，所有狀態都在 `ObservationPanelStore`。
+/// 右側 inspector 的內容，純呈現。
 struct ObservationPanelContent: View {
 
     @Bindable var store: ObservationPanelStore
@@ -151,8 +135,7 @@ struct ObservationPanelContent: View {
                 .help("關閉用量面板（⌘⇧E）")
             }
 
-            // 排序只在總覽顯示：在來源清單裡切「按記憶體」沒有意義，
-            // 一條按下去沒有反應的控制，看起來就是壞了。
+            // 排序只在總覽有意義。
             if isOverview {
                 Picker("", selection: $store.sortMode) {
                     ForEach(PanelSortMode.allCases, id: \.self) { mode in
@@ -169,8 +152,7 @@ struct ObservationPanelContent: View {
         .padding(.bottom, 8)
     }
 
-    /// 來源的顯示名稱：主機名（去埠）。取不到就原樣顯示 ——
-    /// 寧願看到 `data:` 這種奇怪的 origin，也不要看到一個空字串。
+    /// 主機名（去埠）；取不到就原樣顯示。
     private static func displayHost(_ origin: String) -> String {
         let host = URLSanitizer.host(origin)
         return host.isEmpty ? origin : host
@@ -309,11 +291,7 @@ struct ObservationPanelContent: View {
             Spacer(minLength: 4)
 
             VStack(alignment: .trailing, spacing: 3) {
-                // 用明確的語意色（labelColor）而不是 `.primary`：
-                // 在 `NSHostingView` 裡，`.primary` 會依 hosting view 自己判斷的
-                // 外觀解析，而那個判斷不一定跟隨外層 NSView 的深色外觀 ——
-                // 第一版截圖裡這個數字就是深色字壓在深色底上（其他文字正常，
-                // 所以只看「有沒有字」是看不出來的）。
+                // 用明確的語意色而不是 `.primary`：`NSHostingView` 判斷的外觀不一定跟隨外層的深色外觀。
                 Text(metricText(row))
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(row.state == .stale
@@ -333,7 +311,7 @@ struct ObservationPanelContent: View {
         .padding(.vertical, 7)
         .contentShape(Rectangle())
         .onTapGesture {
-            // 已關閉的分頁仍然可以進去看它下載了什麼 —— 那是它留在這裡的理由。
+            // 已關閉的分頁仍然可以進去看它下載了什麼。
             store.openOrigins(tabID: row.id)
         }
         .onTapGesture(count: 2) {
@@ -371,7 +349,7 @@ struct ObservationPanelContent: View {
         }
     }
 
-    /// 次要資訊：跟著排序模式換 —— 看 CPU 的時候想知道記憶體，反之亦然。
+    /// 跟著排序模式換。
     private func secondaryText(_ row: PanelRow) -> String {
         row.secondaryValue(for: store.sortMode)
     }
@@ -384,10 +362,7 @@ struct ObservationPanelContent: View {
         }
     }
 
-    /// 主要數字。`—` 代表量不到，**永遠不是 0**。
-    ///
-    /// 格式化邏輯在 `PanelRow.displayValue`（純邏輯，有測試）—— 寫在這裡的話，
-    /// 「nil 會不會被印成 0」就只能靠肉眼驗。
+    /// `—` 代表量不到，**永遠不是 0**。
     private func metricText(_ row: PanelRow) -> String {
         row.displayValue(for: store.sortMode)
     }
@@ -492,8 +467,7 @@ struct ObservationPanelContent: View {
                     detailRow("佔這個分頁", shareText(origin.bytes, of: row.networkBytes))
                     detailRow("關係", origin.isThirdParty ? "第三方" : "第一方")
                 } else {
-                    // 這不是錯誤，是排行榜的邊界：前 12 名以外的來源沒有名字，
-                    // 只有「其他」一個總數。要老實講，不要顯示一個 0。
+                    // 排行榜以外的來源只剩「其他」的合計，不要顯示 0。
                     Text("這個來源已經不在前 \(ObservationFeed.originsInPanel) 名，數字只剩在「其他」的合計裡。")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
@@ -572,16 +546,8 @@ struct ObservationPanelContent: View {
 
 // MARK: - AppKit 容器
 
-/// 右側 inspector 的容器視圖。
-///
-/// 三個刻意的選擇：
-/// 1. **不用 `NSPanel`**：這是主視窗內的一個區域，不是浮動視窗。用 panel 會
-///    多一個視窗要管 key status，而它本來就不應該拿到鍵盤。
-/// 2. **`acceptsFirstResponder` 保持 false**：開面板不可以搶走頁面的焦點。
-///    使用者按 ⌘⇧E 是想「看」數字，不是想離開正在打字的欄位。
-/// 3. **寬度由 `BrowserRootView` 決定**：它手算佈局，面板出現時把內容區
-///    真的推窄（而不是蓋在上面）—— 蓋上去會令右邊的內容永遠看不到，
-///    而那是「用量面板」最不應該做的事。
+/// 右側 inspector 的容器，寬度由 `BrowserRootView` 決定（把內容區推窄）。
+/// **`acceptsFirstResponder` 保持 false**：開面板不可以搶走頁面的焦點。
 @MainActor
 final class ObservationPanelView: NSView {
 
@@ -600,14 +566,7 @@ final class ObservationPanelView: NSView {
         layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
 
         hosting.autoresizingMask = [.width, .height]
-        // **一定要手動把外觀傳下去。**
-        //
-        // `NSHostingView` 沒有被加入視窗之前，`effectiveAppearance` 是 app 的
-        // 預設值；之後也不會自動跟隨外層 NSView。結果是：我們的圖層用
-        // `windowBackgroundColor`（深色），而裡面的 SwiftUI 以為自己在淺色模式
-        // —— 分段控制變成淺底、`.primary` 文字變成深色（深色字壓在深色底上）。
-        //
-        // 這個 bug 只有看截圖才發現得到（文字仍然「有畫出來」）。
+        // **一定要手動把外觀傳下去**：`NSHostingView` 不會自動跟隨外層，深色模式下會變成深色字壓深色底。
         hosting.appearance = NSApp.effectiveAppearance
         addSubview(hosting)
 
@@ -624,17 +583,12 @@ final class ObservationPanelView: NSView {
 
     override var acceptsFirstResponder: Bool { false }
 
-    /// 加入視窗之後再同步一次外觀。
-    ///
-    /// init 的時候 `effectiveAppearance` 還不是視窗的（視窗可能未建立），
-    /// 而 `NSHostingView` **不會**自己跟隨加入後的變化 —— 只在 init 設一次
-    /// 是不夠的，必須在這裡補。
+    /// init 時還沒有視窗的外觀，加入視窗之後要再同步一次。
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         hosting.appearance = effectiveAppearance
     }
 
-    /// 診斷用：面板與 hosting view 的外觀。
     var debugAppearance: String {
         "panel=\(effectiveAppearance.name.rawValue) hosting=\(hosting.effectiveAppearance.name.rawValue)"
     }
@@ -649,9 +603,7 @@ final class ObservationPanelView: NSView {
         super.viewDidChangeEffectiveAppearance()
         layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
         separator.layer?.backgroundColor = NSColor.separatorColor.cgColor
-        // 跟隨系統切換深／淺色。少了這一行，使用者在面板開著時切換外觀，
-        // 面板會停在舊的那一套顏色，而下一次啟動又會「好了」——
-        // 這種 bug 幾乎不可能被重現。
+        // 跟隨系統切換深／淺色。
         hosting.appearance = effectiveAppearance
     }
 }

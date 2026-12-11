@@ -2,7 +2,7 @@ import Content
 import CoreGraphics
 import Foundation
 
-/// 視口機型（M6 M1）。rawValue 是對外（CLI／bridge）的名字。
+/// rawValue 是對外（CLI／bridge）的名字。
 public enum ViewportPreset: String, Sendable, Codable, Equatable, CaseIterable {
     case desktop
     case iphone
@@ -23,12 +23,11 @@ public enum ViewportPreset: String, Sendable, Codable, Equatable, CaseIterable {
     }
 }
 
-/// 一個分頁的視口設定。純資料：怎樣套用到引擎是 `ContentSurface` 的事，
-/// 視窗怎樣跟著變是 `ViewportWindowSizing` 的事。
+/// 一個分頁的視口設定（純資料）。
 public struct ViewportProfile: Sendable, Codable, Equatable {
 
     public let preset: ViewportPreset
-    /// 未旋轉的寬／高（CSS px）。桌面是 0。旋轉後的值用 `effectiveWidth`／`effectiveHeight`。
+    /// 未旋轉的 CSS px；桌面是 0。旋轉後的值用 `effectiveWidth`／`effectiveHeight`。
     public let width: Int
     public let height: Int
     public let deviceScaleFactor: Double
@@ -64,12 +63,12 @@ public struct ViewportProfile: Sendable, Codable, Equatable {
             + "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1"
         static let ipad = "Mozilla/5.0 (iPad; CPU OS 18_5 like Mac OS X) "
             + "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1"
-        /// Chrome 版本與 vendor/cef 的 Chromium 同一個主版本。
+        /// 主版本要與 vendor/cef 的 Chromium 相同。
         static let pixel = "Mozilla/5.0 (Linux; Android 15; Pixel 9) "
             + "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Mobile Safari/537.36"
     }
 
-    /// `.custom` 沒有自己的尺寸，用 iPhone 的尺寸起步；要指定尺寸用 `custom(width:height:)`。
+    /// `.custom` 在這裡用 iPhone 的尺寸；要指定尺寸用 `custom(width:height:)`。
     public static func preset(_ preset: ViewportPreset, landscape: Bool = false) -> ViewportProfile {
         func mobile(_ width: Int, _ height: Int, _ scale: Double, _ userAgent: String) -> ViewportProfile {
             ViewportProfile(preset: preset, width: width, height: height, deviceScaleFactor: scale,
@@ -99,7 +98,7 @@ public struct ViewportProfile: Sendable, Codable, Equatable {
     public static func parse(_ raw: String, landscape: Bool = false) -> ViewportProfile? {
         let name = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if name == "mobile" { return .preset(.iphone, landscape: landscape) }
-        // 單寫 "custom" 沒有尺寸，不算一個答案。
+        // 單寫 "custom" 沒有尺寸，當成認不出。
         if let known = ViewportPreset(rawValue: name), known != .custom {
             return .preset(known, landscape: landscape)
         }
@@ -131,7 +130,7 @@ public struct ViewportProfile: Sendable, Codable, Equatable {
                                touchEnabled: touchEnabled)
     }
 
-    /// 給內容層的模擬參數（已旋轉）。桌面 = `nil` = 不模擬。
+    /// 已旋轉的模擬參數；桌面是 `nil`（不模擬）。
     public var emulation: ViewportEmulation? {
         guard !isDesktop else { return nil }
         return ViewportEmulation(width: effectiveWidth, height: effectiveHeight,
@@ -140,7 +139,7 @@ public struct ViewportProfile: Sendable, Codable, Equatable {
     }
 }
 
-/// 「視窗包住手機視口」的純幾何（AppKit 座標：左下原點）。
+/// 視窗包住手機視口的純幾何（AppKit 座標：左下原點）。
 public enum ViewportWindowSizing {
 
     public static let minimumWidth: CGFloat = 360
@@ -148,15 +147,14 @@ public enum ViewportWindowSizing {
 
     /// - Parameters:
     ///   - chromeHeight: titlebar + 分頁列 + 工具列。
-    ///   - anchorLeftEdge: `true` 固定左緣。`false` 目前同樣固定左上角（M6 規格如此），
-    ///     留給 M2 的停靠決定其他錨點。
+    ///   - anchorLeftEdge: 目前沒有作用：兩種值都固定左上角。
     public static func targetWindowFrame(current: CGRect, visibleScreen: CGRect,
                                          chromeHeight: CGFloat, viewport: ViewportProfile,
                                          anchorLeftEdge: Bool) -> CGRect {
         let width = min(max(CGFloat(viewport.effectiveWidth), minimumWidth), visibleScreen.width)
         let height = max(min(CGFloat(viewport.effectiveHeight) + chromeHeight, visibleScreen.height),
                          minimumHeight)
-        // 先夾左／下，再夾右／上：螢幕比最小高度還矮時，保住上緣（紅綠燈與工具列）。
+        // 先夾左／下，再夾右／上：螢幕比最小高度還矮時，保住上緣。
         let x = max(min(current.minX, visibleScreen.maxX - width), visibleScreen.minX)
         let y = min(max(current.maxY - height, visibleScreen.minY), visibleScreen.maxY - height)
         return CGRect(x: x, y: y, width: width, height: height)

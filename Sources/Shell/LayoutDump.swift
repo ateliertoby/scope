@@ -1,15 +1,8 @@
 import AppKit
 import CEFContent
 
-/// 佈局診斷。
-///
-/// 兩個入口：
-///  - `--dump-layout`：不開視窗迴圈，建好視窗、開 10 個 tab 後印出視圖樹並結束。
-///  - `SCOPE_DUMP_AFTER=<秒>`：正常啟動，N 秒後印出**真實運行中**的視圖樹並結束。
-///
-/// 為什麼要兩個：無頭模式算出來的佈局可能與畫面實際顯示不同（約束在視窗上屏後
-/// 才最終確定）。第一次就撞到這個差異 —— headless 說 tab strip 貼在 titlebar 之下，
-/// 實機卻是內容區蓋住它。所以診斷必須能在真實狀態下取樣。
+/// 佈局診斷：`--dump-layout` 在無頭模式印視圖樹；`SCOPE_DUMP_AFTER=<秒>` 在真實運行中印。
+/// 約束在視窗上屏後才最終確定，所以兩者的結果可能不同。
 @MainActor
 enum LayoutDump {
 
@@ -34,13 +27,8 @@ enum LayoutDump {
         exit(0)
     }
 
-    /// 印出選單在指定分頁數下的實際啟用狀態（`SCOPE_DUMP_TABS`）。
-    ///
-    /// 必須在**真實運行**才準確：無 key window 時，nil-target 的動作找不到 responder，
-    /// 全部項目都會灰 —— 我最初兩次實作都量到這個假結果。
-    ///
-    /// 而 `NSApp.activate` 是**異步**的：activate 完同一個 run loop turn 內讀
-    /// `keyWindow` 仍然是 nil。所以「啟用 + 開 tab」與「量測」必須分成兩個 timer。
+    /// 印出選單在指定分頁數下的啟用狀態（`SCOPE_DUMP_TABS`）。沒有 key window 時全部項目都會灰。
+    /// `NSApp.activate` 是異步的，所以「啟用 + 開 tab」與「量測」必須分成兩個 timer。
     static func scheduleLiveMenuDump(after seconds: Double) {
         let target = Int(ProcessInfo.processInfo.environment["SCOPE_DUMP_TABS"] ?? "1") ?? 1
 
@@ -63,19 +51,15 @@ enum LayoutDump {
 
         Timer.scheduledTimer(withTimeInterval: seconds + 0.6, repeats: false) { _ in
             MainActor.assumeIsolated {
-                // 每個進程只 dump 一次：`NSMenu.update()` 會令 AppKit 重複注入
-                // 系統項目（自動填入／聽寫／表情符號），dump 兩次會看到重複。
+                // 每個進程只 dump 一次：`NSMenu.update()` 會令 AppKit 重複注入系統項目。
                 dumpMenus(label: "\(target) 個分頁")
                 exit(0)
             }
         }
     }
 
-    /// 開命令面板並檢查焦點是否真的落在輸入框。
-    ///
-    /// 這是 C5 唯一無法用肉眼以外方式驗證的關鍵點：`NSPanel` 是 borderless，
-    /// 預設不能成為 key window；而 SwiftUI 的 TextField 是否取得 field editor
-    /// 也只能靠 firstResponder 判斷。若不是 NSTextView，打字就不會進輸入框。
+    /// 開命令面板並檢查焦點：borderless `NSPanel` 預設不能成為 key window，
+    /// first responder 不是 NSTextView 就代表打字進不了輸入框。
     static func scheduleLivePaletteDump(after seconds: Double) {
         Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { _ in
             MainActor.assumeIsolated {
@@ -110,14 +94,8 @@ enum LayoutDump {
         }
     }
 
-    /// 診斷用：`SCOPE_SEND_KEYS="t,w,w"` —— 代你按 ⌘T／⌘W，驗證選單快捷鍵真的走通。
-    ///
-    /// 為什麼要這個：⌘T 冇反應這類問題，根因通常在 **responder chain 斷了**
-    /// （選單項目是 nil-target，找不到實作它的 responder 就會被灰掉，按鍵等於
-    /// 沒按）。而這個鏈是否完整，只有真的送一次 key equivalent 才驗得到。
-    ///
-    /// 用 `mainMenu.performKeyEquivalent(with:)` 而不是 CGEvent：不需要
-    /// Accessibility 權限，也不會移動你的游標或打進別的 app。
+    /// `SCOPE_SEND_KEYS="t,w,w"`：送 ⌘T／⌘W，驗證選單快捷鍵的 responder chain。
+    /// 用 `performKeyEquivalent` 而不是 CGEvent，不需要 Accessibility 權限。
     static func scheduleKeySequence(after seconds: Double, keys: [String], interval: Double = 1.2) {
         for (index, key) in keys.enumerated() {
             Timer.scheduledTimer(withTimeInterval: seconds + Double(index) * interval, repeats: false) { _ in
@@ -134,10 +112,7 @@ enum LayoutDump {
                         exit(2)
                     }
 
-                    // 送鍵之前一定要確保 key window：nil-target 的選單動作由
-                    // **key window** 的 responder chain 找 target。視窗不是 key
-                    // 時 `performKeyEquivalent` 照樣回 true，但動作沒有人接 ——
-                    // 看起來就是「⌘T 被攔了，但分頁數不變」，而產品其實沒壞。
+                    // 先確保 key window：否則 `performKeyEquivalent` 照樣回 true，但動作沒有人接。
                     WindowActivation.ensureKey(window) {
                         let responder = window.firstResponder
                         let responderName = responder.map { String(describing: type(of: $0)) } ?? "nil"
@@ -147,12 +122,8 @@ enum LayoutDump {
                         print("key-test: ⌘\(key.uppercased()) handled=\(handled)"
                               + " 之後 分頁數=\(controller.tabCount)")
 
-                        // 再讀一次（0.4 秒後）與即時值並排。
-                        //
-                        // 為什麼需要：`分頁數=0` 有兩種完全不同的原因 ——
-                        // 「根本沒有建立」與「建立了又立刻被關掉」。只讀即時值
-                        // 分不出來，而兩種原因要查的地方完全不同。
-                        // 另外印出視窗數：如果有第二個視窗，即時值可能讀錯視窗。
+                        // 0.4 秒後再讀一次，分辨「根本沒有建立」與「建立了又立刻被關掉」。
+                        // 同時印視窗數，避免讀錯視窗。
                         Timer.scheduledTimer(withTimeInterval: 0.4, repeats: false) { _ in
                             MainActor.assumeIsolated {
                                 let allTabs = NSApp.windows
@@ -169,19 +140,10 @@ enum LayoutDump {
         }
     }
 
-    /// 診斷用：`SCOPE_FOCUS_SWITCH_TEST=N` —— 分頁切換之後，鍵盤焦點有沒有跟著走。
-    ///
-    /// 這是 C2 真正會壞的那條路：切換分頁只是把舊 view 隱藏、新 view 顯示，
-    /// 但 **first responder 不會自動跟著換**。如果它留在已隱藏的那個分頁上，
-    /// 使用者打字就會打進一個看不見的頁面 —— 沒有錯誤、沒有 beep，只是沒反應。
-    ///
-    /// 單一分頁的焦點測試（`SCOPE_INPUT_TEST`）抓不到這個：CEF 在建立 browser
-    /// 時會自己搶焦點，所以「只有一個分頁」的情況下舊 code 也會綠。
+    /// `SCOPE_FOCUS_SWITCH_TEST=N`：分頁切換之後，first responder 有沒有跟著走。
+    /// 單一分頁驗不到：CEF 建立 browser 時會自己搶焦點。
     static func scheduleFocusSwitchTest(after seconds: Double) {
-        // 不可以直接排 Timer：這個函式是在 `boot()` 裡呼叫的，那時
-        // `CefInitialize`（~0.6s）與視窗建立都還沒發生，run loop 一開波
-        // 就會把「已經到期」的 timer 一次過補跑 —— 實測第一版就是這樣，
-        // 三個步驟在同一毫秒觸發，量到的分頁數全部錯位。
+        // 不可以直接排 Timer：`CefInitialize` 期間到期的 timer 會在 run loop 恢復時一次過補跑。
         waitForBrowserWindow { controller, window in
             scheduleFocusSteps(controller: controller, window: window, after: seconds)
         }
@@ -213,13 +175,8 @@ enum LayoutDump {
     private static func scheduleFocusSteps(controller: BrowserWindowController,
                                            window: NSWindow,
                                            after seconds: Double) {
-        // 一步一步串起來，不是一次過排一堆 timer。
-        //
-        // 為什麼：`CefRunMessageLoop` 啟動之後，第一次為新 profile 建立
-        // renderer 會阻塞主執行緒約 2–3 秒。一次過排的 timer 會在那段期間
-        // 全部到期，run loop 一恢復就一次過補跑 —— 三個步驟落在同一毫秒，
-        // 量到的分頁數全部錯位（第一版就是這樣）。
-        // 串起來之後每一步都等前一步「完成 + 0.6s」，阻塞只會令它變慢，不會亂序。
+        // 逐步串起來，不可以一次過排 timer：第一次建立 renderer 會阻塞主執行緒 2–3 秒，
+        // 之後全部 timer 會在同一刻補跑。
         runFocusStep(0, steps: [
             (nil, "初始（1 個分頁）"),
             ("t", "⌘T 開第二個分頁"),
@@ -248,7 +205,7 @@ enum LayoutDump {
                 if let key {
                     _ = sendCommandKey(key, in: window)
                 }
-                // 讓選單動作與 CEF 的焦點回呼跑完再量。
+                // 等選單動作與 CEF 的焦點回呼跑完。
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
                     MainActor.assumeIsolated {
                         reportFocus(label, controller: controller, window: window)
@@ -260,11 +217,8 @@ enum LayoutDump {
         }
     }
 
-    /// 診斷用：`SCOPE_OMNIBOX_TEST=N` —— 網址欄的完整路徑。
-    ///
-    /// 驗四件事：⌘L 之後焦點在輸入框、Enter 之後網址欄收起、網址真的載入了、
-    /// 焦點交回頁面。第三點只看 `currentURL`（`load()` 會立即設定），所以
-    /// 不依賴網絡 —— 沒有網也一樣能斷言。
+    /// `SCOPE_OMNIBOX_TEST=N`：⌘L 的焦點、Enter 之後收起、網址載入、焦點交回頁面。
+    /// 只看 `currentURL`，所以不依賴網絡。
     static func scheduleOmniboxTest(after seconds: Double) {
         waitForBrowserWindow { controller, window in
             DispatchQueue.main.asyncAfter(deadline: .now() + max(seconds, 1.0)) {
@@ -331,8 +285,7 @@ enum LayoutDump {
         let inside = isInside(responder, content)
         let responderName = responder.map { String(describing: type(of: $0)) } ?? "nil"
         let index = controller.debugActiveIndex.map { String($0 + 1) } ?? "-"
-        // 0 個分頁時「焦點在內容」不適用：沒有內容，first responder 是 nil
-        // 才是正確的。這一條不可以當成失敗，否則回歸會永遠紅。
+        // 0 個分頁時沒有內容可以取得焦點，first responder 是 nil 才正確。
         if controller.tabCount == 0 {
             print("focus-test: t=\(stamp()) \(label)｜分頁=0｜無分頁，焦點不適用")
             return
@@ -355,11 +308,7 @@ enum LayoutDump {
         return false
     }
 
-    /// 送一個 ⌘ 快捷鍵，走的是主選單的 key equivalent 路徑。
-    ///
-    /// `internal` 而非 private：C4 的導航診斷（`NavigationDiagnostics`）也要用
-    /// 它驗 ⌘1–⌘9，而那一條路徑必須與真人按鍵完全相同（nil-target 動作要靠
-    /// key window 的 responder chain 找 target）。
+    /// 經主選單的 key equivalent 送一個 ⌘ 快捷鍵，與真人按鍵同路。`NavigationDiagnostics` 也會用。
     static func sendCommandKey(_ key: String, in window: NSWindow) -> Bool {
         guard let event = NSEvent.keyEvent(
             with: .keyDown,
@@ -378,16 +327,10 @@ enum LayoutDump {
         return NSApp.mainMenu?.performKeyEquivalent(with: event) ?? false
     }
 
-    /// 診斷用：`SCOPE_CLOSE_TAB_AFTER=N` —— N 秒後開一個分頁（⌘T），
-    /// 再 1 秒後關掉它（⌘W），再 3 秒後印狀態並退出。
-    ///
-    /// 這一條在追一個真實 bug：⌘T 之後關分頁會令 app 消失，但沒有留下
-    /// crash report（CEF 有自己的 crash handler）。所以要有一個能重跑、
-    /// 而且會停在崩潰前後的確定性路徑。
+    /// `SCOPE_CLOSE_TAB_AFTER=N`：N 秒後 ⌘T，再 ⌘W，最後印狀態並退出。
+    /// 用來重現開關分頁時的崩潰，CEF 的 crash handler 不會留下系統 crash report。
     static func scheduleTabChurn(after seconds: Double) {
-        // 關閉時機可調：`SCOPE_CHURN_GAP=0` 是「同一個 turn，建立途中就關」
-        // —— use-after-free 的那條路徑（實測未修時退出碼 139）。
-        // 預設 1.5s 是「已經建立完成」的普通情況。
+        // `SCOPE_CHURN_GAP=0`：browser 建立途中就關，走 use-after-free 那條路徑。預設是建立完成之後才關。
         let gap = ProcessInfo.processInfo.environment["SCOPE_CHURN_GAP"].flatMap(Double.init) ?? 1.5
 
         Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { _ in
@@ -403,12 +346,7 @@ enum LayoutDump {
                 controller.openNewTab()
                 print("tab-churn: 開完之後 window visible=\(controller.window?.isVisible ?? false)")
 
-                // gap == 0：同一個 run loop turn 內立刻關掉。
-                //
-                // 這是唯一能穩定踩到「`CreateBrowser` 在途」那條路徑的方法：
-                // `OnAfterCreated` 通常在 20ms 內就到了（about:blank 很快），
-                // 用任何正數的 delay 都會晚於它。同一個 turn 內關，`_creating`
-                // 必定仍然是 true。
+                // 必須在同一個 run loop turn 內關：`OnAfterCreated` 很快就到，任何正數 delay 都會太遲。
                 if gap <= 0 {
                     print("tab-churn: 立即關掉（同一 turn，browser 應仍在建立中）")
                     controller.debugCloseActiveTab()
@@ -433,8 +371,7 @@ enum LayoutDump {
             }
         }
 
-        // 再關一次：把最後一個分頁也關掉（分頁數 0）。這條路會走到
-        // `container.hideAll()`，是另一個容易出錯的狀態。
+        // 再關一次，去到 0 個分頁，會走 `container.hideAll()`。
         Timer.scheduledTimer(withTimeInterval: seconds + 3, repeats: false) { _ in
             MainActor.assumeIsolated {
                 guard let controller = NSApp.windows
@@ -459,8 +396,7 @@ enum LayoutDump {
     }
 
     private static func dumpMenus(label: String) {
-        // 從 shell 直接執行的 GUI app 不一定被啟用；未被啟用時沒有 key window，
-        // nil-target 的項目會全部灰掉。強制啟用，否則量到的是「視窗沒焦點」而不是驗證邏輯。
+        // 由 shell 執行的 GUI app 不一定被啟用；沒有 key window 的話，nil-target 的項目會全部變灰。
         NSApp.activate(ignoringOtherApps: true)
         NSApp.windows.first(where: { $0.isVisible })?.makeKeyAndOrderFront(nil)
 
@@ -470,11 +406,8 @@ enum LayoutDump {
         }
         main.update()
 
-        // ⚠️ `main.update()` 之後讀 `item.isEnabled` **不一定**反映剛剛的驗證：
-        // 實測關掉最後一個分頁之後，這裡仍然讀到「關閉分頁 ON」，但同一刻
-        // `SCOPE_MENU_TRACE` 顯示 `validateMenuItem` 回的是 false。
-        // 所以這份 dump 只作參考；要判斷驗證真假，看 controller 的 state
-        // （下面這行）或 `SCOPE_MENU_TRACE` 的 validate 記錄。
+        // `main.update()` 之後的 `item.isEnabled` 不一定反映最新的驗證，只作參考；
+        // 要判斷真假，看 controller 的 state 或 `SCOPE_MENU_TRACE`。
         if let controller = NSApp.windows
             .compactMap({ $0.windowController as? BrowserWindowController })
             .first {
@@ -517,11 +450,7 @@ enum LayoutDump {
         return label
     }
 
-    /// 診斷用：`SCOPE_OPEN_PANEL=1` 時在 N 秒後打開用量面板（不退出）。
-    ///
-    /// 為什麼需要：面板的外觀只有人看得出來，而 `⌘⇧E` 在自動化裡送不到
-    /// （需要 Accessibility 權限）。這條路徑與選單項一樣走
-    /// `debugSetObservationPanel`。
+    /// `SCOPE_OPEN_PANEL=1`：N 秒後打開用量面板（不退出），供人工檢查外觀。
     static func schedulePanelOpen(after seconds: Double = 3) {
         Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { _ in
             MainActor.assumeIsolated {
@@ -535,10 +464,7 @@ enum LayoutDump {
         }
     }
 
-    /// 診斷用：`SCOPE_VISIT_SITES="url1,url2"` —— 開機幾秒後開幾個真網站。
-    ///
-    /// 用途只有一個：令截圖／人工檢查看得到「有數字的」用量面板。
-    /// 預設那一版只有一個 about:blank，面板永遠是 1 行 0%。
+    /// `SCOPE_VISIT_SITES="url1,url2"`：啟動後開幾個真網站，令用量面板有數字可看。
     static func scheduleSiteOpen(_ raw: String, after seconds: Double = 3) {
         Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { _ in
             MainActor.assumeIsolated {
@@ -554,10 +480,8 @@ enum LayoutDump {
         }
     }
 
-    /// 診斷用：`SCOPE_DRILL_PANEL=origins|origin` —— 開機幾秒後在面板裡點進去。
-    ///
-    /// 與 `schedulePanelOpen` 分開、而且晚 2 秒：SwiftUI 的 body 求值在
-    /// 下一個 run loop 才發生，同一刻「鑽進去然後截圖」會拍到上一層。
+    /// `SCOPE_DRILL_PANEL=origins|origin`：在面板裡點進去。
+    /// 要比 `schedulePanelOpen` 遲：SwiftUI 的 body 在下一個 run loop 才求值。
     static func schedulePanelDrill(_ depth: String, after seconds: Double = 5) {
         Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { _ in
             MainActor.assumeIsolated {
@@ -573,25 +497,17 @@ enum LayoutDump {
         }
     }
 
-    /// 在真實運行中安排一次 dump。
     static func scheduleLiveDump(after seconds: Double) {
         Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { _ in
             MainActor.assumeIsolated {
                 print("== live（已上屏 \(seconds)s）==")
                 if let window = NSApp.windows.first(where: { $0.isVisible }) ?? NSApp.windows.first {
-                    // 診斷用：`SCOPE_SHOW_OMNIBOX=1` 時先顯示網址欄再截圖。
-                    // 網址欄是純 AppKit，`cacheDisplay` 拍得到（CEF 內容拍不到）。
+                    // `SCOPE_SHOW_OMNIBOX=1`：先顯示網址欄再截圖（AppKit 內容，`cacheDisplay` 拍得到）。
                     if ProcessInfo.processInfo.environment["SCOPE_SHOW_OMNIBOX"] != nil,
                        let controller = window.windowController as? BrowserWindowController {
                         controller.debugShowOmnibox()
                     }
-                    // 注意：面板的開啟與鑽取**不在這裡做**。
-                    //
-                    // 原因：SwiftUI 的 body 求值在下一個 run loop 才發生，
-                    // 在同一個時間點「鑽進去然後立刻截圖」會拍到上一層
-                    // （第一次就是這樣，截圖顯示總覽，看起來像鑽取壞了）。
-                    // 所以改用時間線：`SCOPE_OPEN_PANEL` 3 秒開面板、
-                    // `SCOPE_DRILL_PANEL` 5 秒鑽進去，18 秒才截圖。
+                    // 面板的開啟與鑽取不可以在這裡做：SwiftUI 下一個 run loop 才求值，截圖會拍到上一層。
                     report(window: window)
                     if let dir = ProcessInfo.processInfo.environment["SCOPE_SNAPSHOT"] {
                         snapshot(window: window, into: dir)
@@ -606,13 +522,10 @@ enum LayoutDump {
 
     // MARK: - 截圖（不需要螢幕錄製權限）
 
-    /// 用 view 自己的 `cacheDisplay` 渲染成 PNG。
-    ///
-    /// 這比 `screencapture` 可靠：不需要 Screen Recording 權限，
-    /// 而且是「AppKit 認為應該畫出來的東西」，正好用來判斷是繪製問題還是遮蓋問題。
+    /// 用 `cacheDisplay` 渲染成 PNG，不需要 Screen Recording 權限，可以分辨繪製問題與遮蓋問題。
     private static func snapshot(window: NSWindow, into dir: String) {
         guard let root = window.contentView else { return }
-        // 快照前先強制 layout + display，否則 layer 內容可能還沒生成。
+        // 先強制 layout + display，否則 layer 內容可能還沒生成。
         root.layoutSubtreeIfNeeded()
         root.displayIfNeeded()
 
@@ -636,10 +549,7 @@ enum LayoutDump {
         }
     }
 
-    /// 直接渲染 layer tree。
-    ///
-    /// `cacheDisplay` 對 layer-backed 的子視圖不可靠（會漏掉），所以另外用
-    /// `CALayer.render(in:)` 渲一次 —— 這一張才接近視窗實際合成的結果。
+    /// 直接渲染 layer tree：`cacheDisplay` 會漏掉 layer-backed 的子視圖。
     private static func writeLayerTree(_ view: NSView, scale: CGFloat, to url: URL) {
         guard let layer = view.layer else {
             print("layer 樹渲染略過：\(type(of: view)) 沒有 layer（wantsLayer=\(view.wantsLayer)）")

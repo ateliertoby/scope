@@ -1,22 +1,9 @@
 #!/bin/bash
-#
-# 與 Chrome Task Manager 對照（M2 C4 的退出條件）。
-#
+# 與 Chrome Task Manager 對照。Chrome 的數字要人手讀：自動化環境起不到它的 renderer sandbox。
 # 用法：
-#   ./scripts/compare-chrome.sh --init docs/reports/2026-11-04-observability.json
-#       → 由我們的報告產生一份工作表（Scope 那一半已經填好）
-#   ./scripts/compare-chrome.sh docs/reports/2026-11-04-chrome-compare.csv
-#       → 讀你填好的工作表，算差距，印出 PASS／FAIL
-#
-# 為什麼要人手工讀 Chrome 的數字：
-#   在自動化環境裡啟動 Chrome，它的 renderer sandbox 起不來
-#   （`Failed to initialize sandbox. Operation not permitted`），
-#   所以由程式代讀是做不到的。計劃 §8 本來就寫了這一步需要人。
-#
-# 方法（計劃 §8 預先寫死，不是現在才挑）：
-#   5 個不同 site、一 tab 一 site；靜置 30 秒；各取 60 秒中位數；
-#   每行 |Scope − Chrome| / Chrome；判定：中位數 ≤ 20% 且最大單項 ≤ 30%。
-#   兩邊都用單核百分比，不除以核數。
+#   ./scripts/compare-chrome.sh --init <報告.json>    # 產生工作表（Scope 那一半已填好）
+#   ./scripts/compare-chrome.sh <工作表.csv>          # 算差距，印出 PASS／FAIL
+# 判定：|Scope − Chrome| / Chrome 的中位數 ≤ 20%，而且最大單項 ≤ 30%。CPU 用單核百分比。
 set -euo pipefail
 
 cd "$(dirname "$0")/.."

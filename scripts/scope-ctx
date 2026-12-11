@@ -707,7 +707,7 @@ def cmd_screenshot(args):
     save_png(path, args.out or DEFAULT_SCREENSHOT)
 
 
-# --- 互動快照（M5 M2）---
+# --- 互動快照 ---
 
 def snapshot_line(el):
     kind = one_line(el.get("tag") or "?", 20)
@@ -752,9 +752,9 @@ def cmd_snapshot(args):
         print("(truncated)")
 
 
-# --- Autopilot 分頁（M5 M1）---
+# --- Autopilot 分頁 ---
 
-# --- 停靠與視口（M6 M2）---
+# --- 停靠與視口 ---
 
 def detect_anchor_pid():
     """由父行程往上找宿主 GUI app（終端機／IDE）的 PID；找不到回 None（Scope 會用最前面的視窗）。"""
@@ -1006,7 +1006,7 @@ def cmd_release(args):
           f"(control={one_line(tab.get('control', '?'), 12)})")
 
 
-# --- 結構化動作（M5 M2）---
+# --- 結構化動作 ---
 
 def act(args, body):
     data = request(f"/tabs/{tab_id(args.tab)}/act", method="POST", body=body)
@@ -1048,7 +1048,7 @@ def cmd_wait(args):
     act(args, {"action": "wait", "ms": args.ms})
 
 
-# --- 批註（M4 M3）---
+# --- 批註 ---
 
 def pin_id(raw):
     if not PIN_ID.match(raw or ""):

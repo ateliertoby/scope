@@ -1,19 +1,7 @@
 import AppKit
 
 /// 有 snapshot 的休眠分頁。
-///
-/// 與 `HibernatedSurface` 的分工：那一個是「冇圖的文字卡片」，這一個是
-/// 「有圖的卡片」。刻意分成兩個型別而不是「一個 optional image」：
-///
-/// - layout 不同（有圖時標題要壓在圖上面，冇圖時要居中）；
-/// - 診斷要分得出「降級路徑」（D2 要求刻意走它）；
-/// - 「有圖」這條路的成本（解碼 14MB bitmap）只會發生在這一個型別身上，
-///   寫在同一個 class 裡就會變成「每個休眠分頁都拿著一個 optional 圖」。
-///
-/// **不持有解碼後的點陣圖**（D10）：2360×1520×4 ≈ 14MB，9 個休眠分頁就是
-/// 126MB —— G5 的 30MB 預算會直接爆掉，而且那些圖 99% 的時間沒有人看。
-/// 所以這裡只持有「檔名 + 一個讀檔的閉包」，`viewDidMoveToWindow` 才真的解碼，
-/// 而且離開視窗就立刻放掉。
+/// 只持有讀圖的閉包，不長期持有解碼後的點陣圖（每張約 14MB）：進入視窗才解碼，離開就放掉。
 @MainActor
 public final class SnapshotSurface: NSView, DormantSurface {
 
@@ -26,8 +14,7 @@ public final class SnapshotSurface: NSView, DormantSurface {
     public var canGoForward: Bool { false }
     public var title: String? { hibernatedState?.title ?? currentURL?.host() }
 
-    /// 讀圖。由殼層注入（`SnapshotStore.read`），因為 Content 不應該知道
-    /// 快照存在磁碟哪裡。
+    /// 由殼層注入（`SnapshotStore.read`），Content 不知道快照存在哪裡。
     private let imageProvider: () -> CGImage?
 
     private let imageView = NSImageView()
@@ -36,11 +23,10 @@ public final class SnapshotSurface: NSView, DormantSurface {
     private let urlLabel = NSTextField(labelWithString: "")
     private let hintLabel = NSTextField(labelWithString: "休眠中 · 切換到這個分頁時才會載入")
 
-    /// 現在手上這張解碼後的圖（`nil` = 未解碼或者已放掉）。
+    /// `nil` = 未解碼或者已放掉。
     private var decoded: CGImage?
 
-    /// 診斷用：解碼過幾次、放掉過幾次。兩個數字都要 > 0 才證明
-    /// 「用到才解碼、離開就放掉」真的在運作 —— 只看「有沒有圖」驗不到後半句。
+    /// 診斷用：解碼與放掉的次數。
     public private(set) var debugDecodeCount = 0
     public private(set) var debugReleaseCount = 0
 
@@ -64,7 +50,7 @@ public final class SnapshotSurface: NSView, DormantSurface {
         imageView.translatesAutoresizingMaskIntoConstraints = false
         imageView.imageScaling = .scaleProportionallyUpOrDown
         imageView.wantsLayer = true
-        // 圖未解碼時底色仍然要是「一張頁」的顏色，不是視窗灰。
+        // 圖未解碼時的底色。
         imageView.layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
 
         scrim.translatesAutoresizingMaskIntoConstraints = false
@@ -159,7 +145,7 @@ public final class SnapshotSurface: NSView, DormantSurface {
 
     // MARK: - ContentSurface
 
-    /// 對休眠分頁呼叫 `load` 只更新顯示，**不會**載入（同 `HibernatedSurface`）。
+    /// 只更新顯示，**不會**載入（同 `HibernatedSurface`）。
     public func load(_ url: URL) {
         guard url != currentURL else { return }
         currentURL = url

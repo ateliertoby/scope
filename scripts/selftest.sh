@@ -1,12 +1,6 @@
 #!/bin/bash
-# 跑 C0 的驗收：組一個含 CEF 的 Scope.app，然後在裡面跑自我測試。
-#
+# 組一個含 CEF 的 Scope.app，然後在裡面跑自我測試。
 # 用法： ./scripts/selftest.sh [debug|release]
-#
-# 為什麼要一個獨立腳本：自我測試的執行檔叫 ScopeSelfTest，而 CEF 是用
-# **進程名**去拼 helper 名字的，所以要額外造一組 ScopeSelfTest Helper*.app。
-# 這件事只在診斷時需要，正式 build 不應該有那些多餘的 bundle。
-#
 # 退出碼：0 = 全綠；1 = 有檢查失敗；2 = 環境限制 exec（結果不可信，不是程式錯）
 
 set -euo pipefail

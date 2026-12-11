@@ -1,17 +1,7 @@
 #!/bin/zsh
-# Xcode 就緒檢查（M4 前置）。
-#
-# 為甚麼要有這支：M4 的 C3 起全部卡在「這部機有冇一個**完整的** Xcode」。
-# 而「有 Xcode.app」與「build 得到 Chromium」係兩件事 —— 後者要 xcode-select
-# 指過去、要 license 接受、要 SDK 在 Xcode.app 裡面（不是 CLT 那份）。
-# 所以這裡逐項驗，並且講清楚缺哪一項、要打甚麼命令。
-#
-# 用法：
-#   ./scripts/xcode-check.sh          # 檢查一次
-#   ./scripts/xcode-check.sh --wait   # 等到就緒為止（每 15 秒一次，最多 60 分鐘）
-#
-# 退出碼：0 就緒；3 冇 Xcode.app；4 有 Xcode 但 xcode-select 仍指 CLT；
-#        5 license 未接受；6 磁碟不足。
+# Xcode 就緒檢查：逐項驗，講清楚缺哪一項、要打甚麼命令。
+# 用法： ./scripts/xcode-check.sh [--wait]    # --wait 每 15 秒一次，最多 60 分鐘
+# 退出碼：0 就緒；3 冇 Xcode.app；4 xcode-select 仍指 CLT；5 license 未接受；6 磁碟不足。
 
 set -u
 
@@ -25,11 +15,7 @@ check_once() {
   local problems=0
 
   # 1. 有沒有 Xcode.app（不是 CLT）
-  #
-  # 注意：唔可以用 `/Applications/Xcode*.app` 配名字 —— 它會匹配到 `Xcodes.app`
-  # （那個下載工具本身）。第一版就中了：報告說「✅ Xcode.app：/Applications/Xcodes.app」，
-  # 然後叫你去 `xcode-select -s /Applications/Xcodes.app/Contents/Developer`，
-  # 一個不存在的路徑。判據要係「裡面有完整的 Developer 目錄」。
+  # 要驗裡面有完整的 Developer 目錄：`Xcode*.app` 會匹配到下載工具 `Xcodes.app`。
   local app=""
   for candidate in /Applications/Xcode*.app; do
     [ -x "$candidate/Contents/Developer/usr/bin/xcodebuild" ] && app="$candidate"
@@ -51,7 +37,7 @@ check_once() {
     [ "$problems" -eq 0 ] && problems=4
   fi
 
-  # 3. xcodebuild 版本（這一條會同時證明 license 與 CLT 都通了）
+  # 3. xcodebuild 版本（同時證明 license 與 CLT 都通了）
   if [ -n "$app" ] && [ "$problems" -eq 0 ]; then
     local ver
     ver="$(xcodebuild -version 2>&1 | head -2 | tr '\n' ' ')"

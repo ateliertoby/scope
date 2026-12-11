@@ -3,21 +3,9 @@ import Browser
 import CEFContent
 import Content
 
-/// C6 的驗收台：拖放。
-///
+/// 拖放診斷：頁面（Chromium 的拖放目標）、分頁列、分頁拖出成新視窗。
 /// 用法：`SCOPE_DRAG_TEST=4 ./build/Scope.app/Contents/MacOS/Scope`
-///
-/// 這一節要驗的三件事，各自能驗到甚麼程度要講清楚：
-///
-/// 1. **檔案／網址拖到頁面**（file input、導航目前分頁）——**不是我們的程式碼**。
-///    拖放目標是 Chromium 自己的 `WebContentsViewCocoa`（實測它的型別清單），
-///    所以我們驗的是「它在、而且登記了 `public.file-url` 與 `public.url`」，
-///    再加上「我們**沒有**在容器上登記同樣的型別把它偷走」。真拖一下仍然
-///    要人手做一次，這是誠實的分界。
-/// 2. **網址／檔案拖到分頁列** → 開分頁。這是我們的程式碼，用假的
-///    `NSDraggingInfo` 逐條驗（含拒絕的情況與拒絕的原因）。
-/// 3. **分頁拖出成新視窗** → 真的開一個視窗（`WindowManager`），載入同一網址，
-///    關掉原分頁。三個對照：放手在視窗內、取消（ESC）、以及新視窗不碰會話資料庫。
+/// 合成拖放驗不到真正的滑鼠拖曳與 ESC，那兩項仍要人手確認。
 @MainActor
 enum DragDiagnostics {
 
@@ -27,9 +15,8 @@ enum DragDiagnostics {
     private static let pageOne: URL = tempPage("scope-drag-one.html", title: "Drag One")
     private static let pageTwo: URL = tempPage("scope-drag-two.html", title: "Drag Two")
     private static let pageThree: URL = tempPage("scope-drag-three.html", title: "Drag Three")
-    /// 控制組要導航過去的頁（與前面幾個不同，免得上一次的結果被當成這一次的）。
+    /// 控制組的頁面，與其他測試頁不同，免得誤認上一次的結果。
     private static let pageControl: URL = tempPage("scope-drag-control.html", title: "Drag Control")
-    /// 整頁都是 `<input type=file>` 的頁：放手點就一定落在 input 上面。
     private static let pageDrop: URL = tempDropPage()
     private static let dropFile: URL = tempDropFile()
 
@@ -59,11 +46,8 @@ enum DragDiagnostics {
         return url
     }
 
-    /// 一個輸入框鋪滿整頁的頁面。放手點在視圖中心，就一定在 input 上 ——
-    /// 否則「拖到頁面」與「拖到 input」會分不清，而兩者的行為不同。
-    ///
-    /// 驗收靠兩條路：`change` 之後把檔名寫進 `document.title`（頁面自己講的），
-    /// 以及 `debugProbe` 直接讀 `input.files`（真相）。
+    /// `<input type=file>` 鋪滿整頁，放手點在視圖中心就一定落在 input 上。
+    /// 驗收：`change` 之後的 `document.title`，以及直接讀 `input.files`。
     private static func tempDropPage() -> URL {
         let url = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("scope-drag-drop.html")
@@ -83,8 +67,7 @@ enum DragDiagnostics {
         return url
     }
 
-    /// 一個真的存在的小檔案。用 PNG 的 magic bytes：Finder 拖的是真檔案，
-    /// 不是一個只有名字的路徑。
+    /// 真的存在的小檔案（PNG magic bytes）。
     private static func tempDropFile() -> URL {
         let url = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("scope-drop.png")
@@ -106,7 +89,6 @@ enum DragDiagnostics {
         stepRegistration()
     }
 
-    /// 1. 誰是放置目標。
     private static func stepRegistration() {
         guard let controller else { return finish() }
 
@@ -119,8 +101,7 @@ enum DragDiagnostics {
         check(needed.isSubset(of: strip),
               "分頁列登記了 url／file-url／純文字（現在 \(strip.sorted())）")
 
-        // 反面：容器**不可以**登記那些型別。登記了就會蓋在 Chromium 的視圖
-        // 之上把 drop 吃掉，症狀是「拖檔案到頁面完全沒有反應」。
+        // 容器不可以登記那些型別，否則會蓋在 Chromium 的視圖之上把 drop 吃掉。
         let container = controller.debugContentContainer.registeredDraggedTypes
         check(container.isEmpty,
               "內容容器沒有登記任何拖放型別（不與引擎搶 drop，現在 \(container.map(\.rawValue))）")
@@ -129,9 +110,7 @@ enum DragDiagnostics {
             check(false, "目前分頁有 CEF 的視圖")
             return stepExternalURL()
         }
-        // Chromium 的拖放目標不是 `GetWindowHandle()` 那一層，而是它裡面的
-        // `WebContentsViewCocoa`。只看第一層會得到「引擎不接受任何拖放」
-        // 的錯誤結論（第一版就是這樣）。
+        // 拖放目標是 `GetWindowHandle()` 裡面的 `WebContentsViewCocoa`，不是最外層。
         let target = firstDescendant(of: cefView) { view in
             String(describing: type(of: view)).contains("WebContentsView")
         }
@@ -149,21 +128,12 @@ enum DragDiagnostics {
         stepExternalURL()
     }
 
-    /// 2. 由外面拖一條網址到分頁列。
     private static func stepExternalURL() {
         guard let controller else { return finish() }
         let strip = controller.debugTabStrip
 
-        // 只有一個未動過的空白分頁 → 與「系統開啟網址」同一條政策：換掉它。
-        //
-        // 前提要寫出來：只有一個分頁時，「分頁數不變」在任何情況下都成立
-        // （拖放完全沒有發生也是 1 → 1）。第一版就是這樣，把功能改壞之後
-        // 這一條仍然 PASS —— 一條永遠為真的斷言會令旁邊那幾條紅的看起來
-        // 像「只錯了一半」。
-        //
-        // 只斷言「1 個」而不斷言「是 about:blank」：新分頁的網址在
-        // newtab.html 載入完成之後會變成那個 file://，視乎時序 —— 拿它做
-        // 前提會變成一條間歇性紅的斷言。網址只印出來做紀錄。
+        // 只有一個分頁時「分頁數不變」永遠成立，所以前提要另外寫出來。
+        // 不斷言 about:blank：newtab.html 載入完成後網址會變成 file://，視乎時序。
         let before = controller.debugTabs.count
         check(before == 1,
               "前提：開始時只有一個分頁（現在 \(before) 個，"
@@ -182,13 +152,11 @@ enum DragDiagnostics {
         stepSecondURL()
     }
 
-    /// 3. 第二條網址 → 開新分頁（不是再換掉一個）。
     private static func stepSecondURL() {
         guard let controller else { return finish() }
         let strip = controller.debugTabStrip
         let before = controller.debugTabs.count
-        // 記下舊的 active：拖放完全沒有發生時，`last.isActive` 也會是 true
-        // （那一個分頁本來就是 active），所以要比對 id 而不是只比 isActive。
+        // 記下舊的 active id：拖放沒有發生時 `last.isActive` 也會是 true。
         let previousActiveID = controller.debugTabs.first(where: { $0.isActive })?.id
 
         let accepted = dropOnStrip(strip, pasteboard: pasteboard(url: pageTwo.absoluteString))
@@ -204,13 +172,11 @@ enum DragDiagnostics {
         stepRejections()
     }
 
-    /// 4. 兩種應該被拒絕的拖放（連同「為甚麼」）。
     private static func stepRejections() {
         guard let controller else { return finish() }
         let strip = controller.debugTabStrip
         let before = controller.debugTabs.count
 
-        // `javascript:` 是一個攻擊面，不是方便功能（與 C5 的同一條白名單）。
         let refused = dropOnStrip(strip, pasteboard: pasteboard(text: "javascript:alert(1)"))
         check(!refused, "javascript: 被拒絕（拖到分頁列不會開頁）")
         check(controller.debugTabs.count == before,
@@ -218,8 +184,7 @@ enum DragDiagnostics {
         check(strip.lastDropRejection != nil,
               "拒絕的原因有記錄下來（現在「\(strip.lastDropRejection ?? "nil")」）")
 
-        // 一段普通文字不是網址。拖到分頁列就開一個搜尋頁，是那種
-        // 「試過一次就再也不敢拖」的行為。
+        // 普通文字不是網址，不應該開搜尋頁。
         let textRefused = dropOnStrip(strip, pasteboard: pasteboard(text: "hello world"))
         check(!textRefused, "普通文字被拒絕（不會變成搜尋頁）")
         check(controller.debugTabs.count == before, "普通文字沒有開分頁")
@@ -227,7 +192,6 @@ enum DragDiagnostics {
         stepTextAndFile()
     }
 
-    /// 5. 「看起來就是網址」的文字與檔案。
     private static func stepTextAndFile() {
         guard let controller else { return finish() }
         let strip = controller.debugTabStrip
@@ -251,10 +215,7 @@ enum DragDiagnostics {
         stepDragOutControls()
     }
 
-    /// 6. 拖出視窗的**對照組**（先驗「不應該開」的那些）。
-    ///
-    /// 次序刻意：先做對照組。一個「永遠開新視窗」的實作會令正面測試全綠，
-    /// 只有對照組會紅。
+    /// 拖出視窗的對照組，先驗「不應該開」的情況：永遠開新視窗的實作只有這裡會紅。
     private static func stepDragOutControls() {
         guard let controller, let window = controller.window else { return finish() }
         let strip = controller.debugTabStrip
@@ -264,7 +225,7 @@ enum DragDiagnostics {
         }
         let windowsBefore = WindowManager.shared.windowCount
 
-        // (a) 放手在視窗內 —— AppKit 也會給空 operation，但這不是拖出。
+        // (a) 放手在視窗內：AppKit 也會給空 operation，但這不是拖出。
         let inside = strip.convert(NSPoint(x: strip.bounds.midX, y: strip.bounds.midY), to: nil)
         strip.debugEndDragOut(tab.id, at: window.convertPoint(toScreen: inside))
         check(WindowManager.shared.windowCount == windowsBefore,
@@ -274,8 +235,7 @@ enum DragDiagnostics {
         check(controller.lastDragOutDecision == "放手在視窗內",
               "對照：判定理由是「放手在視窗內」（現在「\(controller.lastDragOutDecision ?? "nil")」）")
 
-        // (b) 取消（ESC）。真正按住滑鼠鍵在自動化裡做不到，所以用覆寫開關
-        //     走同一條判定；AppKit 那一層（ESC 真的結束拖曳）要人手確認。
+        // (b) 取消（ESC）：自動化按不住滑鼠鍵，用覆寫開關走同一條判定。
         controller.debugDragCancelledOverride = true
         strip.debugEndDragOut(tab.id, at: outsidePointAnywhere() ?? NSPoint(x: 0, y: 0))
         check(WindowManager.shared.windowCount == windowsBefore,
@@ -286,7 +246,6 @@ enum DragDiagnostics {
         stepDragOut()
     }
 
-    /// 7. 真的拖出去。
     private static func stepDragOut() {
         guard let controller, controller.window != nil else { return finish() }
         let strip = controller.debugTabStrip
@@ -301,8 +260,7 @@ enum DragDiagnostics {
             return finish()
         }
 
-        // 前提檢查：放手點真的在所有視窗之外。若這一條紅，後面的
-        // 「有開新視窗」就算 PASS 也證明不了任何事。
+        // 前提：放手點真的在所有視窗之外，否則「有開新視窗」證明不了任何事。
         check(true, "前提：放手點 (\(Int(point.x)), \(Int(point.y))) 在所有視窗之外")
 
         strip.debugEndDragOut(tab.id, at: point)
@@ -326,44 +284,26 @@ enum DragDiagnostics {
               "拖出：新視窗載入同一個網址（現在 \(secondary.debugTabs.first?.url ?? "nil")，"
               + "期望 \(tab.url)）")
 
-        // 新視窗沒有 back/forward 歷史 —— 這是選項 A 的代價，寫成斷言
-        // 才不會有一天有人「順手」假裝保留了它。
+        // 新視窗沒有 back/forward 歷史，這是已知的取捨。
         check(secondary.debugNavigationState.canGoBack == false,
               "拖出：新分頁沒有上一頁（歷史不保留，選項 A 的代價）")
 
-        // 會話資料庫只有 primary 讀寫。secondary 若也寫，兩個視窗會互相覆蓋，
-        // 而使用者下次啟動會少一批分頁。
-        //
-        // 斷言「是不是主人」而不是「資料庫裡有幾行」：這一支診斷自己跑在
-        // `SCOPE_SESSION_OFF=1` 之下，所以在這裡「沒有開資料庫」對所有視窗
-        // 都成立 —— 那種斷言永遠為真，等於沒有測到東西（C4 踩過一次
-        // 「空集合上的真」）。
+        // 會話資料庫只有 primary 讀寫，否則兩個視窗會互相覆蓋。
+        // 斷言「是不是主人」：`SCOPE_SESSION_OFF=1` 之下「沒有開資料庫」永遠為真。
         check(controller.debugIsSessionOwner, "主視窗是會話的主人")
         check(!secondary.debugIsSessionOwner, "拖出：新視窗不是會話的主人（不讀寫 session.db）")
 
         stepPageDrop()
     }
 
-    /// 8. 把拖放**真的送進引擎**（Chromium 的 `WebContentsViewCocoa`）。
-    ///
-    /// 這一步是計劃寫的「先驗」：檔案拖到 `<input type=file>` 到底是不是
-    /// CEF 已經做好、我們甚麼都不用寫？做法是照 AppKit 的次序
-    /// （enter → update → prepare → perform）把一個合成的 `NSDraggingInfo`
-    /// 交給 Chromium 自己的視圖 —— 那就是真拖放會經過的那一段。
-    ///
-    /// **為甚麼要先做控制組**：合成拖放沒有真的 `NSDraggingSession`，
-    /// 有可能整條路根本沒有到達 renderer。那時「檔案沒有進到 input」
-    /// 會被誤讀成「CEF 不支援檔案拖放」—— 一個完全錯誤的結論。
-    /// 所以先拖一條網址：Chromium 對「拖網址到頁面」的預設行為是在**同一個
-    /// 分頁導航。控制組會動，才證明這條合成路徑是通的；不會動，後面的
-    /// 檔案測試就只可以報「探針無效」，不可以報「不支援」。
+    /// 把合成的 `NSDraggingInfo` 照 AppKit 次序（enter → update → prepare → perform）交給 Chromium 的視圖。
+    /// 先拖網址做控制組：它不會動，就只可以報「探針無效」，不可以報「不支援檔案拖放」。
     private static func stepPageDrop() {
         guard let controller else { return finish() }
         controller.openNewTab(url: pageDrop)
         after(1.2) { dropURLControl() }
     }
 
-    /// 控制組：拖一條網址到頁面 → 同一個分頁導航。
     private static func dropURLControl() {
         guard let controller else { return finish() }
         let url = pageControl.absoluteString
@@ -379,8 +319,7 @@ enum DragDiagnostics {
             check(navigated,
                   "控制組：拖一條網址到頁面 → 同一個分頁導航（現在 \(tab.url)，期望 \(url)）")
             guard navigated else {
-                // 合成拖放沒有到達引擎。**這一條不是「CEF 不支援」**，
-                // 是「這個探針無效」—— 兩者的分別決定我們要不要自己寫實作。
+                // 這代表探針無效，不代表 CEF 不支援。
                 print("注意：合成拖放沒有到達 renderer，檔案那一項不下結論")
                 return stepFileRefusedOrNot()
             }
@@ -388,7 +327,6 @@ enum DragDiagnostics {
         }
     }
 
-    /// 檔案拖到 `<input type=file>`：CEF 有沒有把它交給頁面？
     private static func stepFileRefusedOrNot() {
         guard let controller else { return finish() }
         controller.openNewTab(url: pageDrop)
@@ -401,13 +339,7 @@ enum DragDiagnostics {
                     check(false, "檔案：找得到 active 分頁")
                     return finish()
                 }
-                // 兩條證據，分別代表「頁面有反應」與「DOM 真的有檔案」：
-                //
-                // 1. 頁面的 `change` handler 把檔名寫進 `document.title` ——
-                //    這是頁面自己說出來的（經 CEF 的 `didChangeTitle`）。
-                // 2. `debugProbe` 直接讀 `input.files` —— 這是真相。
-                //    只有 1 會把「頁面自己印了一句話」當成「檔案到了」；
-                //    只有 2 就看不到**事件真的觸發了**。兩者都要。
+                // 兩條證據都要：`document.title` 證明 `change` 事件觸發了，`input.files` 證明 DOM 真的有檔案。
                 let expected = "DROP-OK \(dropFile.lastPathComponent)"
                 check(tab.title == expected,
                       "檔案：頁面的 file input 收到檔案（標題現在「\(tab.title)」，期望「\(expected)」）")
@@ -428,19 +360,12 @@ enum DragDiagnostics {
         }
     }
 
-    /// 9. 把**最後一個**分頁拖走。
-    ///
-    /// 這一條不在計劃的退出條件裡，但它是最容易漏、後果最差的一條：
-    /// primary 變成 0 個分頁 → 關窗 → app 沒有視窗。Safari 這時會關窗，
-    /// 而 Dock 圖示再按一下會開一個新視窗。我們要確認那一下真的開得回來 ——
-    /// 否則使用者會有一個「活著但沒有視窗、也沒有任何選單可以救」的 app
-    /// （⌘T 需要視窗的 responder chain）。
+    /// 把最後一個分頁拖走：primary 會關窗，之後 Dock 圖示必須開得回視窗。
     private static func stepLastTab() {
         guard let controller, controller.window != nil else { return finish() }
         let strip = controller.debugTabStrip
 
-        // 收成一個分頁。保留 active 那一個：關掉 active 會觸發焦點轉移，
-        // 那是另一條路徑（C3 驗過），這一節不需要它。
+        // 保留 active 那一個，避免觸發焦點轉移。
         while controller.debugTabs.count > 1 {
             if let victim = controller.debugTabs.first(where: { !$0.isActive }) {
                 controller.debugCloseTab(index: victim.index)
@@ -463,15 +388,13 @@ enum DragDiagnostics {
               + "\(WindowManager.shared.windowFrames.count) 個視窗）")
         strip.debugEndDragOut(last.id, at: point)
 
-        // 先斷言判定，才斷言後果：拖出被拒時「primary 仍然有一個分頁」
-        // 會以「功能壞了」的樣子出現，而真正的原因是放手點落在一個
-        // 新開的視窗裡面（第一版就是這樣）。
+        // 先斷言判定，才斷言後果：否則放手點落在新視窗內會被誤讀成功能壞了。
         check(controller.lastDragOutDecision == "新視窗",
               "最後一個分頁：判定是「新視窗」（現在「\(controller.lastDragOutDecision ?? "nil")」）")
         check(controller.debugTabs.isEmpty,
               "最後一個分頁：拖出之後 primary 沒有分頁（現在 \(controller.debugTabs.count)）")
 
-        // 關窗不是即時的（`performClose` 之後才 flip `isVisible`）。
+        // `performClose` 之後 `isVisible` 不會即時改變。
         after(0.8) {
             check(WindowManager.shared.windowCount == windowsBefore,
                   "最後一個分頁：新視窗接手，沒有多出一個空視窗（現在 \(WindowManager.shared.windowCount)，"
@@ -491,7 +414,7 @@ enum DragDiagnostics {
 
     // MARK: - 把拖放送進引擎
 
-    /// 對目前分頁的 Chromium 視圖走一次完整的放置協定。回傳 `performDragOperation` 的結果。
+    /// 對目前分頁的 Chromium 視圖走一次完整的放置協定，回傳 `performDragOperation` 的結果。
     private static func dropOnPage(url: String?, file: URL?) -> Bool {
         guard let controller,
               let cefView = controller.debugActiveCEFSurface?.debugContentResponderView,
@@ -507,15 +430,13 @@ enum DragDiagnostics {
         board.clearContents()
         if let url { board.setString(url, forType: .URL) }
         if let file {
-            // 兩條都放：Chromium 的 `PopulateDropDataFromPasteboard` 兩條路都讀，
-            // 而 Finder 真的拖檔案時也是兩條都有（`public.file-url` + 舊的
-            // `NSFilenamesPboardType`）。只放一條會驗到一個不存在的場景。
+            // 與 Finder 一樣放兩條：`public.file-url` 與舊的 `NSFilenamesPboardType`。
             board.setString(file.absoluteString, forType: .fileURL)
             board.setPropertyList([file.path],
                                   forType: NSPasteboard.PasteboardType("NSFilenamesPboardType"))
         }
 
-        // 座標：視圖中心換成視窗座標（`draggingLocation` 的慣例）。
+        // `draggingLocation` 用視窗座標。
         let center = NSPoint(x: target.bounds.midX, y: target.bounds.midY)
         let location = target.convert(center, to: nil)
         let info = FakeDraggingInfo(pasteboard: board, location: location, source: nil, operationMask: .copy)
@@ -527,17 +448,10 @@ enum DragDiagnostics {
         return target.performDragOperation(info)
     }
 
-    /// 用 Timer 等，不用 `DispatchQueue.main.asyncAfter`。
-    ///
-    /// 這個 app 的訊息泵是 `CefRunMessageLoop()`，不是 `NSApp.run()` ——
-    /// 主 dispatch queue 的抽水時機沒有保證（C5 發現 6：`dispatch_async(main)`
-    /// 有時永遠不執行）。`Timer` 走 run loop，是這裡唯一驗過會到的。
+    /// 用 `Timer` 而不是 `DispatchQueue.main.asyncAfter`：
+    /// 訊息泵是 `CefRunMessageLoop()`，不保證抽 main dispatch queue。
     private static func after(_ seconds: TimeInterval, _ body: @escaping () -> Void) {
-        // 包一層 `@unchecked Sendable` 的盒子：`Timer` 的 block 是
-        // `@Sendable`，而我們的 closure 捕捉的是 main-actor 的東西
-        // （controller、static 狀態）。實際上它一定在 main run loop 執行
-        // （下面的 `assumeIsolated` 就是這個意思），所以這個 unchecked 是
-        // 「已經知道成立」而不是「不想處理」。
+        // `Timer` 的 block 是 `@Sendable`；它一定在 main run loop 執行，所以 unchecked 成立。
         final class Box: @unchecked Sendable {
             let body: () -> Void
             init(_ body: @escaping () -> Void) { self.body = body }
@@ -550,7 +464,6 @@ enum DragDiagnostics {
 
     // MARK: - 工具
 
-    /// 送一次外部拖放到分頁列。回傳「有沒有被接受」。
     private static func dropOnStrip(_ strip: TabStripView, pasteboard: NSPasteboard) -> Bool {
         guard let window = strip.window else { return false }
         let location = strip.convert(NSPoint(x: strip.bounds.midX, y: strip.bounds.midY), to: nil)
@@ -558,8 +471,7 @@ enum DragDiagnostics {
                                     location: location,
                                     source: nil,
                                     operationMask: .copy)
-        // 真實次序：enter → prepare → perform。三步都走，才會驗到
-        // 「有加號但放手沒有反應」那一類不一致。
+        // 三步都走，才驗得到「有加號但放手沒有反應」。
         let entered = strip.draggingEntered(info)
         guard !entered.isEmpty else {
             _ = strip.prepareForDragOperation(info)
@@ -573,8 +485,7 @@ enum DragDiagnostics {
     private static func pasteboard(url: String? = nil,
                                    file: URL? = nil,
                                    text: String? = nil) -> NSPasteboard {
-        // 每次用一個新的 pasteboard：共用 `general` 會把使用者的剪貼簿清掉，
-        // 而測試不應該有這種副作用。
+        // 每次用新的 pasteboard，不可以清掉使用者的剪貼簿。
         let board = NSPasteboard(name: NSPasteboard.Name("app.scope.dragtest.\(UUID().uuidString)"))
         board.clearContents()
         if let url { board.setString(url, forType: .URL) }
@@ -589,14 +500,8 @@ enum DragDiagnostics {
             .compactMap { $0.windowController as? BrowserWindowController }
     }
 
-    /// 找一個**真的**在所有 Scope 視窗之外的螢幕座標。
-    ///
-    /// 不可以寫死「右上角」：拖出來的新視窗就放在放手點附近
-    /// （`WindowManager.place` 會把它夾在螢幕內），所以第二次用同一個點時，
-    /// 那個點已經在**新視窗裡面**了。症狀很陰險：判定正確地變成
-    /// 「放手在視窗內」，而「沒有多出空視窗」那條斷言照樣 PASS（數量沒變），
-    /// 於是看起來像「功能壞了」而不是「測試的假設過期了」。
-    /// 2026-11-07 第一次跑「最後一個分頁」那一步就是這樣紅的。
+    /// 找一個在所有 Scope 視窗之外的螢幕座標。
+    /// 不可以寫死：新視窗就開在上次的放手點附近，同一個點第二次會落在它裡面。
     private static func outsidePointAnywhere() -> NSPoint? {
         let visible = NSScreen.main?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)

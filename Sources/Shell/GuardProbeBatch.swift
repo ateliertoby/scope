@@ -3,26 +3,15 @@ import CEFContent
 import Content
 import Foundation
 
-/// 一次掃描要問頁面的東西。
-///
-/// 純資料：哪一個分頁、它的 surface。`GuardProbeBatch` 只讀不改。
+/// 一次掃描要問頁面的東西：哪一個分頁、它的 surface。
 @MainActor
 struct GuardProbeTarget {
     let id: UUID
     let surface: any ContentSurface
 }
 
-/// 一輪守衛探測。**全部在主執行緒，沒有 task group。**
-///
-/// 為甚麼不用 `withTaskGroup`：每個分頁要問兩句 JS，而 `evaluateJavaScript`
-/// 本身已經是回呼式、而且保證會回（它有逾時）。用 task group 的代價是要
-/// 處理 `any ContentSurface` 的 Sendable 問題，而換來的並行度在同一個
-/// 執行緒上根本不存在 —— JS 的答案本來就會經 main runloop 回來。
-///
-/// 真正的風險不是速度，是**卡住**：若某一句 JS 的回呼永不出現，掃描就會
-/// 永遠停在 `isScanning`，而症狀是「休眠整個停了，但沒有任何錯誤」。所以
-/// 這裡有一條自己的整體逾時（`deadline`），到時用「已經拿到的答案 ＋ 其餘
-/// 當未知」交差，並記一次 `overruns`。
+/// 一輪守衛探測，全部在主執行緒；JS 的答案本來就經 main runloop 回來，task group 沒有好處。
+/// 整體逾時後，未回的答案一律當未知交差，否則一個不回的回呼會令掃描永遠停住。
 @MainActor
 final class GuardProbeBatch {
 
@@ -36,15 +25,11 @@ final class GuardProbeBatch {
     private var engine: [UUID: EngineGuardAnswers] = [:]
     private var finished = false
 
-    /// 自己保住自己。
-    ///
-    /// `probeGuards` 把 `start()` 交出去之後就沒有人持有這個物件了，而每一個
-    /// JS 回呼用的是 `[weak self]`（改成強引用會形成
-    /// surface → 回呼 → batch → surface 的環，要等逾時才斷）。
-    /// `deliver()` 一定會被呼叫 —— 正常集齊，或者整體逾時 —— 那時放手。
+    /// 自己保住自己：沒有其他人持有這個物件，而 JS 回呼用 `[weak self]` 避免循環引用。
+    /// `deliver()` 一定會被呼叫，那時放手。
     private var keepAlive: GuardProbeBatch?
 
-    /// 整體逾時而提早交差的次數。單調遞增，診斷讀它。
+    /// 整體逾時而提早交差的次數，供診斷讀取。
     private(set) static var overruns = 0
 
     init(targets: [GuardProbeTarget],
@@ -55,7 +40,7 @@ final class GuardProbeBatch {
         self.completion = completion
     }
 
-    /// 送出全部查詢。**一定會呼叫 `completion` 一次**（正常一輪或者整體逾時）。
+    /// 送出全部查詢，一定會呼叫 `completion` 一次。
     func start() {
         keepAlive = self
         guard !targets.isEmpty else {
@@ -67,7 +52,7 @@ final class GuardProbeBatch {
         for target in targets {
             guard let engineSurface = target.surface as? CEFSurface,
                   engineSurface.isBrowserCreated else {
-                // 沒有引擎就沒有答案 —— 但四個都要記成「未知」，不是「安全」。
+                // 沒有引擎就沒有答案：四個都記成「未知」，不是「安全」。
                 engine[target.id] = .unavailable
                 media[target.id] = .unknown
                 form[target.id] = .unknown
@@ -75,7 +60,6 @@ final class GuardProbeBatch {
                 continue
             }
 
-            // 兩個由引擎直接答（同步、便宜）。
             let postResult: GuardVerdict
             switch engineSurface.postDataNavigation {
             case .none: postResult = .unknown
@@ -99,8 +83,7 @@ final class GuardProbeBatch {
             return deliver()
         }
 
-        // 整體逾時。比單句逾時寬鬆：兩句可以是接力（先 media 回來、再 form），
-        // 而單句自己的逾時已經在 `evaluateJavaScript` 裡。
+        // 比單句逾時寬鬆：兩句可以是接力的。
         let deadline = timeout * 2 + 0.2
         DispatchQueue.main.asyncAfter(deadline: .now() + deadline) { [weak self] in
             guard let self, !self.finished else { return }

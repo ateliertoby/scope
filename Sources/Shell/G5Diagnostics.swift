@@ -6,43 +6,16 @@ import Browser
 import CEFContent
 import Content
 
-/// M3 C8：G5 的量測台（十個真實網站，九個休眠）。
-///
-/// 為甚麼要專門一節，而不是「開十個站、看 Activity Monitor」：
-///
-/// | 要證明的事 | 肉眼／單次讀數會怎樣騙人 |
-/// |---|---|
-/// | 9 個休眠分頁的額外記憶體 < 30MB | 「總記憶體由 1.3GB 跌到 400MB」只證明**省了**，不證明**額外成本小** |
-/// | 沒有偷偷把 snapshot 解碼留在記憶體 | 九張 2360×1520 的圖是 126MB，而它與「快取」在同一個數字裡 |
-/// | 前台那個分頁仍然是引擎 | 休眠到前台分頁會令量測變成「0 個 active」的量測 |
-///
-/// 所以這一節做三件事：
-///
-/// 1. **三個相位。** A＝只有 1 個分頁（未去過其餘九個）；B＝1 active ＋ 9
-///    休眠；C＝把那九個關掉之後。判定用 `B − C`（同樣的快取、只差有沒有
-///    那九個休眠分頁），`B − A` 只用來展示「去過九個站本身要幾多記憶體」。
-///    理由與第一次演練的數字寫在 `G5Budget` 的檔頭。
-/// 2. **前提先驗。** 9 個真的休眠了、前台真的是引擎、分頁數真的是 10 ——
-///    任何一項不成立就報「前提失敗」，而不是讓一條 0 個休眠分頁的斷言
-///    空真通過（C6 的第 5 條發現）。
-/// 3. **兩條獨立證據。** renderer 數（引擎真的走了沒有）與
-///    `debugHibernatedStates`（快照檔名、網址、捲動位置）。
-///
-/// 用法：
-/// ```
-/// SCOPE_HIB_DIR=/tmp/scope-g5/snap SCOPE_G5_SETTLE=600 SCOPE_G5_QUIT=1 \
-/// SCOPE_HIB_OFF=0 SCOPE_HIB_AFTER=100 SCOPE_HIB_SCAN=5 SCOPE_SESSION_OFF=1 \
-///   ./build/Scope.app/Contents/MacOS/Scope
-/// ```
-/// `SCOPE_G5_SETTLE` 是每個相位靜置幾秒（預設 600＝10 分鐘，與計劃 §8.3
-/// 寫死的協定一致）。**寧願慢，也不要兩個相位的快取年齡不同**。
+/// 十個真實網站、九個休眠的記憶體量測。
+/// 相位：A＝1 個分頁；B＝1 active ＋ 9 休眠；C＝關掉那九個。判定用 `B − C`，`B − A` 只供參考。
+/// 前提（休眠數、前台引擎、分頁數）不成立就報「前提失敗」，不可以空真通過。
+/// 用法見 `scripts/g5-test.sh`；`SCOPE_G5_SETTLE` 是每個相位的靜置秒數（預設 600），三個相位必須一致。
 @MainActor
 enum G5Diagnostics {
 
     // MARK: - 設定
 
-    /// 與 soak 同一份十站清單。**一定要同一份**：G5 的數字要能與 soak 的
-    /// 記憶體曲線對得上，否則「1.3GB 的 10 個站」是哪 10 個站都講不清。
+    /// 一定要與 soak 用同一份清單，兩邊的記憶體數字才可以對照。
     private static var sites: [String] { SoakDiagnostics.sites }
 
     private static var controller: BrowserWindowController?
@@ -53,7 +26,7 @@ enum G5Diagnostics {
     private static var sampleGap: Double = 5
     private static var samplesToTake = 5
 
-    /// 相位 A／B／C 的 footprint 序列（每個相位每 30 秒一格）。
+    /// 每個相位的 footprint 序列，每 30 秒一格。
     private static var seriesA: [UInt64] = []
     private static var seriesB: [UInt64] = []
     private static var seriesC: [UInt64] = []
@@ -62,7 +35,7 @@ enum G5Diagnostics {
     private static var renderersB = 0
     private static var renderersC = 0
 
-    /// 相位 B 那一刻的現場（判定要用，但到收尾時已經變了）。
+    /// 相位 B 的現場，收尾判定時已經變了，所以要先記下。
     private static var bHibernated = 0
     private static var bTabCount = 0
     private static var bActiveIsEngine = false
@@ -81,11 +54,7 @@ enum G5Diagnostics {
         if environment["SCOPE_HIB_DIR"] == nil {
             NSLog("[scope] G5：注意，沒有設 SCOPE_HIB_DIR，快照會寫進預設目錄")
         }
-        // **不可以只判斷 `!= nil`。** `soak.sh` 與這一節的腳本都會明寫
-        // `SCOPE_HIB_OFF=0`（＝開著），而協調器對「有這個變數」與「值是 0」
-        // 的處理不同（0 ＝ 開）。第一版寫 `!= nil`，於是每一次正確的設定
-        // 都會印一句「這個量測需要休眠開著」的假警報 —— 一句永遠亮著的
-        // 警告等於沒有警告。
+        // `SCOPE_HIB_OFF=0` 代表開著，不可以只判斷 `!= nil`。
         if let off = environment["SCOPE_HIB_OFF"], !off.isEmpty, off != "0" {
             NSLog("[scope] G5：SCOPE_HIB_OFF=%@ —— 這個量測需要休眠開著", off)
         }
@@ -153,18 +122,14 @@ enum G5Diagnostics {
         guard let controller else { return }
         let urls = sites.dropFirst().compactMap { URL(string: $0) }
         controller.debugOpenTabs(urls: urls)
-        // 開完九個之後前台是第 10 個。要回到第 1 個，否則它永遠不會休眠
-        // （政策第一條），而「9 個休眠」就永遠等不到。
+        // 前台必須回到第 1 個分頁，否則它永遠不會休眠，湊不夠 9 個。
         controller.debugActivate(index: 0)
 
         check(controller.tabCount == sites.count,
               "相位 B：開了 \(sites.count) 個分頁（現在 \(controller.tabCount)）")
 
-        // **逐個看一秒半。** `openNewTab` 會選中新分頁，但下一個分頁在幾
-        // 毫秒之後就把它換走 —— 那一刻頁面還未畫過，`FrameCache` 截到的
-        // 是空白（實測：九個休眠分頁全部「snapshot 冇」，變成文字卡片）。
-        // 文字卡片比快照卡片**更省**記憶體，用它去過 G5 等於量了一個
-        // 使用者不會見到的狀態。所以每個分頁真的要上前台一次。
+        // 每個分頁都要真的上前台畫過，否則截到空白而變成文字卡片，
+        // 那比快照卡片更省記憶體，會令量測偏低。
         visitEachTab(step: 1) {
             waitAllLoaded(timeout: 180) { ok in
                 check(ok, "相位 B：九個網站全部載入完成")
@@ -173,7 +138,7 @@ enum G5Diagnostics {
         }
     }
 
-    /// 逐個分頁上前台 1.5 秒（令它真的畫過、離開時截得到圖），最後回到第 1 個。
+    /// 逐個分頁上前台 1.5 秒，最後回到第 1 個。
     private static func visitEachTab(step: Int, completion: @escaping () -> Void) {
         guard let controller else { completion(); return }
         if step >= sites.count {
@@ -190,15 +155,8 @@ enum G5Diagnostics {
     private static func waitAllHibernated(deadline: Date? = nil) {
         guard let controller else { return }
         let expected = sites.count - 1
-        // 等休眠的上限。預設 600 秒（十個站、掃描 30 秒、一次一個 —— 最壞
-        // 情況要幾分鐘）；`SCOPE_G5_HIB_TIMEOUT` 可以縮短，用來示範
-        // 「等不到休眠」時報的是**前提失敗**而不是一條空真的 PASS。
-        //
-        // **截止時間要在第一次呼叫時算好，然後一路傳下去。** 第一版把它
-        // 算在函式裡面，而這個函式每 2 秒自我重入一次 —— 於是每一次重入
-        // 都得到「現在 + timeout」，deadline 永遠不會到。症狀不是報錯，
-        // 是**永遠等下去**：破壞實驗（`SCOPE_HIB_OFF=1`）跑了 10 分鐘
-        // 都沒有印出「等不到 9 個休眠」。
+        // `SCOPE_G5_HIB_TIMEOUT` 可以縮短等待上限。
+        // 截止時間只可以在第一次呼叫時算：這個函式會自我重入，重算就永遠不會到期。
         let limit = ProcessInfo.processInfo.environment["SCOPE_G5_HIB_TIMEOUT"]
             .flatMap(Double.init) ?? 600
         let deadline = deadline ?? Date().addingTimeInterval(limit)
@@ -224,7 +182,6 @@ enum G5Diagnostics {
         check(after.maxConcurrent == 1,
               "相位 B：同時最多 1 個（現在 \(after.maxConcurrent)）")
 
-        // 前台那個仍然是引擎 —— 這是「9 個休眠」這個前提的另一半。
         let activeIsEngine = controller.debugActiveCEFSurface?.isBrowserCreated == true
         check(activeIsEngine, "相位 B：前台分頁仍然是引擎")
 
@@ -238,8 +195,7 @@ enum G5Diagnostics {
             seriesB = series
             renderersB = renderers
             print("[g5] 相位 B：\(format(median(series)))／renderer \(renderers)")
-            // 9 個分頁休眠之後，renderer 不應該是「每個分頁一個」。這條
-            // 是「引擎真的走了」的獨立證據（政策算對不對，與此無關）。
+            // renderer 數是「引擎真的走了」的獨立證據。
             check(renderers < sites.count,
                   "相位 B：renderer \(renderers) 個 < \(sites.count)（九個休眠分頁沒有各自一個）")
             logBreakdown("B")
@@ -247,10 +203,7 @@ enum G5Diagnostics {
         }
     }
 
-    /// 九張快照的磁碟大小與「如果全部解碼」的體積。
-    ///
-    /// 讀像素尺寸而**不解碼**（`CGImageSourceCopyPropertiesAtIndex`）——
-    /// 這一節本身不可以成為「多解碼九張圖」的原因。
+    /// 快照的磁碟大小與全部解碼後的體積。只讀像素尺寸，不解碼，免得影響量測。
     private static func measureSnapshots(_ controller: BrowserWindowController) {
         let directory = controller.debugSnapshotDirectory
         var disk: UInt64 = 0
@@ -306,8 +259,7 @@ enum G5Diagnostics {
         let fresh = median(seriesA)
         let withHib = median(seriesB)
         let closed = median(seriesC)
-        // C 相位之內的漂移：第一個樣本與最後一個的差。靜置 10 分鐘之後
-        // 它應該接近 0；如果它還在升，那條「B − C 略為低估」就要算進判定。
+        // C 相位內的漂移，應該接近 0；仍在上升代表 `B − C` 偏低。
         let drift = seriesC.count > 1 ? Int64(seriesC[seriesC.count - 1]) - Int64(seriesC[0]) : 0
 
         print("")
@@ -344,8 +296,7 @@ enum G5Diagnostics {
         switch verdict {
         case .pass:
             check(true, "G5：\(summary)")
-            // D10：如果九張圖都解碼留在記憶體，額外記憶體會 ≥ 全部解碼。
-            // 量到的份額遠低於一半，就證明「只存路徑」那條設計真的生效了。
+            // 解碼份額遠低於一半，證明只存路徑、沒有把圖留在記憶體。
             if let fraction = measurement.decodedFraction {
                 check(fraction < 0.5,
                       String(format: "D10：額外記憶體只有全部解碼的 %.1f%%（< 50%%）", fraction * 100))
@@ -370,11 +321,7 @@ enum G5Diagnostics {
 
     // MARK: - 靜置與取樣
 
-    /// 靜置，期間每 30 秒記一格 footprint。
-    ///
-    /// 為甚麼要序列而不是「等 10 分鐘之後讀一次」：一次讀數分不出「穩定」
-    /// 與「正在上升」。序列會在報告裡留成一條線，而「這 10 分鐘內它還在
-    /// 升」是判斷「這個相位站不站得住」的唯一證據。
+    /// 靜置，期間每 30 秒記一格 footprint：單次讀數分不出「穩定」與「正在上升」。
     private static func settle(_ label: String,
                                seconds: Double,
                                completion: @escaping ([UInt64], Int) -> Void) {
@@ -388,7 +335,7 @@ enum G5Diagnostics {
             series.append(sample.total)
             lastRenderers = sample.renderers
             if elapsed >= seconds {
-                // 靜置完之後再連取幾格：單一格會被一次 GC／一次快取抖動決定。
+                // 連取幾格，避免單一格被 GC 或快取抖動決定。
                 sampleBurst(label: label, tick: 0) { burst in
                     completion(series + burst, lastRenderers)
                 }
@@ -419,8 +366,7 @@ enum G5Diagnostics {
                 processes.filter { $0.path.contains("Helper (Renderer)") }.count)
     }
 
-    /// 印出「誰用掉了記憶體」。沒有這一行，`+163MB` 只能靠猜 —— 而猜錯
-    /// 的方向是把「網絡快取」當成「休眠分頁」。
+    /// 印出記憶體的組成，免得把網絡快取當成休眠分頁的成本。
     private static func logBreakdown(_ label: String) {
         let processes = ProcessSampler.bundleProcesses()
         let own = ProcessSampler.ownFootprint()
@@ -443,10 +389,7 @@ enum G5Diagnostics {
             !path.contains("Helper (Renderer)") && !path.contains("Helper (Network)")
                 && !path.contains("Helper (GPU)") && !path.contains("Helper (Storage)")
         }
-        // 「其他」要講出名字。第一次演練看到「其他 3×93.7MB」，我第一反應是
-        // 「renderer 之外還有什麼」—— 沒有名字就只能猜，而猜錯的方向正是
-        // 把網絡服務的快取當成休眠分頁的成本。CEF 的 network service 在這
-        // 個 build 裡叫 `Scope Helper`（沒有 `(Network)` 後綴）。
+        // 「其他」要列名字：CEF 的 network service 叫 `Scope Helper`，沒有 `(Network)` 後綴。
         var otherNames: [String: (count: Int, bytes: UInt64)] = [:]
         for process in processes where !process.path.contains("Helper (Renderer)")
             && !process.path.contains("Helper (Network)")
@@ -473,10 +416,7 @@ enum G5Diagnostics {
 
     // MARK: - 等頁面
 
-    /// 等全部**有引擎**的分頁 `readyState` 到 complete／interactive。
-    ///
-    /// 已休眠的分頁跳過（它沒有引擎可以問）。這在相位 B 的載入階段不會
-    /// 發生（載入中的分頁被 `loading` 守衛擋住），但程式不應該靠那個巧合。
+    /// 等全部有引擎的分頁 `readyState` 到 complete／interactive；已休眠的跳過。
     private static func waitAllLoaded(timeout: Double, completion: @escaping (Bool) -> Void) {
         guard let controller else { completion(false); return }
         let deadline = Date().addingTimeInterval(timeout)

@@ -1,24 +1,12 @@
 import Foundation
 
-/// 1Hz 的進程取樣器。
-///
-/// 三條設計限制（每一條都來自 M1/C5 的實測教訓）：
-///
-/// 1. **不可以在主執行緒取樣。** `bundleProcesses()` 要掃全部進程 + 每個進程兩次
-///    syscall；放在主執行緒會直接卡住 Web 引擎。
-/// 2. **第一個樣本沒有 CPU 數字。** CPU% 是「兩次樣本的差」，第一次沒有前值。
-///    回 `nil` 而不是 0 —— 否則「剛開始量」會看起來像「沒有在用 CPU」。
-/// 3. **`wall` 太短就不算百分比。** C5 吃過這個虧：最後一個樣本的 wall 只有
-///    20ms，算出 124% 的假尖峰。低於 0.5 秒的區間直接跳過。
+/// 1Hz 的進程取樣器，在背景佇列執行（取樣太慢，不可以放在主執行緒）。
+/// CPU% 是兩次樣本的差：第一個樣本、或區間短於 0.5 秒時為 `nil`，不是 0。
 public final class ObservationSampler: @unchecked Sendable {
 
     public static let shared = ObservationSampler()
 
-    /// 一個進程的原始取樣。
-    ///
-    /// 為什麼這裡自己定義一份而不是用 `Browser.ProcessResource`：
-    /// `CEFContent` 不依賴 `Browser`（Browser 是純 tab 邏輯，引擎實作不應該
-    /// 認識它）。由殼層做一次 5 行的轉換，換來的是依賴方向不會反過來。
+    /// 一個進程的原始取樣。`CEFContent` 不依賴 `Browser`，由殼層轉換成 `Browser.ProcessResource`。
     public struct SampledProcess: Sendable {
         public let pid: Int32
         public let role: String
@@ -26,11 +14,7 @@ public final class ObservationSampler: @unchecked Sendable {
         public let footprintBytes: UInt64
     }
 
-    /// 單次取樣的耗時分佈。
-    ///
-    /// 為什麼要看分佈而不是只看最大：全掃那一次的代價與「系統上有多少進程」成正比
-    /// （實測 24–105ms，視當時負載），而其餘時間只量十幾個 pid（約 0.4ms）。
-    /// 用最大值判斷會得出「這個取樣器很貴」；用平均才答得出「它每秒吃多少」。
+    /// 單次取樣的耗時分佈。全掃那一次遠比其餘慢，所以不能只看最大值。
     public struct Cost: Sendable {
         public let samples: Int
         public let medianMilliseconds: Double
@@ -49,33 +33,23 @@ public final class ObservationSampler: @unchecked Sendable {
         public let purgedPIDs: [Int32]
     }
 
-    /// 兩次樣本之間至少要這麼久才算 CPU%。見上面第 3 點。
+    /// 兩次樣本之間至少要這麼久才算 CPU%，避免過短的區間造成假尖峰。
     private static let minimumWindowNanoseconds: UInt64 = 500_000_000
 
     /// 每幾次樣本清一次死掉的 pid。
     private static let purgeEveryNTicks = 5
 
-    /// 每幾次樣本重新掃一次全部進程。
-    ///
-    /// 為什麼不是每次都掃：`bundleProcesses()` 要對系統上**每一個** pid 呼叫
-    /// `proc_pidpath`（這部機上約 500–800 個），實測一次 24–39ms。每秒做一次
-    /// 等於常駐 2–4% 一個核心 —— 一個「觀測工具」自己不應該吃這麼多。
-    /// 改成每 5 秒掃一次，其餘時間只量已知的十幾個 helper（一次約 1ms）。
-    ///
-    /// 新出現的 renderer 不會漏：它們會先透過握手報上 pid，那時直接加入清單，
-    /// 不需要等下一次全掃。
+    /// 每幾次樣本重新掃一次全部進程。全掃要對系統上每個 pid 呼叫 `proc_pidpath`，所以不每次做；
+    /// 新的 renderer 會透過握手立即加入，不必等全掃。
     private static let fullScanEveryNTicks = 15
 
     private let queue = DispatchQueue(label: "app.scope.observation", qos: .utility)
     private let lock = NSLock()
 
     private var timer: DispatchSourceTimer?
-    /// 追蹤中的進程：pid → 角色。角色只需查一次（要讀 argv，比 rusage 貴）。
+    /// 追蹤中的進程：pid → 角色。角色要讀 argv，只查一次。
     private var tracked: [Int32: String] = [:]
-    /// 上一次全掃是第幾個 tick。用 optional 而不是 `Int.min` ——
-    /// 用 `Int.min` 之後 `tickCount - lastFullScanTick` 會在第一次就溢位，
-    /// Swift 的除錯版直接 trap（EXC_BREAKPOINT），整個 app 在第一個樣本就死。
-    /// 這個 bug 是實測撞出來的（2026-11-02 21:21 的 crash report）。
+    /// 上一次全掃是第幾個 tick。不可以用 `Int.min` 當初值：相減會溢位而 trap。
     private var lastFullScanTick: Int?
     private var previous: [Int32: (cpuNanoseconds: UInt64, wallNanoseconds: UInt64)] = [:]
     private var processes: [SampledProcess] = []
@@ -84,12 +58,12 @@ public final class ObservationSampler: @unchecked Sendable {
     private var maxTickMilliseconds: Double = 0
     private var sampledAt: Date?
     private var purgedPIDs: [Int32] = []
-    /// 最近 120 次取樣的耗時（ms），用來算分佈。
+    /// 最近 120 次取樣的耗時（ms）。
     private var recentCosts: [Double] = []
 
     public init() {}
 
-    /// 開始每秒取樣。重複呼叫是幂等的。
+    /// 重複呼叫是幂等的。
     public func start(interval: TimeInterval = 1.0) {
         queue.async { [weak self] in
             guard let self, self.timer == nil else { return }
@@ -139,20 +113,12 @@ public final class ObservationSampler: @unchecked Sendable {
 
     // MARK: - 取樣
 
-    /// 每 5 秒重建一次「要追蹤哪些進程」。見 `fullScanEveryNTicks`。
     private func refreshTrackedIfNeeded() {
         let isDue = lastFullScanTick.map { tickCount - $0 >= Self.fullScanEveryNTicks } ?? true
         if isDue {
             lastFullScanTick = tickCount
-            // 角色（renderer／gpu／network…）要讀 argv（`KERN_PROCARGS2`），比
-            // `proc_pidpath` 貴得多。**已經知道的不再問一次**：全掃只為「發現
-            // 新的進程」，不是為「重新判斷舊的」。
-            //
-            // 這不是微觀優化：C0 加上角色判斷之後，全掃由 24–39ms 升到約 200ms，
-            // 15 秒一次就吃掉 1.3% 一個核心 —— 一個觀察工具自己不應該這樣。
-            // 取捨：同一個 pid 在兩次全掃之間若被系統回收再重用，角色會是舊的；
-            // 但它必須仍然是「我們 bundle 裡的 helper」才會留在清單裡，
-            // 而那種情況下的誤差只是分組顯示，不會影響總量。
+            // 沿用已知的角色：讀 argv 比 `proc_pidpath` 貴得多。
+            // 代價是 pid 在兩次全掃之間被另一個 helper 重用時，角色會暫時是舊的。
             let previousRoles = tracked
             var refreshed: [Int32: String] = [:]
             for child in ProcessSampler.bundleProcesses() {
@@ -162,8 +128,7 @@ public final class ObservationSampler: @unchecked Sendable {
             tracked = refreshed
         }
 
-        // 握手報上來的 pid 立即加入，不等下一次全掃。新分頁的 renderer 就是
-        // 靠這條在 1 秒內出現在數字裡，而不是要等最多 5 秒。
+        // 握手報上來的 pid 立即加入，不等下一次全掃。
         for pid in Set(Observation.rendererPIDsByBrowser.values.joined()) where tracked[pid] == nil {
             tracked[pid] = ProcessSampler.role(pid: pid).rawValue
         }
@@ -204,15 +169,13 @@ public final class ObservationSampler: @unchecked Sendable {
             ))
         }
 
-        // 死掉的進程從追蹤清單移除，否則它會一直留在這裡（rusage 每次都失敗），
-        // 而 pid 一旦被系統重用，我們就會拿舊角色去解讀新進程。
+        // 移除死掉的進程，否則 pid 被重用時會套用舊角色。
         for pid in dead {
             tracked.removeValue(forKey: pid)
             next.removeValue(forKey: pid)
         }
 
-        // 清掉已經不存在的 pid。不做這件事，映射表只會越長越大，而且
-        // 一個「已經死掉的 pid 被系統重用」會讓歸因悄悄接到錯的進程。
+        // 同步清掉握手映射表裡已死的 pid。
         if tickCount % Self.purgeEveryNTicks == 0 {
             let alive = Set(next.keys)
             let referenced = Set(Observation.rendererPIDsByBrowser.values.joined())

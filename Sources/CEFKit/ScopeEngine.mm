@@ -1,8 +1,5 @@
 #import "ScopeCEF.h"
-// 一定要 import 這個（不只是補一個 `extern "C"`）：它同時讓編譯器檢查
-// 「宣告的簽名」與「定義的簽名」一致。少了它，這裡的定義會用 C++ 的名字
-// 修飾，Swift 找 C 符號就找不到 —— 症狀是連結期 Undefined symbols，
-// 而編譯完全沒有警告（這個標頭的檔頭已經寫過一次同樣的教訓）。
+// 必須 import：提供 `extern "C"` 宣告，否則這裡的定義會用 C++ 名字修飾，Swift 連結失敗。
 #include "include/ScopeObservation.h"
 
 #include "include/cef_app.h"
@@ -18,46 +15,32 @@
 #include <libproc.h>
 #include <sys/proc_info.h>
 
-/// renderer 非正常結束的累計次數。
-///
-/// 放在全域（而非 `namespace {}` 內）是刻意的：`ScopeBrowserView.mm` 的
-/// `ScopeClient::OnRenderProcessTerminated` 要 `extern` 它。用 atomic 是因為
-/// crash 回報可能來自非 UI 執行緒 —— 雖然 CEF 標頭寫明這個回呼在 UI thread，
-/// 但計數器本身沒有理由依賴那個假設。
+/// renderer 非正常結束的累計次數。不可放進匿名 namespace：`ScopeBrowserView.mm` 會 `extern` 它。
 std::atomic<int> g_rendererTerminations{0};
 
-/// 給 Swift 的 CEF 版本字串。`CEF_VERSION` 是 `cef_version.h` 的編譯期常數，
-/// 所以這個函式沒有 runtime 成本，也不會與 framework 的實際版本混淆。
 const char *ScopeEngineVersion(void) { return CEF_VERSION; }
 
 namespace {
 
-/// CefScopedLibraryLoader 必須活到 process 結束：它持有 dlopen 的 handle，
-/// 解構時會 dlclose。所以放 static，不用區域變數。
+/// 必須活到 process 結束：它持有 dlopen 的 handle，解構時會 dlclose。
 CefScopedLibraryLoader *g_loader = nullptr;
 
-/// CefMainArgs 需要 char**，所以字串本體也要活著。
+/// `CefMainArgs` 只持有 `char **`，字串本體也要活著。
 std::vector<std::string> g_argStorage;
 std::vector<char *> g_argv;
 
 bool g_initialized = false;
 NSString *g_logPath = nil;
 
-/// 極簡 CefApp。
-///
-/// C0 只要求 `CefInitialize` 接受它。command line 的調整集中在
-/// `OnBeforeCommandLineProcessing`，之後要關功能、開 trace 都在這裡加，
-/// 不要在 Swift 側散落。
+/// command line 開關集中在 `OnBeforeCommandLineProcessing`。
 class ScopeApp : public CefApp {
 public:
   void OnBeforeCommandLineProcessing(
       const CefString &process_type,
       CefRefPtr<CefCommandLine> command_line) override {
-    // 開發期不要被 keychain 授權彈窗卡住啟動。M5 做密碼整合時要拿掉。
+    // 避免開發期被 keychain 授權彈窗卡住啟動。
     command_line->AppendSwitch("use-mock-keychain");
 
-    // 之後要關的功能（背景預熱、tab discarding 的預設策略）加在這裡，
-    // 不要散落到 Swift 側 —— 那些是引擎的行為，不是殼的行為。
     (void)process_type;
   }
 
@@ -65,10 +48,6 @@ private:
   IMPLEMENT_REFCOUNTING(ScopeApp);
 };
 
-/// 由 NSProcessInfo 重建 argv。
-///
-/// 不用 Swift 傳 `CommandLine.unsafeArgv` 進來：那條路要處理指標可空性與
-/// C 字串生命週期，換來的只是省一次複製。CEF 要的只是開關字串。
 void BuildArgs() {
   if (!g_argv.empty()) {
     return;
@@ -91,9 +70,7 @@ NSString *DefaultLogPath() {
   return [base stringByAppendingPathComponent:@"cef.log"];
 }
 
-/// 自進程啟動（含 dyld）以來的毫秒數。原點與 Swift 的 `StartupTrace` 相同
-/// （`proc_pidinfo` 的 `pbi_start_tvsec/usec`），所以這裡的數字可以直接
-/// 與 `[startup] 引擎初始化完成 N ms` 那條對照。
+/// 自進程啟動（含 dyld）以來的毫秒數，原點與 Swift 的 `StartupTrace` 相同。取不到時回 0。
 double SinceProcessStart() {
   static double origin = [] {
     struct proc_bsdinfo info;
@@ -110,21 +87,13 @@ double SinceProcessStart() {
   return origin > 0.0 ? (current - origin) * 1000.0 : 0.0;
 }
 
-/// 印一段的累計與增量。
-///
-/// 為什麼要分段：`SCOPE_STARTUP_TRACE` 只有一個「引擎初始化完成」里程碑，
-/// 它把三件完全不同的事壓成一個數字 —— `dlopen` 341MB 的 framework
-/// （受 page cache／磁碟狀態影響，屬於環境）、`CefExecuteProcess`
-/// （主進程正常拿到 -1，幾乎 0）、以及 `CefInitialize`（真正的工作）。
-/// 混在一起時，「引擎 850ms」分不出是**我們的 handler 拖慢了初始化**，
-/// 還是**這部機這一刻的磁碟冷**。C8 要回答的正是前者。
+/// `SCOPE_STARTUP_TRACE` 開啟時，印出一段的累計與增量。
 void TraceStep(const char *label, double *previous) {
   if (getenv("SCOPE_STARTUP_TRACE") == nullptr) {
     return;
   }
   double now = SinceProcessStart();
-  // 取不到進程啟動時間時印「—」，不印 0。0 會被讀成「這一段不用時間」，
-  // 而真相是「量不到」—— 這是本專案反覆付出代價的一類錯誤。
+  // 取不到進程啟動時間時印「—」，避免被讀成 0 ms。
   if (now <= 0.0) {
     fprintf(stdout, "[startup]   step %-20s      — ms\n", label);
     fflush(stdout);
@@ -136,7 +105,7 @@ void TraceStep(const char *label, double *previous) {
   *previous = now;
 }
 
-/// 從已載入（或未載入）的 framework bundle 讀執行期版本。
+/// 從 framework bundle 的 Info.plist 讀執行期版本。
 NSString *FrameworkVersion() {
   NSString *frameworks = [[NSBundle mainBundle] privateFrameworksPath];
   if (frameworks.length == 0) {
@@ -145,7 +114,7 @@ NSString *FrameworkVersion() {
   NSString *path = [frameworks
       stringByAppendingPathComponent:@"Chromium Embedded Framework.framework"];
   NSBundle *bundle = [NSBundle bundleWithPath:path];
-  // 變數不可以叫 short —— 它是 C++ 的型別關鍵字，在 .mm 裡會直接編不過。
+  // 不可以叫 `short`：那是 C++ 關鍵字。
   NSString *runtimeVersion =
       [bundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
   return runtimeVersion.length > 0 ? runtimeVersion : @"unknown";
@@ -184,8 +153,7 @@ NSString *FrameworkVersion() {
 
   CefRefPtr<ScopeApp> app(new ScopeApp());
 
-  // 主進程會拿到 -1；如果我們自己被當成子進程啟動（正常不會，因為 helper
-  // 是獨立執行檔），這裡會阻塞到該進程結束並回傳它的 exit code。
+  // 主進程會拿到 -1；被當成子進程啟動時會阻塞到結束並回傳 exit code。
   int exitCode = CefExecuteProcess(mainArgs, app, nullptr);
   if (exitCode >= 0) {
     exit(exitCode);
@@ -193,8 +161,7 @@ NSString *FrameworkVersion() {
   TraceStep("CefExecuteProcess", &step);
 
   CefSettings settings;
-  // M1 明確不啟用 sandbox：ad-hoc 簽名 + sandbox 只會製造假 bug。
-  // M5 做真正的簽名與公證時再開，屆時 helper 也要一起加 CefScopedSandboxContext。
+  // ad-hoc 簽名下不啟用 sandbox；啟用時 helper 也要加 CefScopedSandboxContext。
   settings.no_sandbox = true;
   settings.log_severity = LOGSEVERITY_INFO;
   settings.multi_threaded_message_loop = false;

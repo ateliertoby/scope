@@ -2,21 +2,13 @@ import AppKit
 import CEFContent
 import Content
 
-/// 內容層工廠 —— 整個 app 唯一決定「用哪個引擎」的地方。
-///
-/// M1 之後預設就是 Chromium（`CEFSurface`）。只有在 bundle 裡找不到
-/// Chromium Embedded Framework 時才退回 `StubSurface`：`--dump-layout`
-/// 這類無頭診斷、以及直接 `swift run` 的情況仍然要能跑。
+/// 唯一決定用哪個引擎的地方。預設是 `CEFSurface`；找不到 Chromium Embedded Framework 時才退回 `StubSurface`。
 @MainActor
 final class SurfaceFactory {
 
     private var counter = 0
 
-    /// 每一次建立之後的掛鉤。
-    ///
-    /// 存在理由只有一個：殼層要為每一個引擎接上回呼（M3 C6 的捲動回報），
-    /// 而建立點有三個（新分頁、喚醒、會話恢復）。三個地方各自記得接一次的話，
-    /// 總有一個會漏 —— 而漏掉的那個症狀是「那些分頁 ⌘Q 之後回到頂部」。
+    /// 每一次建立之後的掛鉤：建立點有多個，在這裡接回呼才不會漏。
     var decorate: ((any ContentSurface) -> Void)?
 
     func make() -> any ContentSurface {

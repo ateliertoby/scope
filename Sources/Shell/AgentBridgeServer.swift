@@ -3,31 +3,14 @@ import Browser
 import Foundation
 import Network
 
-/// 本機 Agent Bridge（M4 M2）：`127.0.0.1:19222`，Bearer token。
-/// 寫操作只有：M3 的 `PATCH /pins/:id`（只改 pin 的 status／note），與 M5 M1 的
-/// `POST /tabs`、`POST /tabs/:id/release`、`DELETE /tabs/:id`（只碰 Autopilot 分頁），
-/// M5 M2 的 `POST /tabs/:id/act`（結構化動作，只對 Autopilot 分頁生效），以及 M6 M2 的
-/// `POST /tabs/:id/viewport`（同樣只對 Autopilot 分頁）與 `POST /window/dock`（搬視窗），
-/// 以及 `POST /app/relaunch`（重啟到最新 build，忙碌時 409）。
-/// M7 M1 的 `console`／`network`／`network/:reqId/body` 與 M7 M2 的 `inspect`／`audit`／`storage`
-/// 全部唯讀。
-///
-/// 這一層**只搬 bytes**：解析、驗證、回應格式全部在 `Browser/BridgeHTTP.swift`
-/// （可以不開 socket 就測）。這裡做的是 socket 生命週期、逾時、併發上限，
-/// 與把路由交給主執行緒上的 `AgentContextProvider`。
-///
-/// 為甚麼整個跑在主佇列：所有資料（分頁、console 環、JS 執行、截圖）本來就只能
-/// 在主執行緒碰。請求量是「Agent 偶爾問一下」，不值得為它多一條執行緒與一層鎖。
-/// 所有 I/O 都是非同步回呼，不會卡住 UI。
+/// 本機 Agent Bridge：`127.0.0.1`，Bearer token。寫操作只碰 pin、Agent 駕駛中的分頁、視窗停靠與 app 重啟，其餘唯讀。
+/// 這一層只管 socket 生命週期；解析與安全驗證在 `Browser/BridgeHTTP.swift`。全部跑在主佇列。
 @MainActor
 final class AgentBridgeServer {
 
-    /// 同時開著的連線上限。超過直接關掉新的 —— 本機只有 Agent 在用，
-    /// 有幾十條同時來就是有東西在亂打。
     static let maxConnections = 16
 
-    /// 一條連線由接受到回應送完的時間上限（含 `/active` 的 JS 1.5 秒）。
-    /// M5 M2：`act` 的 `wait` 最長 5 秒、`type` 最多兩趟 JS，10 秒確保不會跟 socket 逾時賽跑。
+    /// 由接受到回應送完的上限；要比 `act` 的 `wait`（最長 5 秒）加 JS 逾時更長。
     static let connectionTimeout: TimeInterval = 10
 
     static let version = "m7-m2"
@@ -35,12 +18,12 @@ final class AgentBridgeServer {
     let config: BridgeConfig
     private let provider: () -> AgentContextProvider?
 
-    /// 分頁 ID → 擁有它的視窗（不一定是前面那一個）。找不到就退回 `provider`。
+    /// 分頁 ID → 擁有它的視窗（不一定是最前面那個）。
     var tabProvider: @MainActor (UUID) -> AgentContextProvider? = {
         WindowManager.shared.agentContext(forTab: $0)
     }
 
-    /// 停靠視窗；回被停靠視窗的語境與位置。可注入：測試不搬真的視窗。
+    /// 可注入：測試不搬真的視窗。
     var dockWindow: @MainActor (BridgeWindowDockRequest)
         -> (provider: AgentContextProvider, placement: DockPlacement)? = { request in
             WindowManager.shared.dockWindow(
@@ -55,8 +38,7 @@ final class AgentBridgeServer {
             ).map { ($0.controller.agentContext, $0.placement) }
         }
 
-    /// 正在跑的 build。**啟動時就要讀**（見 `init`）：重新 build 會換掉磁碟上的
-    /// `Info.plist`，若到那時才第一次讀，就會把新 build 的 ID 當成自己的。
+    /// **啟動時就要讀**（見 `init`）：重新 build 會換掉磁碟上的 `Info.plist`，遲了就會讀到新 build 的 ID。
     static let buildID = Bundle.main.object(forInfoDictionaryKey: "ScopeBuildID") as? String
 
     var healthProvider: @MainActor () -> BridgeHealth = {
@@ -79,12 +61,10 @@ final class AgentBridgeServer {
     private var listener: NWListener?
     private var connections: [ObjectIdentifier: Connection] = [:]
     private var token = ""
-    /// token 檔是我們寫的（`stop` 只刪自己寫的那一份）。
     private var wroteToken = false
 
     private(set) var isReady = false
 
-    /// 每條連線的狀態。
     @MainActor
     private final class Connection {
         let connection: NWConnection
@@ -106,7 +86,7 @@ final class AgentBridgeServer {
 
     // MARK: - 生命週期
 
-    /// 啟動。任何失敗都只寫 log，**不影響 app 啟動**（port 被佔、token 寫不進去）。
+    /// 任何失敗都只寫 log，**不影響 app 啟動**。
     func start() {
         guard listener == nil else { return }
         guard config.enabled else {
@@ -123,15 +103,14 @@ final class AgentBridgeServer {
         }
 
         let parameters = NWParameters.tcp
-        // 只綁 loopback：別台機連不到，跟防火牆設定無關。
+        // 只綁 loopback，別台機連不到。
         parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: port)
         parameters.acceptLocalOnly = true
         parameters.allowLocalEndpointReuse = true
 
         let listener: NWListener
         do {
-            // port 只放在 `requiredLocalEndpoint`：`NWListener(using:on:)` 再給一次
-            // port 會得到 EINVAL（實測），而只給 `on:` 又會綁到所有介面。
+            // port 只放在 `requiredLocalEndpoint`：`using:on:` 再給一次會 EINVAL，只給 `on:` 又會綁到所有介面。
             listener = try NWListener(using: parameters)
         } catch {
             NSLog("[bridge] 未啟動：%@", String(describing: error))
@@ -175,7 +154,7 @@ final class AgentBridgeServer {
     private func listenerStateChanged(_ state: NWListener.State) {
         switch state {
         case .ready:
-            // 綁到了才寫 token：搶不到 port 的第二個實例不可以覆寫第一個的 token。
+            // 綁到了才寫 token：搶不到 port 的第二個實例不可以覆寫第一個的。
             do {
                 try BridgeToken.writeToken(token, to: config.tokenPath)
                 wroteToken = true
@@ -192,7 +171,7 @@ final class AgentBridgeServer {
                   String(describing: error), Int(config.port))
             stop()
         case .waiting(let error):
-            // 例如 port 被佔：不要在背景一直等，直接放手。
+            // 例如 port 被佔：直接放手，不在背景等。
             NSLog("[bridge] 無法監聽 port %d：%@", Int(config.port), String(describing: error))
             stop()
         default:
@@ -261,7 +240,7 @@ final class AgentBridgeServer {
         guard !connection.finished, !connection.responding else { return }
         connection.responding = true
         connection.timeout?.cancel()
-        // 保持寫入逾時：若對端停止讀資料，連線槽仍會被強制回收。
+        // 對端停止讀資料時，連線槽仍會被強制回收。
         let sendTimeout = DispatchWorkItem { [weak self, weak connection] in
             MainActor.assumeIsolated {
                 guard let self, let connection else { return }
@@ -304,19 +283,19 @@ final class AgentBridgeServer {
         }
     }
 
-    /// 已通過安全閘的請求 → 回應。`internal` 給測試直接呼叫。
+    /// 已通過安全閘的請求 → 回應。測試會直接呼叫。
     func route(_ request: BridgeRequest,
                completion: @escaping @MainActor (BridgeHTTPResponse) -> Void) {
         let route = BridgeRoute(method: request.method, path: request.path)
         if route == .health {
             return completion(.json(body: healthProvider()))
         }
-        // App 級動作：一個視窗都沒有也要做得到，所以排在 `provider()` 之前。
+        // App 級動作：沒有視窗也要做得到，所以排在 `provider()` 之前。
         if route == .relaunchApp {
             return completion(relaunch(request.body))
         }
         if route == .notFound {
-            // GET 一律過安全閘，所以「路徑存在但不收 GET」要在這裡分出來。
+            // GET 一律過安全閘，「路徑存在但不收 GET」要在這裡分出來。
             let allow = BridgeRoute.allowedMethods(for: request.path)
             if request.method == "GET", allow != "GET" {
                 return completion(.error(status: 405, message: "method not allowed", allow: allow))
@@ -559,7 +538,7 @@ final class AgentBridgeServer {
     }
 
     private func dock(_ body: BridgeWindowDockRequest, provider: AgentContextProvider) -> BridgeHTTPResponse {
-        // 配額要在動視窗之前查：否則被拒的請求會留下一個空的新視窗。
+        // 配額要在動視窗之前查，否則被拒的請求會留下一個空視窗。
         if body.url != nil, let error = provider.autopilotQuotaError {
             return .error(status: error.status, message: error.message)
         }

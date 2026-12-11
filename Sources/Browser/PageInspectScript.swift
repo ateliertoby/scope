@@ -1,20 +1,15 @@
 import Foundation
 
-// M7 M2：元素版面診斷（`GET /tabs/:id/inspect?ref=@e3` 或 `?selector=.card`）。
-//
-// 與 `PageSnapshotScript` 同一個原則：JS 是**資料**，與它的回程解析放在一起。
-// 唯一被參數化的是 ref（經 `PageSnapshotScript.normalizeRef` 嚴格驗證）或 CSS selector
-// （以 JSON 字串字面值嵌入，交給 `document.querySelector`，壞 selector 只會被 catch）。
-// **唯讀**：不捲動、不聚焦、不改 DOM —— 人類正在看的分頁也可以安全地查。
+// 元素版面診斷（`GET /tabs/:id/inspect`）。**唯讀**：不捲動、不聚焦、不改 DOM。
+// 安全：ref 經 `normalizeRef` 驗證；selector 只以字串字面值嵌入，交給 `document.querySelector`。
 
-/// 要查的元素：快照的 `@eN`，或 CSS selector。
 public enum BridgeInspectTarget: Sendable, Equatable {
     case ref(String)
     case selector(String)
 
     public static let maxSelectorLength = 512
 
-    /// `?ref=@e3` 或 `?selector=.card`（擇一）。都沒有、兩個都有、格式不對 → 400。
+    /// ref 與 selector 必須擇一；都沒有、兩個都有、格式不對 → 400。
     public static func parse(_ query: [String: String]) throws -> BridgeInspectTarget {
         let ref = query["ref"].map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
         let selector = query["selector"].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
@@ -36,7 +31,6 @@ public enum BridgeInspectTarget: Sendable, Equatable {
         }
     }
 
-    /// 給人看的描述（回應裡的 `target`）。
     public var description: String {
         switch self {
         case .ref(let ref): return ref
@@ -60,7 +54,6 @@ public struct InspectRect: Codable, Sendable, Equatable {
     }
 }
 
-/// 四邊（CSS px）。
 public struct InspectEdges: Codable, Sendable, Equatable {
     public let top: Double
     public let right: Double
@@ -99,10 +92,9 @@ public struct InspectBoxModel: Codable, Sendable, Equatable {
     }
 }
 
-/// 頁面回傳的元素診斷。`found == false` 時只有 `error` 有意義。
+/// `found == false` 時只有 `error` 有意義。
 public struct PageInspectPayload: Codable, Equatable, Sendable {
     public let found: Bool
-    /// 找不到的原因：stale ref、selector 不合法、沒有元素符合、頁面未就緒。
     public let error: String?
     public let tag: String
     public let id: String?
@@ -110,11 +102,11 @@ public struct PageInspectPayload: Codable, Equatable, Sendable {
     public let role: String?
     /// 可見文字（空白合併、上限 160 字）。
     public let text: String
-    /// 最近的 `data-src`（`file:line:col`，UI pin 的原始碼對應）。
+    /// 最近的 `data-src`（`file:line:col`）。
     public let dataSrc: String?
     public let rect: InspectRect?
     public let boxModel: InspectBoxModel?
-    /// 關鍵 computed styles（key 是 `PageInspectScript.styleKeys`）。
+    /// key 是 `PageInspectScript.styleKeys`。
     public let styles: [String: String]
     /// 由近到遠最多 6 個祖先：`div#app.main [flex, relative, overflow:hidden]`。
     public let parents: [String]
@@ -149,11 +141,9 @@ public struct PageInspectPayload: Codable, Equatable, Sendable {
     }
 }
 
-/// `GET …/inspect` 的回應：分頁中繼資料 + 元素診斷（攤平在同一層）。
 public struct BridgeInspectPayload: Codable, Equatable, Sendable {
     public let tabId: String
     public let url: String
-    /// `@e3` 或 selector 原文。
     public let target: String
     public let element: PageInspectPayload
 
@@ -192,14 +182,14 @@ public enum PageInspectScript {
     static let maxDescriptorLength = 200
     static let maxStyleValueLength = 160
 
-    /// 回傳的 computed styles（CSSStyleDeclaration 的 camelCase 名稱）。
+    /// CSSStyleDeclaration 的 camelCase 名稱。
     public static let styleKeys = [
         "display", "position", "visibility", "opacity", "zIndex", "overflow", "overflowX", "overflowY",
         "pointerEvents", "boxSizing", "flexDirection", "justifyContent", "alignItems", "gridTemplateColumns",
         "color", "backgroundColor", "fontFamily", "fontSize", "fontWeight", "lineHeight",
     ]
 
-    /// 一個**表達式**（IIFE），回傳 JSON 字串。
+    /// 一個**表達式**，回傳 JSON 字串。ref 不合法回 nil。
     public static func expression(for target: BridgeInspectTarget) -> String? {
         let lookup: String
         switch target {
@@ -273,7 +263,7 @@ public enum PageInspectScript {
 
     // MARK: - 解析
 
-    /// 解析頁面回應。所有上限在這裡**再執行一次**（頁面可以改寫 `JSON.stringify`）。
+    /// 所有上限在這裡**再執行一次**：頁面可以改寫 `JSON.stringify`。
     public static func parse(_ raw: String?) -> PageInspectPayload {
         guard let raw else { return .failure("page not ready or script timed out (tab hibernated or loading?)") }
         guard let object = PageScriptJSON.object(raw), let found = PageScriptJSON.bool(object["found"]) else {
@@ -330,9 +320,9 @@ public enum PageInspectScript {
     }
 }
 
-// MARK: - 共用的 JSON 小工具（inspect／audit／storage）
+// MARK: - 共用的 JSON 小工具
 
-/// 頁面回傳的 JSON 一律當成不可信輸入：型別要對、數字要有限、字串要夾長度。
+/// 頁面回傳的 JSON 一律不可信：檢查型別、數字有限、字串夾長度。
 enum PageScriptJSON {
 
     static func object(_ raw: String?) -> [String: Any]? {

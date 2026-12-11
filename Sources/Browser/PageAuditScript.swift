@@ -1,10 +1,6 @@
 import Foundation
 
-// M7 M2：一鍵網站體檢（`GET /tabs/:id/audit`）。
-//
-// 一次 `evaluateJavaScript` 收集 Performance API（DCL／load／FCP／LCP／CLS／Long Tasks）與
-// DOM 健康度（節點數、橫向溢出與元兇、壞圖、缺 alt、無標記按鈕）。Scope 自己的分頁
-// CPU／RSS／流量與錯誤計數由殼層合併（`AgentContextProvider+DevTools`）。唯讀，不改頁面。
+// 一鍵網站體檢（`GET /tabs/:id/audit`）。唯讀，不改頁面。
 
 /// Performance API 的時間（ms，相對 navigation start）。拿不到的是 `nil`。
 public struct AuditVitals: Codable, Sendable, Equatable {
@@ -28,14 +24,13 @@ public struct AuditVitals: Codable, Sendable, Equatable {
     }
 }
 
-/// DOM 與響應式健康度。
 public struct AuditDOM: Codable, Sendable, Equatable {
     public let nodeCount: Int
     public let viewportWidth: Int
     public let viewportHeight: Int
     public let scrollWidth: Int
     public let scrollHeight: Int
-    /// `scrollWidth > viewportWidth + 1`（Swift 端重算，不信頁面）。
+    /// `scrollWidth > viewportWidth + 1`，由 Swift 端重算，不信頁面。
     public let horizontalOverflow: Bool
     /// 最多 5 個：`div#hero.banner (+120px)`。
     public let overflowingElements: [String]
@@ -43,7 +38,7 @@ public struct AuditDOM: Codable, Sendable, Equatable {
     public let brokenImages: [String]
     public let missingAltCount: Int
     public let emptyButtonCount: Int
-    /// 最多 5 個無標記按鈕的描述（方便 `inspect`）。
+    /// 最多 5 個無標記按鈕的描述。
     public let emptyButtons: [String]
 
     public init(nodeCount: Int, viewportWidth: Int, viewportHeight: Int, scrollWidth: Int, scrollHeight: Int,
@@ -63,21 +58,19 @@ public struct AuditDOM: Codable, Sendable, Equatable {
     }
 }
 
-/// 頁面那一半的體檢結果。
 public struct PageAuditResult: Sendable, Equatable {
     public let vitals: AuditVitals
     public let dom: AuditDOM
 }
 
-/// Scope 觀測層量到的這個分頁（`ObservationFeed` 最近一次樣本）。
 public struct BridgeAuditResources: Codable, Sendable, Equatable {
     /// 單核百分比；樣本未就緒是 `nil`。
     public let cpuPercent: Double?
     /// renderer 的 physical footprint（MB，一位小數）。
     public let rssMB: Double?
-    /// renderer 與其他分頁共用（數字是整個程序的）。
+    /// 這個 renderer 與其他分頁共用，數字是整個程序的。
     public let sharedProcess: Bool
-    /// 自取樣開始累計的傳輸量與請求數。
+    /// 自取樣開始累計。
     public let networkBytes: UInt64?
     public let requestCount: Int?
 
@@ -90,7 +83,7 @@ public struct BridgeAuditResources: Codable, Sendable, Equatable {
         self.requestCount = requestCount
     }
 
-    /// 兩邊都沒有這個分頁的資料 → `nil`（JSON 裡不出現 `resources`）。
+    /// 兩邊都沒有資料 → `nil`（JSON 裡不出現 `resources`）。
     public init?(resource: TabResource?, network: TabNetwork?) {
         guard resource != nil || network != nil else { return nil }
         let cpu = resource?.cpuPercent.map { ($0 * 10).rounded() / 10 }
@@ -100,7 +93,6 @@ public struct BridgeAuditResources: Codable, Sendable, Equatable {
     }
 }
 
-/// 目前的錯誤計數（與 `errors` 端點同一份資料）。
 public struct BridgeAuditErrors: Codable, Sendable, Equatable {
     public let consoleErrors: Int
     public let consoleWarnings: Int
@@ -119,7 +111,7 @@ public struct BridgeAuditErrors: Codable, Sendable, Equatable {
     }
 }
 
-/// `GET …/audit` 的回應。頁面讀不到（休眠、逾時）時 `jsAvailable: false`，沒有 `vitals`／`dom`。
+/// 頁面讀不到（休眠、逾時）時 `jsAvailable: false`，沒有 `vitals`／`dom`。
 public struct BridgeAuditPayload: Codable, Sendable, Equatable {
     public let tabId: String
     public let url: String
@@ -148,17 +140,13 @@ public enum PageAuditScript {
     public static let maxOverflowing = 5
     public static let maxBrokenImages = 10
     public static let maxEmptyButtons = 5
-    /// 找溢出元兇時最多看幾個元素（大頁面不要卡住 renderer）。
+    /// 找溢出元兇時最多看幾個元素，避免卡住 renderer。
     static let maxScannedElements = 5_000
     static let maxDescriptorLength = 200
     static let maxImageLength = 200
 
-    /// 一個**表達式**（IIFE），回傳 JSON 字串。
-    ///
-    /// `timeline` 只給 navigation／paint。LCP／layout-shift／longtask 是 observer-only：對它們呼叫
-    /// `getEntriesByType`，Chromium 每次都會在**頁面的** console 留一條
-    /// 「Deprecated API for given entry type.」，所以一律走 `observed`
-    /// （`PerformanceObserver({buffered:true}).takeRecords()`，同步取回已緩衝的條目）。
+    /// 一個**表達式**，回傳 JSON 字串。LCP／layout-shift／longtask 一律走 `PerformanceObserver`：
+    /// 對它們呼叫 `getEntriesByType` 會在頁面的 console 留下 deprecated 警告。
     public static let expression: String = """
     (function(){\
     function num(v){v=Number(v);return isFinite(v)&&v>=0?Math.round(v*10)/10:null;}\
@@ -207,7 +195,7 @@ public enum PageAuditScript {
 
     // MARK: - 解析
 
-    /// 根不是物件或缺 `vitals`／`dom` → nil（呼叫者當成 `jsAvailable: false`）。
+    /// 根不是物件或缺 `vitals`／`dom` → nil。
     public static func parse(_ raw: String?) -> PageAuditResult? {
         guard let object = PageScriptJSON.object(raw),
               let v = object["vitals"] as? [String: Any],
@@ -220,7 +208,7 @@ public enum PageAuditScript {
             loadMS: nonNegative(v["loadMS"]),
             fcpMS: nonNegative(v["fcpMS"]),
             lcpMS: nonNegative(v["lcpMS"]),
-            // CLS 是 0.xxxx 的量級：不經 `double` 的一位小數，自己取四位。
+            // CLS 取四位小數，不經 `double` 的一位小數。
             cls: (v["cls"] as? NSNumber).flatMap { n -> Double? in
                 guard CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue.isFinite else { return nil }
                 return (max(0, min(n.doubleValue, 1e6)) * 10_000).rounded() / 10_000

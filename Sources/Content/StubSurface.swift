@@ -1,9 +1,6 @@
 import AppKit
 
-/// M0 的假內容層：不做任何渲染，只顯示自己的編號與 URL。
-///
-/// 編號是「切換 tab 時 view 有沒有被重建」的可視證據 —— 如果切換後編號變了，
-/// 代表 `ContentContainerView` 把 view 殺掉重建，狀態保留就破了。
+/// 沒有引擎時的內容層，只顯示編號與 URL。編號改變代表切換 tab 時 view 被重建了。
 @MainActor
 public final class StubSurface: NSView, ContentSurface {
 
@@ -69,7 +66,7 @@ public final class StubSurface: NSView, ContentSurface {
         ])
     }
 
-    /// 畫成頁面底色，令內容區同殼層的灰色分得開。
+    /// 畫成頁面底色，令內容區與殼層的灰色分得開。
     public override func draw(_ dirtyRect: NSRect) {
         NSColor.textBackgroundColor.setFill()
         dirtyRect.fill()

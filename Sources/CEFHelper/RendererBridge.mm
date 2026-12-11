@@ -1,18 +1,6 @@
-// renderer 側的握手。
-//
-// 這支檔案回答 M2 唯一的架構問題：**CEF 不告訴 browser 進程「這個 tab 的
-// renderer 是邊個 pid」**（156 的 include/ 完全沒有這類 API，見 docs/plans/M2.md §1）。
-// 所以要反過來 —— renderer 自己知道 `getpid()`，也知道自己服務哪個
-// `CefBrowser`，兩者一起送回去，browser 側就有權威的 `browser_id → pid` 映射。
-//
-// 為什麼放在 helper 而不是 CEFKit：這是**只有 renderer 進程**才會執行的程式碼。
-// helper 那支 binary 同時也是 GPU／network／alerts 進程的入口，而 CEF 只會在
-// renderer 進程呼叫 `GetRenderProcessHandler()`。把它留在 helper 內，主 app
-// 那邊完全不需要知道握手的存在（也不會有第二份 `IMPLEMENT_REFCOUNTING`）。
-//
-// 除錯方式：`touch /tmp/scope-handshake-on` 之後再開 app，握手會 append 到
-// `/tmp/scope-handshake.log`。用檔案而不是環境變數，因為 Chromium 啟動子進程時
-// 的環境由它自己決定，不能假設我們設的變數會傳下去（M1 已實測）。
+// renderer 側的握手：CEF 不向 browser 進程提供 renderer 的 OS pid，所以由 renderer 主動送回
+// `getpid()` 與 browser id。除錯：`touch /tmp/scope-handshake-on` 後 log 寫到 `/tmp/scope-handshake.log`
+// （用檔案而不是環境變數：Chromium 不保證把環境變數傳給子進程）。
 
 #import <Foundation/Foundation.h>
 
@@ -35,11 +23,7 @@ namespace {
 constexpr char kLogPath[] = "/tmp/scope-handshake.log";
 constexpr char kSentinelPath[] = "/tmp/scope-handshake-on";
 
-/// 只寫檔，不寫 stdout：renderer 的 stdout 不會回到我們的終端機
-/// （CEF 把它接到自己的 log 機制），寫了也看不到。
-///
-/// `enabled` 只查一次（`std::once_flag`）：每個 frame 建立 context 都會經過
-/// 這裡，真的每個 context 都 `access()` 一次是沒必要的 syscall。
+/// sentinel 只查一次。log 只寫檔，因為 renderer 的 stdout 不會回到終端機。
 bool LogEnabled() {
   static std::once_flag once;
   static bool enabled = false;
@@ -69,12 +53,7 @@ void Append(const char *format, ...) {
   fclose(file);
 }
 
-/// 送一則握手訊息回 browser。
-///
-/// **`CefFrame::SendProcessMessage` 沒有回傳值**（156 的簽名是 `void`），所以
-/// 「有沒有送到」只能靠 frame 是否有效來判斷。這也是為什麼 C0 的斷言要同時看
-/// 兩邊：renderer 這邊記錄「我送出了」，browser 那邊記錄「我收到了」，兩者
-/// 對不上就代表訊息在半路消失（例如 browser 那側的 client 已經放掉）。
+/// 送一則握手訊息回 browser。`SendProcessMessage` 沒有回傳值，回 true 只代表已送出，不代表送達。
 bool SendHello(CefRefPtr<CefFrame> frame,
                const char *kind,
                const CefString &frameIdentifier,
@@ -96,12 +75,7 @@ bool SendHello(CefRefPtr<CefFrame> frame,
 
 class ScopeRenderLoadHandler : public CefLoadHandler {
  public:
-  /// 載入完成時重送握手。
-  ///
-  /// 為什麼需要重送：C0 實測看到 CEF log 有
-  /// `SendProcessMessage sent to detached frame … will be ignored` ——
-  /// frame 在 context 建立的那一刻可能已經被換掉了，訊息就靜靜消失。
-  /// 載入完成時 main frame 一定還在，是最穩的重送時機。
+  /// 重送握手：context 建立時的 frame 可能已 detached，訊息會被靜靜丟棄；載入完成時 main frame 一定還在。
   void OnLoadEnd(CefRefPtr<CefBrowser> browser,
                  CefRefPtr<CefFrame> frame,
                  int httpStatusCode) override {
@@ -119,11 +93,7 @@ class ScopeRenderLoadHandler : public CefLoadHandler {
 
 class ScopeRenderProcessHandler : public CefRenderProcessHandler {
  public:
-  /// renderer 進程第一次為某個 browser 建立時的時機。
-  ///
-  /// 理論上最早、最省，但 main frame 未必已存在 —— 所以這裡同時記錄
-  /// 「送得出去」與「frame 是 null 還是空 identifier」，讓 C0 用證據判斷
-  /// 該不該改用 `OnContextCreated`。
+  /// 最早的握手時機，但 main frame 未必已存在，所以 `OnContextCreated` 會再送。
   void OnBrowserCreated(CefRefPtr<CefBrowser> browser,
                         CefRefPtr<CefDictionaryValue> extra_info) override {
     const int browserID = browser != nullptr ? browser->GetIdentifier() : -1;
@@ -141,9 +111,7 @@ class ScopeRenderProcessHandler : public CefRenderProcessHandler {
            identifier.ToString().size(), sent ? 1 : 0);
   }
 
-  /// 每個 frame 的 JS context 建立時。main frame 與 iframe 都會到這裡，
-  /// 而 OOPIF 的 frame 會在**另一個** renderer 進程到 —— 那正是我們想要的行為：
-  /// 一個 tab 的多個進程都會報上同一個 browser id。
+  /// main frame 與 iframe 都會到這裡；OOPIF 會在另一個 renderer 進程以同一個 browser id 報到。
   void OnContextCreated(CefRefPtr<CefBrowser> browser,
                         CefRefPtr<CefFrame> frame,
                         CefRefPtr<CefV8Context> context) override {
@@ -160,7 +128,6 @@ class ScopeRenderProcessHandler : public CefRenderProcessHandler {
            isMain ? 1 : 0, identifier.ToString().size(), sent ? 1 : 0);
   }
 
-  /// renderer 側的 load handler。CEF 只在 renderer 進程會問這個。
   CefRefPtr<CefLoadHandler> GetLoadHandler() override {
     if (loadHandler_ == nullptr) {
       loadHandler_ = new ScopeRenderLoadHandler();
@@ -194,8 +161,7 @@ class ScopeRendererApp : public CefApp {
 
 }  // namespace
 
-/// 給 `main.mm` 用：這個 app 交給 `CefExecuteProcess` 之後就由 CEF 持有，
-/// 故意不回傳所有權（進程活多久它就活多久）。
+/// 給 `main.mm` 用；交給 `CefExecuteProcess` 之後由 CEF 持有。
 CefRefPtr<CefApp> ScopeCreateRendererApp() {
   return new ScopeRendererApp();
 }

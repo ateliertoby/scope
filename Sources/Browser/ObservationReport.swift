@@ -1,25 +1,17 @@
 import Foundation
 
-/// 一份可以離開這個 app 的觀測報告（M2 C4）。
+/// 一份可以離開這個 app 的觀測報告。
 ///
-/// **設計上的三個硬規則**，全部來自前面幾個 checkpoint 的教訓：
-///
-/// 1. **量不到 ≠ 0**。`nil` 在 Markdown 印 `—`、在 JSON 是 `null`。C5 吃過
-///    「0 秒判定已載入」的虧，C3 吃過 `?? 0` 把「不知道」變成「沒在用」的虧。
-/// 2. **報告要檢查得動自己**。每個分頁的來源加總、已歸因＋未歸屬＝總量、
-///    丟棄事件數，全部寫進報告。不然「少了幾條」與「剛好只量到這幾條」
-///    在紙上長得一模一樣。
-/// 3. **網址只出現消毒後的版本**。消毒發生在事件進入聚合層那一刻（D7），
-///    這一份只是沿用；`privacyIssues()` 再獨立掃一次渲染結果 —— 兩層都要，
-///    因為第一層只能保證「我記得消毒的地方」都消毒了。
+/// 1. **量不到 ≠ 0**：`nil` 在 Markdown 印 `—`、在 JSON 是 `null`。
+/// 2. 加總等式與丟棄事件數都寫進報告，令它可以自檢。
+/// 3. **網址只出現消毒後的版本**；`privacyIssues()` 再獨立掃一次渲染結果。
 public struct ReportDocument: Sendable {
 
-    /// 這份報告是哪個程式、哪個引擎、量了多久產生的。
     public struct Metadata: Sendable {
         public let generatedAt: Date
-        /// `CEF_VERSION`（編譯時寫死進 binary，不是 runtime 猜的）。
+        /// `CEF_VERSION`（編譯時寫死）。
         public let engine: String
-        /// 累計取樣了多少秒（最後一次 tick − 第一次 tick）。
+        /// 最後一次 tick − 第一次 tick。
         public let samplingSeconds: Double
         public let samples: Int
         public let level: ObservabilityLevel
@@ -37,11 +29,7 @@ public struct ReportDocument: Sendable {
         }
     }
 
-    /// 一個分頁的網路用量。
-    ///
-    /// 名稱刻意不叫 `TabNetwork` —— `Browser.TabNetwork` 已經有那個名字，
-    /// 同名會在 `ReportDocument` 的 scope 裡遮蔽它，於是 `networkRow: TabNetwork?`
-    /// 這種簽名會突然指到錯誤的型別（而錯誤訊息只說參數不對）。
+    /// 一個分頁的網路用量。不叫 `TabNetwork`，免得遮蔽 `Browser.TabNetwork`。
     public struct NetworkUsage: Sendable, Equatable {
         public let bytes: UInt64
         public let requestCount: Int
@@ -53,23 +41,19 @@ public struct ReportDocument: Sendable {
         public let overflowBytes: UInt64
         public let hiddenOriginCount: Int
 
-        /// 第三方佔比。nil = 完全沒有量到 bytes（不是 0%）。
+        /// nil = 沒有量到 bytes（不是 0%）。
         public var thirdPartyShare: Double? {
             guard bytes > 0 else { return nil }
             return Double(thirdPartyBytes) / Double(bytes)
         }
 
-        /// 報告自檢：來源加總必須等於這個分頁的 bytes。
+        /// 不變式：來源加總等於這個分頁的 bytes。
         public var isConsistent: Bool {
             origins.reduce(UInt64(0)) { $0 + $1.bytes } + otherOriginBytes + overflowBytes == bytes
         }
     }
 
-    /// 一個分頁的 CPU 中位數與樣本數。
-    ///
-    /// 為何要中位數：計劃 §8 的對照方法寫死「取 60 秒中位數」。瞬時值會被
-    /// 「剛載入完」支配，兩邊各讀一次瞬時值比出來差距可以上 300%，而那與
-    /// 瀏覽器好壞無關。
+    /// CPU 中位數與樣本數。瞬時值會被剛載入完的尖峰支配。
     public struct CPUSummary: Sendable, Equatable {
         public let medianPercent: Double?
         public let samples: Int
@@ -80,14 +64,13 @@ public struct ReportDocument: Sendable {
         }
     }
 
-    /// 一個分頁。
     public struct Tab: Sendable, Identifiable, Equatable {
         public let id: UUID
-        /// 1 開始，與面板的次序一致（報告要可以與畫面逐行對照）。
+        /// 1 開始，與面板的次序一致。
         public let index: Int
         public let title: String
         public let state: MeasurementState
-        /// 匯出時它還開著嗎？已關閉的分頁仍然列出（流量是真的發生過）。
+        /// 匯出時還開著嗎。已關閉的分頁仍然列出。
         public let isOpen: Bool
         public let isShared: Bool
         public let processCount: Int
@@ -98,7 +81,7 @@ public struct ReportDocument: Sendable {
         public let cpuSamples: Int
         public let network: NetworkUsage?
 
-        /// 一個表格格。`nil` 永遠是 `—`，不是 `0`。
+        /// `nil` 永遠是 `—`，不是 `0`。
         public func cpuText() -> String {
             cpuPercent.map { String(format: "%.1f%%", $0) } ?? "—"
         }
@@ -121,7 +104,7 @@ public struct ReportDocument: Sendable {
         }
     }
 
-    /// 不屬於任何分頁的記憶體。與 C0 的發現對應：**tab 的記憶體 ≠ 全部記憶體**。
+    /// 不屬於任何分頁的記憶體。
     public struct Unattributed: Sendable, Equatable {
         public let rendererPIDs: [Int32]
         public let rendererBytes: UInt64
@@ -130,7 +113,6 @@ public struct ReportDocument: Sendable {
         public let storageBytes: UInt64
     }
 
-    /// 網路總量與記帳健康度。
     public struct Network: Sendable, Equatable {
         public let totalBytes: UInt64
         public let attributedBytes: UInt64
@@ -148,7 +130,7 @@ public struct ReportDocument: Sendable {
             attributedBytes + unattributedBytes == totalBytes
         }
 
-        /// 來源清單有沒有被上限切斷。有，報告就只是「前 N 名」，不是全部。
+        /// 有事件被丟棄、跳號或網址被截斷：報告不完整。
         public var wasTruncated: Bool {
             droppedEvents > 0 || sequenceGaps > 0 || truncatedURLs > 0
         }
@@ -159,20 +141,15 @@ public struct ReportDocument: Sendable {
     public let unattributed: Unattributed
     /// 全部 renderer 的記憶體（含未歸屬）。
     public let allRendererBytes: UInt64
-    /// 已歸因到分頁的 renderer 記憶體。
     public let attributedRendererBytes: UInt64
     public let network: Network
     public let slowest: [SlowResource]
-    /// 匯出當刻 browser process（Scope 自己）的 footprint。nil = 沒量。
+    /// Scope 自己（browser process）的 footprint。nil = 沒量。
     public let browserFootprintBytes: UInt64?
 
     // MARK: - 建構
 
-    /// 由兩份報告合併。
-    ///
-    /// 分頁以 `resources`（資源報告）為主，`network` 只作補充 —— 與面板同一個
-    /// 規則。只在網路報告出現的分頁標成 `isOpen: false`：它的流量是真的，
-    /// 但它已經不是一個開著的分頁。
+    /// 以 `resources` 為主。只在網路報告出現的分頁標成 `isOpen: false`。
     public static func build(resources: ResourceReport,
                              network: NetworkReport,
                              metadata: Metadata,
@@ -274,11 +251,7 @@ public struct ReportDocument: Sendable {
 
 extension ReportDocument {
 
-    /// 表格格轉義。
-    ///
-    /// **一定要做**：分頁標題是網頁給的任意字串，一個 `|` 就會把整張表
-    /// 從那一行開始錯位 —— 而錯位之後每一列都仍然「有內容」，看起來只是
-    /// 排版難看，不會有人發現資料對錯了行。
+    /// 表格格轉義。分頁標題是網頁給的任意字串，一個 `|` 就會令整行錯位。
     static func cell(_ text: String) -> String {
         text
             .replacingOccurrences(of: "\\", with: "\\\\")
@@ -439,7 +412,7 @@ extension ReportDocument {
         tabs.compactMap(\.network).reduce(UInt64(0)) { $0 + $1.thirdPartyBytes }
     }
 
-    /// 按類型排序（bytes 由大到小），並算好佔比。
+    /// 按 bytes 由大到小。
     public var bytesByTypeRows: [(type: ResourceType, bytes: UInt64, share: Double)] {
         let total = network.bytesByType.values.reduce(UInt64(0), +)
         guard total > 0 else { return [] }
@@ -463,14 +436,7 @@ extension ReportDocument {
 
 extension ReportDocument {
 
-    /// 機器可讀版本。
-    ///
-    /// `.sortedKeys` 不是美觀問題：鍵的次序固定，兩份報告才可以 `diff`。
-    /// 沒有它，同一個 app 的兩次匯出會因為字典迭代次序不同而看起來「全變了」。
-    ///
-    /// 整個字典刻意切成幾個小函式：一個大 literal 會令型別檢查爆炸
-    /// （`unable to type-check this expression in reasonable time`），
-    /// 而那個錯誤訊息完全指不到真正的原因。
+    /// 機器可讀版本。`.sortedKeys` 令兩份報告可以 `diff`。分成幾個小函式以免型別檢查逾時。
     public func json() throws -> Data {
         var object: [String: Any] = [:]
         object["schema"] = "scope.observability/1"
@@ -551,7 +517,7 @@ extension ReportDocument {
         object["type"] = slow.type.rawValue
         object["durationMS"] = slow.durationMS
         object["ttfbMS"] = slow.ttfbMS ?? NSNull()
-        // `bytes < 0` 是「不知道」，不是負數。
+        // `bytes < 0` 是未知，不是負數。
         object["bytes"] = (slow.bytes ?? -1) < 0 ? NSNull() : Int(slow.bytes ?? 0)
         object["httpStatus"] = slow.httpStatus
         object["tabTitle"] = slow.tabTitle
@@ -575,8 +541,7 @@ extension ReportDocument {
         object["isOpen"] = tab.isOpen
         object["isShared"] = tab.isShared
         object["processCount"] = tab.processCount
-        // nil 一定要是 null。寫成 0 的話，下游分不出「沒有在用」與
-        // 「不知道」—— 這正是這份報告最不應該犯的錯。
+        // nil 一定要是 null，不可以寫成 0。
         object["cpuPercent"] = tab.cpuPercent ?? NSNull()
         object["cpuMedian60s"] = tab.cpuMedian60s ?? NSNull()
         object["cpuSamples"] = tab.cpuSamples
@@ -621,16 +586,8 @@ extension ReportDocument {
 
 extension ReportDocument {
 
-    /// 掃描**渲染結果**（不是掃描欄位）。
-    ///
-    /// 為什麼掃渲染結果：欄位掃描只能驗「我記得要消毒的地方」。如果在某個
-    /// 新加的段落裡直接把 `event.url` 印出來，欄位掃描完全看不到 —— 而那份
-    /// 檔案會離開這部機器（貼進 issue、傳給人）。
-    ///
-    /// 三個檢查：
-    /// 1. 任何含 `://` 的字串片段都不可以有 `?` 或 `#`（query／fragment）。
-    /// 2. 不可以出現 `/Users/`（本機路徑會泄漏用戶名與目錄結構）。
-    /// 3. 不可以出現 `user:pass@` 這種 userinfo。
+    /// 掃描**渲染結果**而不是欄位，令漏了消毒的新段落也抓得到。
+    /// 網址不可以含 query、fragment 或 userinfo；全文不可以出現 `/Users/` 或家目錄。
     public func privacyIssues(homeDirectory: String? = nil) -> [String] {
         var texts: [(name: String, text: String)] = [
             ("markdown", markdown())
@@ -662,16 +619,13 @@ extension ReportDocument {
         return issues
     }
 
-    /// 抽出所有像網址的片段。
-    ///
-    /// 用「遇到空白或表格分隔符就斷」而不是完整 URL parser：這裡要抓的是
-    /// **泄漏**，寧願多抓（false positive 會被 review 看見），不要漏抓。
+    /// 抽出所有像網址的片段。用來抓泄漏，寧願多抓，不要漏抓。
     static func urlTokens(in text: String) -> [String] {
         var results: [String] = []
         for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
             for chunk in rawLine.split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "|" }) {
                 guard let range = chunk.range(of: "://") else { continue }
-                // 前面要有 scheme，否則 `://` 本身沒有意義。
+                // 往前找出 scheme。
                 var start = range.lowerBound
                 while start > chunk.startIndex {
                     let previous = chunk.index(before: start)

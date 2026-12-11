@@ -35,7 +35,7 @@
 #include <set>
 #include <string>
 
-/// renderer 非正常結束的累計次數。定義在 `ScopeEngine.mm`，兩個檔共用。
+/// 定義在 `ScopeEngine.mm`。
 extern std::atomic<int> g_rendererTerminations;
 
 // MARK: - 選單情境的鍵
@@ -45,9 +45,7 @@ NSString *const ScopeContextMenuKeyImageURL = @"imageURL";
 NSString *const ScopeContextMenuKeyX = @"x";
 NSString *const ScopeContextMenuKeyY = @"y";
 
-// Swift 那邊的 `ContextMenuCommand` 寫死 26501–26505（它看不到 CEF 的標頭）。
-// 這裡把「那個假設」釘在編譯期：CEF 換版若改了 user 區間的起點，
-// 這一行會令編譯失敗，而不是等到使用者右鍵時觸發一個無關的命令。
+// Swift 的 `ContextMenuCommand` 寫死 26501–26505（它看不到 CEF 標頭），在編譯期鎖住這個假設。
 static_assert(MENU_ID_USER_FIRST == 26500,
               "CEF 的 user 命令區間起點變了 —— 同步改 ContextMenuCommand 的 rawValue");
 static_assert(MENU_ID_USER_FIRST + 5 <= MENU_ID_USER_LAST,
@@ -61,22 +59,16 @@ static NSString *NSStringFromCef(const CefString &value) {
   }
   const std::string utf8 = value.ToString();
   NSString *result = [NSString stringWithUTF8String:utf8.c_str()];
-  // 頁面可以送出任意 bytes；無效的 UTF-8 會回 nil，不要讓它變成 nil 傳出去。
+  // 無效的 UTF-8 會回 nil。
   return result != nil ? result : @"";
 }
 
-/// 把 CEF 的錯誤碼翻譯成人看得懂的一行。
-///
-/// `ERR_ABORTED`（-3）不是錯誤：使用者按了停止、或換頁導致舊的請求被取消，
-/// 都會收到它。把它當成失敗上報，會令每個正常導航都閃一次錯誤。
+/// `ERR_ABORTED` 是良性的：按停止或換頁取消舊請求都會收到它。
 static BOOL IsBenignLoadError(int errorCode) {
   return errorCode == -3 /* ERR_ABORTED */;
 }
 
-/// `SCOPE_CEF_TRACE=1` 時把建立流程印到 stderr。
-///
-/// 這條路徑的失敗模式很差：`CreateBrowser` 不會報錯，`OnAfterCreated` 也不會
-/// 來，唯一看到的現象就是「沒有 browser」。所以留一條可以開的痕跡。
+/// `SCOPE_CEF_TRACE=1` 時把建立流程印到 stderr。`CreateBrowser` 失敗時不會報錯，只能靠這個追蹤。
 static BOOL TraceEnabled() {
   static BOOL enabled = NO;
   static dispatch_once_t once;
@@ -97,16 +89,7 @@ static BOOL TraceEnabled() {
 
 // MARK: - 握手（browser 側）
 
-/// `pid` 到 tab 的映射。
-///
-/// 為什麼需要一層 registry 而不是只印 log：C0 的斷言要驗「每個 tab 都有 pid」
-/// 「回報的 pid 真的存在」「同 site 兩個 tab 共用一個 pid」。這些用文字 grep
-/// 也可以做，但那個檢查器本身會出錯（而且錯得很安靜）。放在記憶體裡讓 Swift
-/// 直接讀，最少一層轉換、最少一個會壞的儀器。
-///
-/// 鍵是 CEF 的 `browser_id`（`CefBrowser::GetIdentifier()`），值是回報過的 pid。
-/// 一個 tab 可能有多個 pid（OOPIF），一個 pid 也可能服務多個 tab（同 site）——
-/// 這是 mapping 而不是 1:1，型別就應該長這樣。
+/// `browser_id` → 回報過的 pid。多對多：一個 tab 可有多個 pid（OOPIF），同 site 的 tab 可共用一個 pid。
 namespace {
 
 std::mutex &HandshakeMutex() {
@@ -122,7 +105,7 @@ std::map<int, std::set<int>> &HandshakeTable() {
 std::atomic<int> g_helloMessages{0};
 std::atomic<int> g_helloMismatches{0};
 
-/// 同一個 sentinel 檔（`/tmp/scope-handshake-on`）控制兩側的 log。
+/// 與 renderer 側共用同一個 sentinel 檔。
 bool HandshakeLogEnabled() {
   static bool enabled = NO;
   static dispatch_once_t once;
@@ -149,8 +132,7 @@ void HandshakeLog(NSString *line) {
 }  // namespace
 
 // MARK: - view 的內部介面
-//
-// 必須放在 ScopeClient 之前：client 會在 CEF 的回呼裡直接叫這些方法。
+// 必須放在 ScopeClient 之前：client 會在 CEF 回呼裡直接叫這些方法。
 
 @interface ScopeBrowserView ()
 - (void)cefDidCreateBrowser;
@@ -169,35 +151,29 @@ void HandshakeLog(NSString *line) {
 - (void)cefProbeResult:(NSString *)message;
 - (void)cefDevToolsMethodResult:(int)messageID resultJSON:(nullable NSString *)json;
 - (void)cefDevToolsAgentDetached;
-/// 頁面彈出 JS 對話盒（`OnJSDialog`）。由我們自己畫，理由見實作。
 - (void)cefShowJSDialogOfType:(NSInteger)type
                       message:(NSString *)message
                   defaultText:(NSString *)defaultText
                      callback:(CefRefPtr<CefJSDialogCallback>)callback;
-/// 導航把對話盒取消了（`OnResetDialogState`）。
+/// 導航取消了對話盒（`OnResetDialogState`）。
 - (void)cefResetJSDialogState;
-/// 關掉了對話盒（使用者按了按鈕，或者 `endSheet` 被呼叫）。
+/// 對話盒的 sheet 結束了（使用者按按鈕，或 `endSheet`）。
 - (void)cefFinishJSDialogWithSuccess:(BOOL)success input:(NSString *)input;
-/// CEF 要求焦點（`OnSetFocus`）。由 client 呼叫。
 - (void)cefRequestsFocus;
-/// 右鍵選單（`OnBeforeContextMenu`）。由 client 呼叫。
 - (NSArray<NSDictionary<NSString *, id> *> *)cefContextMenuItemsForContext:
     (NSDictionary<NSString *, id> *)context;
-/// 使用者選了一個自訂項目（`OnContextMenuCommand`）。
 - (BOOL)cefPerformContextMenuCommand:(NSInteger)command
                              context:(NSDictionary<NSString *, id> *)context;
-/// 頁面要求開新視窗／新分頁（`OnBeforePopup`）。
 - (BOOL)cefOpenURLInNewTab:(NSString *)url foreground:(BOOL)foreground;
-/// 頁內搜尋結果（`OnFindResult`）。由 client 呼叫。
 - (void)cefDidFindWithIdentifier:(NSInteger)identifier
                            count:(NSInteger)count
                      activeMatch:(NSInteger)activeMatchOrdinal
                            final:(BOOL)finalUpdate;
-/// 下載要開始了（`OnBeforeDownload`）。回 nil 代表取消。
+/// 回 nil 代表取消下載。
 - (NSString *)cefDestinationForDownload:(uint32_t)downloadID
                           suggestedName:(NSString *)suggestedName
                                     url:(NSString *)url;
-/// 下載進度（`OnDownloadUpdated`），順便記住取消用的回呼。
+/// 同時保存取消用的回呼。
 - (void)cefDidUpdateDownload:(uint32_t)downloadID
                  currentPath:(NSString *)currentPath
                receivedBytes:(int64_t)receivedBytes
@@ -211,11 +187,7 @@ void HandshakeLog(NSString *line) {
 
 // MARK: - 網路記帳 handler（IO 執行緒）
 
-/// 每個請求一個實例。
-///
-/// CEF 對每個請求呼叫一次 `GetResourceRequestHandler`，所以「開始時間」可以直接
-/// 存在實例裡，不需要用 request id 去對一張表 —— 那張表一定會漏（取消的請求
-/// 沒有完成回呼），漏掉的那一筆會永遠留在記憶體裡，還會在 id 重用時接到錯的請求。
+/// 每個請求一個實例（`GetResourceRequestHandler` 每個請求呼叫一次），所以開始時間直接存在實例裡。
 class ScopeResourceRecorder : public CefResourceRequestHandler {
  public:
   ScopeResourceRecorder(int browserID, int resourceType,
@@ -229,9 +201,7 @@ class ScopeResourceRecorder : public CefResourceRequestHandler {
                                    CefRefPtr<CefFrame> frame,
                                    CefRefPtr<CefRequest> request,
                                    CefRefPtr<CefCallback> callback) override {
-    // 重定向時 CEF 會再叫一次（同一個 request、同一個 handler）。
-    // 每次重設開始時間，令 duration 是「最後一段」而不是整條鏈；但開始只數一次，
-    // 否則一條重定向會被算成三個請求。
+    // 重定向時會重入：每次重設開始時間（duration 只算最後一段），但開始只數一次。
     started_ = std::chrono::steady_clock::now();
     if (!counted_start_) {
       counted_start_ = true;
@@ -240,9 +210,7 @@ class ScopeResourceRecorder : public CefResourceRequestHandler {
     return RV_CONTINUE;
   }
 
-  /// 收到回應標頭。**不可以改 response，所以回 false。**
-  ///
-  /// 這是唯一能分開「伺服器幾時回應」與「整份文件幾時讀完」的地方。
+  /// 記錄 TTFB。回 false 代表沒有改動 response。
   bool OnResourceResponse(CefRefPtr<CefBrowser> browser,
                           CefRefPtr<CefFrame> frame,
                           CefRefPtr<CefRequest> request,
@@ -261,8 +229,7 @@ class ScopeResourceRecorder : public CefResourceRequestHandler {
                               CefRefPtr<CefResponse> response,
                               URLRequestStatus status,
                               int64_t received_content_length) override {
-    // 取消（導航打斷、window.stop()）不是「0 bytes 的正常請求」。
-    // 混進去會令平均值與排行榜都失真，所以分開數。
+    // 取消的請求分開數，不當成 0 bytes 的正常請求。
     if (status == UR_CANCELED) {
       ScopeResourceNoteCancelled();
       return;
@@ -270,15 +237,14 @@ class ScopeResourceRecorder : public CefResourceRequestHandler {
     const auto elapsed = std::chrono::steady_clock::now() - started_;
     const double milliseconds =
         std::chrono::duration<double, std::milli>(elapsed).count();
-    // 重定向之後 request 的 URL 才是最終那個。用完成時的，不要用開始時的。
+    // 重定向後 request 的 URL 才是最終網址。
     std::string url =
         request != nullptr ? request->GetURL().ToString() : std::string();
     if (url.empty()) {
       url = url_;
     }
     const int status_code = response != nullptr ? response->GetStatus() : 0;
-    // received_content_length 是實際收到的 body bytes。快取命中是 0 —— 那是
-    // 「量到 0」，不是「量不到」；負值才代表不知道。兩者在 Swift 那邊分開。
+    // 快取命中時 received_content_length 是 0（量到 0）；負值才代表未知。
     ScopeResourceRecord(browser_id_, resource_type_, url.c_str(),
                         first_party_.c_str(), received_content_length,
                         milliseconds, got_response_ ? ttfb_ms_ : -1.0,
@@ -293,20 +259,15 @@ class ScopeResourceRecorder : public CefResourceRequestHandler {
   std::chrono::steady_clock::time_point started_ =
       std::chrono::steady_clock::now();
   bool counted_start_ = false;
-  /// 重定向會令 `OnResourceResponse` 多次觸發；只記第一次（真正的第一口位元組）。
+  /// 重定向會令 `OnResourceResponse` 多次觸發；只記第一次。
   bool got_response_ = false;
   double ttfb_ms_ = -1;
 
   IMPLEMENT_REFCOUNTING(ScopeResourceRecorder);
 };
 
-/// 把 `CefContextMenuParams` 攤平成殼層看得懂的情境。
-///
-/// 只放「選單要用到的」兩樣。`GetLinkUrl()` 在非連結處是空字串、
-/// `GetSourceUrl()` 只在 media type 是圖片時才代表圖片網址 ——
-/// 這一點很容易搞錯：`GetSourceUrl()` 在其他情況是「媒體元素的來源」，
-/// 不看 media type 就當成圖片會得到一個錯的網址，而錯的網址貼出來
-/// 看起來完全正常。
+/// 把 `CefContextMenuParams` 攤平成字典。
+/// `GetSourceUrl()` 是任何媒體元素的來源，要先確認 media type 是圖片。
 static NSDictionary<NSString *, id> *ContextFromParams(
     CefRefPtr<CefContextMenuParams> params) {
   if (params == nullptr) {
@@ -326,10 +287,7 @@ static NSDictionary<NSString *, id> *ContextFromParams(
 
 // MARK: - Client（CefClient + 六個 handler）
 
-/// 一個 browser 一個 client。
-///
-/// 只持有 view 的 weak 引用：瀏覽器的生命週期由 CEF 決定，而 view 的生命週期
-/// 由 Swift 的 `CEFSurface` 決定。任何一方先消失都不應該讓另一方變成野指針。
+/// 一個 browser 一個 client。只持有 view 的 weak 引用：browser 由 CEF 管理，view 由 `CEFSurface` 管理，任何一方都可能先消失。
 class ScopeClient : public CefClient,
                     public CefLifeSpanHandler,
                     public CefLoadHandler,
@@ -355,10 +313,7 @@ class ScopeClient : public CefClient,
 
   // --- CefClient ---
 
-  /// renderer 報上門（見 `Sources/CEFHelper/RendererBridge.mm`）。
-  ///
-  /// 這條路徑是 M2 歸因的唯一來源：CEF 不提供 OS pid，所以只能由 renderer
-  /// 自己送。回傳 true 代表我們認領了這則訊息，CEF 不會再轉給別人。
+  /// 接收 renderer 的握手（見 `Sources/CEFHelper/RendererBridge.mm`）。回 true 代表已認領這則訊息。
   bool OnProcessMessageReceived(CefRefPtr<CefBrowser> browser,
                                 CefRefPtr<CefFrame> frame,
                                 CefProcessId source_process,
@@ -381,9 +336,7 @@ class ScopeClient : public CefClient,
     const std::string frameIdentifier = args->GetString(3).ToString();
     const bool isMain = args->GetBool(4);
 
-    // 兩邊的 browser id 必須一致。不一致代表 renderer 記的 browser 與我們
-    // 手上這個不是同一個（例如已被換掉），那筆映射就不可信 —— 寧願丟掉，
-    // 也不要讓「歸因到錯的 tab」污染整份報告。
+    // 兩邊的 browser id 不一致代表映射不可信，丟棄以免歸因到錯的 tab。
     const int actualBrowserID = browser != nullptr ? browser->GetIdentifier() : -1;
     const bool consistent = (claimedBrowserID == actualBrowserID);
 
@@ -404,12 +357,8 @@ class ScopeClient : public CefClient,
 
   // --- CefRequestHandler ---
 
-  /// 每個請求都會經過這裡（**IO 執行緒**）。
-  ///
-  /// 回傳非 null 之後 `OnBeforeResourceLoad`／`OnResourceLoadComplete` 才會被呼叫。
-  /// **絕對不可以碰 `view_`** —— 那是 UI 執行緒的東西，在 IO 執行緒讀它是資料競爭，
-  /// 而症狀是隨機的怪數字，不是 crash。這裡只取 `browser->GetIdentifier()`
-  /// （文件保證任何執行緒可讀）。
+  /// 在 **IO 執行緒**呼叫：絕對不可以碰 `view_`（資料競爭）；`browser->GetIdentifier()` 可在任何執行緒讀。
+  /// 回傳非 null 之後，recorder 的回呼才會被呼叫。
   CefRefPtr<CefResourceRequestHandler> GetResourceRequestHandler(
       CefRefPtr<CefBrowser> browser,
       CefRefPtr<CefFrame> frame,
@@ -421,8 +370,7 @@ class ScopeClient : public CefClient,
     if (request == nullptr) {
       return nullptr;
     }
-    // 不要動 disable_default_handling：那是「這個請求交給 embedder 自己處理」。
-    // 我們只是旁觀者，設成 true 會令整個網站載不出來。
+    // 不要動 disable_default_handling：設成 true 會令請求不再由 CEF 載入。
     const int browserID = browser != nullptr ? browser->GetIdentifier() : -1;
     return new ScopeResourceRecorder(browserID, (int)request->GetResourceType(),
                                      request->GetURL(),
@@ -434,9 +382,7 @@ class ScopeClient : public CefClient,
                                  int error_code,
                                  const CefString &error_string) override {
     CEF_REQUIRE_UI_THREAD();
-    // 這是唯一能知道「renderer 靜靜死了」的地方。不做任何處理的話，CEF 會顯示
-    // 「Aw, Snap!」或自動重載，主進程一切正常 —— 長時間 soak 就會得出
-    // 「30 分鐘無 crash」這個錯結論。計數器是 monotonic 的，供外部斷言。
+    // renderer 崩潰時主進程仍然正常，這裡是唯一的通知。
     const int total = ++g_rendererTerminations;
     SCOPETRACE("Renderer 非正常結束 status=%d error=%d（累計 %d）：%s",
                (int)status, error_code, total, error_string.ToString().c_str());
@@ -447,16 +393,8 @@ class ScopeClient : public CefClient,
 
   // --- CefLifeSpanHandler ---
 
-  /// 頁面要求開新視窗（`target="_blank"`、`window.open()`）。
-  ///
-  /// 回 true ＝ 由我們處理，CEF 不會建立 popup browser。
-  ///
-  /// 這是唯一能令這些連結進到 tab strip 的方法：CEF 的預設行為是建一個
-  /// **獨立的原生 popup 視窗**（`CefWindowInfo` 沒指定 parent 時），
-  /// 那個視窗不屬於 tab strip、沒有我們的網址欄，關掉主視窗時它會留下來。
-  /// 實測前（C1 之前）這裡沒有任何 override，所以點 `target="_blank"` 的連結
-  /// 是「按了沒有反應」—— 其實 CEF 開了一個沒有 chrome 的視窗，被我們的主視窗
-  /// 蓋住或跑到螢幕外。
+  /// 頁面要求開新視窗（`target="_blank"`、`window.open()`）。回 true ＝ 由我們處理；
+  /// 回 false 時 CEF 會開一個不屬於 tab strip 的原生 popup 視窗。
   bool OnBeforePopup(CefRefPtr<CefBrowser> browser,
                      CefRefPtr<CefFrame> frame,
                      int popup_id,
@@ -473,8 +411,7 @@ class ScopeClient : public CefClient,
     CEF_REQUIRE_UI_THREAD();
     const std::string url = target_url.ToString();
 
-    // `window.open(url, '_self')`：使用者要的是「在同一個分頁換頁」。
-    // 開新分頁會多出一個他沒有要求的 tab，而原本那一頁還停在原地。
+    // `window.open(url, '_self')`：在同一個分頁換頁。
     if (target_disposition == CEF_WOD_CURRENT_TAB) {
       if (!url.empty()) {
         [view_ loadURLString:NSStringFromCef(target_url)];
@@ -482,17 +419,14 @@ class ScopeClient : public CefClient,
       return true;
     }
 
-    // 沒有網址的 popup：`window.open()` 之後才 `document.write` 的寫法。
-    // 我們沒有辦法把它接到 tab strip 上（內容不在一個可以導航的網址裡），
-    // 所以取消，並留下痕跡 —— 靜靜丟掉會令使用者覺得「按了沒反應」。
+    // 沒有網址的 popup（`window.open()` 後才 `document.write`）接不到 tab strip 上，取消並留下追蹤。
     if (url.empty()) {
       SCOPETRACE("OnBeforePopup 無網址（disposition=%d popup=%d），已取消",
                  static_cast<int>(target_disposition), popup_id);
       return true;
     }
 
-    // 背景開（⌘ 點連結、或 `window.open(url)` 帶 background 特徵）。
-    // 其餘一律前景 —— 與 Safari 一致。
+    // 只有明確要求背景（例如 ⌘ 點連結）才在背景開，其餘一律前景。
     const BOOL foreground = target_disposition != CEF_WOD_NEW_BACKGROUND_TAB;
     SCOPETRACE("OnBeforePopup %s disposition=%d foreground=%d",
                url.c_str(), static_cast<int>(target_disposition), foreground ? 1 : 0);
@@ -500,8 +434,7 @@ class ScopeClient : public CefClient,
     const BOOL handled = [view_ cefOpenURLInNewTab:NSStringFromCef(target_url)
                                         foreground:foreground];
     if (!handled) {
-      // 殼層說沒有人接（例如 view 已經從視窗移除）。回 false 讓 CEF 用它的
-      // 預設方式（原生 popup 視窗）—— 內容至少看得到，總好過靜靜丟掉。
+      // 沒有 delegate 接手：回 false 讓 CEF 開原生 popup 視窗，內容至少看得到。
       SCOPETRACE("OnBeforePopup 沒有 delegate 接手，交回 CEF 預設處理");
     }
     return handled;
@@ -534,17 +467,8 @@ class ScopeClient : public CefClient,
   bool DoClose(CefRefPtr<CefBrowser> browser) override {
     CEF_REQUIRE_UI_THREAD();
     SCOPETRACE("DoClose → 由我們自己拆視圖（回傳 true）");
-    // **一定要回傳 true。**
-    //
-    // 回傳 false 等於叫 CEF 走標準流程，而 CEF 的標準流程是對 browser 的
-    // 頂層父視窗發 `performClose:`（`cef_life_span_handler.h` 的原文寫明）。
-    // 我們的父視窗就是整個 app 的主視窗 —— 於是「關一個分頁」變成
-    // 「關掉主視窗」，AppKit 再判定「最後一個視窗已關閉」而結束 app。
-    // 症狀：關分頁後 app 直接消失，而且**沒有 crash report**（因為不是 crash）。
-    //
-    // 回傳 true 之後，我們有責任盡快拆掉 browser 的視圖（見
-    // `scheduleViewTeardown`）；不拆的話 browser 會停在半關閉狀態，
-    // `OnBeforeClose` 永遠不來。
+    // **一定要回傳 true。** 回 false 時 CEF 會對頂層父視窗發 `performClose:`，即關掉整個主視窗。
+    // 回 true 之後必須自己拆掉 browser 的視圖，否則 `OnBeforeClose` 永遠不來。
     [view_ scheduleViewTeardown];
     return true;
   }
@@ -604,14 +528,12 @@ class ScopeClient : public CefClient,
                         int line) override {
     CEF_REQUIRE_UI_THREAD();
     NSString *text = NSStringFromCef(message);
-    // `SCOPE:` 前綴是我們自己的回程通道（見 probeJavaScript:）。
-    // 認領了它就要回 true，否則 CEF 會把它當一般 console 訊息再寫一次 log。
+    // `SCOPE:` 是我們自己的回程通道（見 probeJavaScript:）；回 true 避免 CEF 再寫一次 log。
     if ([text hasPrefix:@"SCOPE:"]) {
       [view_ cefProbeResult:text];
       return true;
     }
-    // M4 M2：warning/error 交給殼層收集（給 Agent bridge）。仍然回 false，
-    // CEF 對這條訊息的正常處理不變。
+    // warning/error 轉發給殼層；仍然回 false，CEF 的正常處理不變。
     static_assert(static_cast<NSInteger>(LOGSEVERITY_WARNING) == ScopeConsoleLevelWarning &&
                       static_cast<NSInteger>(LOGSEVERITY_ERROR) == ScopeConsoleLevelError &&
                       static_cast<NSInteger>(LOGSEVERITY_FATAL) == ScopeConsoleLevelFatal,
@@ -629,10 +551,7 @@ class ScopeClient : public CefClient,
 
   // --- CefFocusHandler ---
 
-  /// 頁面要求焦點（例如使用者在元素之間 Tab、或 JS 呼叫 `element.focus()`）。
-  ///
-  /// 一定要回 false：true 代表「取消」這次焦點請求。真正的 AppKit 動作
-  /// （把 first responder 交給 CEF 的 view）在 `cefRequestsFocus` 裡做。
+  /// 頁面要求焦點。一定要回 false：true 代表取消這次請求。
   bool OnSetFocus(CefRefPtr<CefBrowser> browser, FocusSource source) override {
     CEF_REQUIRE_UI_THREAD();
     SCOPETRACE("OnSetFocus source=%d", static_cast<int>(source));
@@ -645,10 +564,7 @@ class ScopeClient : public CefClient,
     SCOPETRACE("OnGotFocus");
   }
 
-  /// 頁面把焦點交出去（在最後一個元素再按 Tab）。
-  ///
-  /// C2 只記錄，不搬焦點：把焦點移到分頁條需要一條完整的鍵盤導航路徑，
-  /// 那是 M1.5（Tab 循環）的事。現在搬反而會令使用者「按 Tab 就跳出網頁」。
+  /// 頁面把焦點交出去（在最後一個元素再按 Tab）。目前只記錄，不搬焦點。
   void OnTakeFocus(CefRefPtr<CefBrowser> browser, bool next) override {
     CEF_REQUIRE_UI_THREAD();
     SCOPETRACE("OnTakeFocus next=%d", next ? 1 : 0);
@@ -656,15 +572,7 @@ class ScopeClient : public CefClient,
 
   // --- CefContextMenuHandler ---
 
-  /// 右鍵選單。**在 CEF 已經填好的預設選單前面插隊**，不清空它。
-  ///
-  /// 為甚麼不清空：預設選單含剪下／複製／貼上／上一頁／重新載入，那些命令的
-  /// 正確性由 Chromium 負責（輸入框、選取範圍、拼字建議、可編輯元素的細節）。
-  /// 自己重寫一份等於把一堆驗過的邊界情況換成沒人驗過的實作，而症狀會是
-  /// 「大部分時候對，偶爾貼上變成貼錯地方」—— 最難查的一種。
-  ///
-  /// 所以我們只補 CEF 沒有的四項（連結／圖片相關），並加一條分隔線把它們
-  /// 與預設項目分開。空白處不插任何東西（回傳空陣列）。
+  /// 在 CEF 的預設選單前面插入自訂項目，不清空預設項目（編輯命令由 Chromium 負責）。
   void OnBeforeContextMenu(CefRefPtr<CefBrowser> browser,
                            CefRefPtr<CefFrame> frame,
                            CefRefPtr<CefContextMenuParams> params,
@@ -687,7 +595,7 @@ class ScopeClient : public CefClient,
       if (![command isKindOfClass:[NSNumber class]] || ![title isKindOfClass:[NSString class]]) {
         continue;
       }
-      // `atEnd`（檢查元素）：接在預設選單最後，前面一條分隔線。
+      // `atEnd`（檢查元素）接在預設選單最後。
       NSNumber *atEnd = item[@"atEnd"];
       if ([atEnd isKindOfClass:[NSNumber class]] && atEnd.boolValue) {
         if (!addedTrailingSeparator && model->GetCount() > 0) {
@@ -707,7 +615,6 @@ class ScopeClient : public CefClient,
       ++index;
     }
     if (index > 0) {
-      // 沒有分隔線的話，我們那四項會看起來像預設選單的一部分。
       model->InsertSeparatorAt(index);
     }
     SCOPETRACE("OnBeforeContextMenu 插入 %zu 個自訂項目（link=%d image=%d）",
@@ -715,11 +622,7 @@ class ScopeClient : public CefClient,
                context[ScopeContextMenuKeyImageURL] != nil);
   }
 
-  /// 使用者選了一個命令。
-  ///
-  /// 低於 `MENU_ID_USER_FIRST` 的是 CEF 的預設命令（剪下／複製／貼上／上一頁…），
-  /// 一律回 false 讓 CEF 自己執行 —— 那條路徑是 Chromium 實作的，
-  /// 比我們自己呼叫 `browser->GoBack()` 可靠。
+  /// 低於 `MENU_ID_USER_FIRST` 的是 CEF 預設命令，回 false 讓 CEF 自己執行。
   bool OnContextMenuCommand(CefRefPtr<CefBrowser> browser,
                             CefRefPtr<CefFrame> frame,
                             CefRefPtr<CefContextMenuParams> params,
@@ -729,9 +632,7 @@ class ScopeClient : public CefClient,
     if (command_id < MENU_ID_USER_FIRST) {
       return false;
     }
-    // 用同一個 `params` 重建情境。CEF 文件保證它與 OnBeforeContextMenu 那次
-    // 的值相同，所以「選單顯示的網址」與「執行時用的網址」必定一致 ——
-    // 若兩邊各自重新讀一次頁面狀態，「選單開著的時候頁面換了」就會用錯網址。
+    // CEF 保證 `params` 與 OnBeforeContextMenu 那次的值相同，所以執行的網址與選單顯示的一致。
     NSDictionary<NSString *, id> *context =
         params != nullptr ? ContextFromParams(params) : nil;
     const BOOL handled = [view_ cefPerformContextMenuCommand:command_id context:context];
@@ -741,12 +642,7 @@ class ScopeClient : public CefClient,
 
   // --- CefFindHandler ---
 
-  /// 頁內搜尋的結果。
-  ///
-  /// 同一次搜尋會回報多次（`finalUpdate == false` 之後還有），而且在打字時
-  /// 多個搜尋會交錯 —— 這裡**不做任何過濾或合併**，原樣交給殼層。
-  /// 「哪一個回報才算數」是 `FindState.apply` 的責任（它手上有 identifier
-  /// 的單調檢查，這裡沒有那個上下文，硬做就會把兩件事混在一起）。
+  /// 同一次搜尋會回報多次，不同搜尋的結果也可能交錯。這裡原樣轉發，由 `FindState.apply` 過濾。
   void OnFindResult(CefRefPtr<CefBrowser> browser,
                     int identifier,
                     int count,
@@ -764,13 +660,8 @@ class ScopeClient : public CefClient,
 
   // --- CefDownloadHandler ---
 
-  /// 下載開始之前問路徑。
-  ///
-  /// 兩種「不繼續」的寫法，意義不同，我們選第二種：
-  /// - `return false`：交給 CEF 的預設處理。Alloy 模式下預設就是取消，
-  ///   但**沒有任何回呼**告訴我們它取消了 —— 使用者見到「按了下載但甚麼都沒發生」。
-  /// - `return true` 但**不呼叫** `Continue`：CEF 文件明言這等於取消，
-  ///   而我們自己知道為甚麼（留下了 trace）。
+  /// 下載開始之前問路徑。一律回 true；不呼叫 `Continue` 就等於取消。
+  /// 回 false 在 Alloy 模式下也會取消，但沒有任何回呼。
   bool OnBeforeDownload(CefRefPtr<CefBrowser> browser,
                         CefRefPtr<CefDownloadItem> download_item,
                         const CefString &suggested_name,
@@ -794,11 +685,8 @@ class ScopeClient : public CefClient,
     return true;
   }
 
-  /// 下載進度。
-  ///
-  /// 文件明言這個回呼可能在 `OnBeforeDownload` **之前**就到，所以殼層
-  /// 要能接受「未知的 id」。這裡也順便把 `callback` 交給 view 保管 ——
-  /// 取消只能經它，而它只在回呼裡出現。
+  /// 可能在 `OnBeforeDownload` **之前**就到，殼層要容忍未知的 id。
+  /// `callback` 是取消下載的唯一途徑，而且只在這裡出現，所以交給 view 保管。
   void OnDownloadUpdated(CefRefPtr<CefBrowser> browser,
                          CefRefPtr<CefDownloadItem> download_item,
                          CefRefPtr<CefDownloadItemCallback> callback) override {
@@ -829,21 +717,8 @@ class ScopeClient : public CefClient,
 
   // --- CefJSDialogHandler ---
 
-  /// 頁面彈出 `alert`／`confirm`／`prompt`。
-  ///
-  /// **回 true（自己畫）而不是 false（用 CEF 預設）**，理由有三個，都不是風格問題：
-  ///
-  /// 1. 預設實作由 CEF 自己 `runModal`，它會**卡住主執行緒**直到使用者按下按鈕。
-  ///    而休眠掃描、心跳、逾時全部在主執行緒上 —— 一個沒人理會的 `alert`
-  ///    （廣告、無限迴圈）會令整個 app 停住，而不是只停住那一個分頁。
-  /// 2. 預設實作**不會通知我們任何事**：沒有「開了」也沒有「關了」。
-  ///    而「有 modal 開著」正是休眠的守衛之一，而 `CloseBrowser` 遇上 modal
-  ///    會靜靜地不完成 —— 於是那個分頁永遠不會休眠，每 30 秒重試一次。
-  /// 3. 自己要畫，才有辦法在診斷裡「按掉它」。預設對話盒在 CEF 的進程裡，
-  ///    我們連它的 NSWindow 都拿不到。
-  ///
-  /// modeless 而不是 modal：sheet 掛在視窗上，主執行緒照樣跑。代價是
-  /// 分頁的 JS 仍然被阻塞（那是 `alert()` 的語義，不是我們的選擇）。
+  /// 頁面彈出 `alert`／`confirm`／`prompt`。一定要回 true（自己畫 sheet）：
+  /// CEF 的預設實作會 `runModal` 卡住主執行緒，而且不通知開關，休眠守衛就看不到 modal。
   bool OnJSDialog(CefRefPtr<CefBrowser> browser,
                   const CefString &origin_url,
                   JSDialogType dialog_type,
@@ -860,12 +735,7 @@ class ScopeClient : public CefClient,
     return true;
   }
 
-  /// `onbeforeunload`（使用者關分頁／離開有未提交內容的頁）。
-  ///
-  /// **維持 CEF 預設**（回 false）。理由：休眠走 `CloseBrowser(true)`
-  /// （force_close），這條路徑根本不會被觸發；而關分頁時那一問是使用者
-  /// 真的要做決定的事，交給系統的對話盒處理最穩。它走不到我們這裡，
-  /// 所以它不是休眠守衛的一部分。
+  /// `onbeforeunload` 維持 CEF 預設（回 false）。休眠走 `CloseBrowser(true)`，不會觸發它。
   bool OnBeforeUnloadDialog(CefRefPtr<CefBrowser> browser,
                             const CefString &message_text,
                             bool is_reload,
@@ -876,12 +746,11 @@ class ScopeClient : public CefClient,
 
   void OnResetDialogState(CefRefPtr<CefBrowser> browser) override {
     CEF_REQUIRE_UI_THREAD();
-    // 導航會取消任何 pending 的對話盒。不接手 callback 的話，頁面會永遠
-    // 等一個不會來的答案（`alert()` 之後的程式碼永不執行）。
+    // 導航會取消 pending 的對話盒。
     [view_ cefResetJSDialogState];
   }
 
-  // 由 view 讀取。CEF 的文件要求關閉之後清空所有引用，見 OnBeforeClose。
+  // 由 view 讀取。關閉之後必須清空引用，見 OnBeforeClose。
   CefRefPtr<CefBrowser> browser_;
 
  private:
@@ -890,12 +759,10 @@ class ScopeClient : public CefClient,
   IMPLEMENT_REFCOUNTING(ScopeClient);
 };
 
-// MARK: - CDP 觀察者（M7 M1）
+// MARK: - CDP 觀察者
 
-/// 背景收 CDP 事件與方法結果。不開 DevTools 視窗、不影響人類自己開的那一個。
-///
-/// 只持有 view 的 weak 引用（理由同 `ScopeClient`）。事件在這裡就先過濾：
-/// `Network.dataReceived` 之類的高頻事件不值得複製 bytes 再丟給 Swift 解析。
+/// 背景收 CDP 事件與方法結果，不開 DevTools 視窗。只持有 view 的 weak 引用。
+/// 事件在這裡先過濾，避免為高頻事件（如 `Network.dataReceived`）複製 bytes。
 class ScopeDevToolsObserver : public CefDevToolsMessageObserver {
  public:
   explicit ScopeDevToolsObserver(ScopeBrowserView *view) : view_(view) {}
@@ -939,7 +806,7 @@ class ScopeDevToolsObserver : public CefDevToolsMessageObserver {
 
   void OnDevToolsAgentDetached(CefRefPtr<CefBrowser> browser) override {
     CEF_REQUIRE_UI_THREAD();
-    // 事件訂閱隨之取消；下一次導航開始時重新 enable。
+    // 事件訂閱隨之失效；下一次導航開始時重新 enable。
     [view_ cefDevToolsAgentDetached];
   }
 
@@ -951,7 +818,7 @@ class ScopeDevToolsObserver : public CefDevToolsMessageObserver {
 
 // MARK: - view 的實作
 
-/// 想要的視口模擬（不論 browser 建立了沒有）。
+/// browser 建立之前就可以設定，`OnAfterCreated` 補做。
 struct ScopeViewportEmulation {
   bool active = false;
   int width = 0;
@@ -968,62 +835,45 @@ struct ScopeViewportEmulation {
   BOOL _creating;
   BOOL _closing;
 
-  /// 建立那一刻的 browser id。**不可以在 `OnBeforeClose` 之後才去問** ——
-  /// `ScopeClient::OnBeforeClose` 會先把 `browser_` 設成 null 才回呼這裡，
-  /// 那時 `[self browser]` 已經是 null，id 就變 0（第一版就是這樣，
-  /// 清理碼寫了但永遠不會執行）。
+  /// 建立時記下的 browser id。`OnBeforeClose` 回呼到這裡時 `browser_` 已是 null，那時再問只會得到 0。
   NSInteger _identifierOnCreate;
   NSString *_pendingURL;
   NSString *_pageTitle;
   NSString *_pageURL;
 
-  /// download id → 取消用的回呼。只在 UI 執行緒讀寫。
-  ///
-  /// 為甚麼要自己保管：`Cancel()` 只能經 `CefDownloadItemCallback`，而它
-  /// 只在 `OnDownloadUpdated` 出現。CEF 文件容許把它留到之後再呼叫
-  /// （那正是「非同步取消」的用法），所以留著是文件支援的做法，不是僥倖。
+  /// download id → 取消用的回呼（`Cancel()` 只能經它呼叫）。只在 UI 執行緒讀寫。
   std::map<uint32_t, CefRefPtr<CefDownloadItemCallback>> _downloadCallbacks;
 
-  /// 有人在 browser 建立之前就要了焦點。`OnAfterCreated` 之後補做。
+  /// browser 建立之前就要求了焦點，`OnAfterCreated` 之後補做。
   BOOL _pendingFocus;
 
-  /// 視口模擬。browser 建立之前設定的，由 `OnAfterCreated` 補做。
   ScopeViewportEmulation _viewport;
 
-  /// M7 M1：CDP 觀察者的註冊（放手 = 取消註冊）與待答的方法呼叫（message id → 回呼）。
+  /// CDP 觀察者的註冊（放手 = 取消註冊）與待答的方法呼叫（message id → 回呼）。
   CefRefPtr<CefRegistration> _devToolsRegistration;
   NSMutableDictionary<NSNumber *, void (^)(NSString *)> *_devToolsCallbacks;
   /// agent 曾經 detach：事件訂閱已失效，要重新 enable。
   BOOL _devToolsNeedsEnable;
-  /// CDP 的初始設定已經生效（或放棄等待），可以開始導航。在那之前網址留在 `_pendingURL`。
+  /// CDP 的初始設定已生效（或放棄等待），可以開始導航。在那之前網址留在 `_pendingURL`。
   BOOL _devToolsReady;
   /// 第一個真正的頁面 commit 之後，要把起始的 `about:blank` 從歷史拿走。
   BOOL _dropInitialBlankEntry;
 
-  /// 診斷查詢的回程：`console.log('SCOPE:<token>:<payload>')`。
+  /// 待答的 JS 查詢：token → 回呼。
   NSInteger _probeToken;
   NSMutableDictionary<NSNumber *, void (^)(NSString *)> *_probeCallbacks;
 
-  /// 正開著的 JS 對話盒（M3 C5）。
-  ///
-  /// 為甚麼要自己保管這個 callback：CEF 的預設對話盒是它自己畫的，畫完、
-  /// 使用者按了之後 callback 由它呼叫 —— 我們**收不到任何通知**。
-  /// 而「有沒有一個 modal 開著」正是休眠最關鍵的守衛之一（`CloseBrowser`
-  /// 遇上 modal 會卡住）。自己畫才有明確的「開了」與「關了」兩個時刻。
+  /// 正開著的 JS 對話盒。callback 必須由我們執行一次，或由 CEF 在導航時丟棄。
   CefRefPtr<CefJSDialogCallback> _jsDialogCallback;
   NSWindow *_jsDialogSheet;
   BOOL _jsDialogOpen;
-  /// 這個 browser 出現過幾次對話盒（單調遞增，診斷用）。
   NSInteger _jsDialogCount;
 }
 
 - (instancetype)initWithFrame:(NSRect)frameRect {
   self = [super initWithFrame:frameRect];
   if (self) {
-    // 這個 view 只是 CEF 視圖的容器。明確 layer-backed 是為了跟
-    // ContentContainerView（wantsLayer = YES）一致 —— M0 的 z-order 教訓：
-    // layer-backed 與非 layer-backed 混在同一棵樹，會出現「frame 正確但
-    // 完全不繪製」的鬼故事。
+    // 必須與 ContentContainerView 一樣 layer-backed：混用會令 z-order 錯亂，frame 正確但不繪製。
     self.wantsLayer = YES;
     self.autoresizesSubviews = YES;
     _probeCallbacks = [NSMutableDictionary dictionary];
@@ -1034,10 +884,8 @@ struct ScopeViewportEmulation {
 }
 
 - (void)dealloc {
-  // 正常流程是 surface 先呼叫 closeBrowser，等 OnBeforeClose 之後才放手。
-  // 走到這裡還帶著活著的 browser，代表有人漏了那一步 —— 這樣 CEF 之後會
-  // 用一個已銷毀的 client 回呼。所以補救一次，並且只在引擎還活著時碰 CEF
-  // （app 結束時 CefShutdown 已經跑過，那時碰任何 CEF 物件都會 crash）。
+  // 補救：正常流程在 `OnBeforeClose` 之後才放手，此時不應該還有 browser。
+  // `CefShutdown` 之後碰任何 CEF 物件都會 crash，所以要先看引擎是否還在跑。
   if (_client != nullptr) {
     CefRefPtr<CefBrowser> browser = _client->browser_;
     if (browser != nullptr && [ScopeEngine isRunning]) {
@@ -1092,9 +940,7 @@ struct ScopeViewportEmulation {
   if (browser == nullptr) {
     return NO;
   }
-  // 只有 UI 執行緒可以問（文件明言）。`GetVisibleNavigationEntry` 可能是
-  // null（about:blank、剛導航、browser 剛建立），那種情況回 NO —— 未知
-  // 由 Swift 那一層決定要當成甚麼，這一層只講「有／沒有」。
+  // 只可在 UI 執行緒呼叫。about:blank、剛導航、剛建立時可能是 null。
   CefRefPtr<CefNavigationEntry> entry = browser->GetHost()->GetVisibleNavigationEntry();
   if (entry == nullptr) {
     return NO;
@@ -1112,20 +958,15 @@ struct ScopeViewportEmulation {
 // MARK: - 建立
 
 - (void)createBrowserIfNeeded {
-  // `_creating` 不是多餘的：CreateBrowser 是非同步的，`OnAfterCreated` 之前
-  // 又會再被叫一次（viewDidMoveToWindow + engineDidStart），沒有這個旗標就會
-  // 建立兩個 browser。
+  // CreateBrowser 是非同步的：沒有 `_creating`，`OnAfterCreated` 之前的重複呼叫會建立兩個 browser。
   if (_browserCreated || _creating || _closing) {
     return;
   }
   if (![ScopeEngine isRunning]) {
     return;
   }
-  // 一定要等宿主 view 進了 window 才建立。
-  //
-  // 在 window 之前建立，`CreateBrowser` 不會報錯、也不會 crash，就只是
-  // 靜靜地永遠不回來 —— 症狀是「引擎在跑、surface 在、但 created=N」。
-  // 所以這裡把它變成硬條件，真正的觸發點是 `viewDidMoveToWindow:`。
+  // 必須等 view 進了 window：否則 `CreateBrowser` 不報錯，但 `OnAfterCreated` 永遠不來。
+  // 由 `viewDidMoveToWindow` 再次觸發。
   if (self.window == nil) {
     SCOPETRACE("createBrowserIfNeeded: 尚未進入 window，延後");
     return;
@@ -1136,18 +977,15 @@ struct ScopeViewportEmulation {
   CefWindowInfo windowInfo;
   const int width = MAX(1, (int)NSWidth(self.bounds));
   const int height = MAX(1, (int)NSHeight(self.bounds));
-  // 第三個參數是 NSView*：CEF 會把自己建立的原生 view 掛成它的子視圖。
+  // 第三個參數是 NSView*：CEF 會把自己的原生 view 掛成它的子視圖。
   windowInfo.SetAsChild((__bridge void *)self, CefRect(0, 0, width, height));
 
   CefBrowserSettings settings;
-  // 白色而不是預設黑：第一帧之前要先有底色，否則載入時會閃一下黑。
+  // 避免第一幀之前閃黑。
   settings.background_color = 0xFFFFFFFF;
 
-  // 一律先開空白頁，排隊的網址留在 `_pendingURL`。
-  //
-  // CDP 要等 `OnAfterCreated` 才送得出。直接用目標網址開的話，快的頁面（localhost）
-  // 在 `Network.enable` 生效之前已經送完 HTML／CSS／字型的請求（`scope-ctx net` 看不到），
-  // 視口模擬也來不及換 UA。真正的導航由 `markDevToolsReady` 送出。
+  // 一律先開空白頁，排隊的網址留在 `_pendingURL`，由 `markDevToolsReady` 送出：
+  // CDP 要等 `OnAfterCreated` 才能設定，直接開目標網址會漏掉最早的請求，也來不及換 UA。
   const std::string initialURL = "about:blank";
 
   SCOPETRACE("CreateBrowser url=%s bounds=%dx%d window=%s",
@@ -1159,23 +997,9 @@ struct ScopeViewportEmulation {
   SCOPETRACE("CreateBrowser 回傳 %s", created ? "true" : "false");
 }
 
-/// 拆掉 CEF 掛在我們身上的子視圖，這是「view/view 階層 tear-down」的那一步。
-///
-/// 不可以直接在 `DoClose` 裡面拆：那時 CEF 正在用那個視圖。要排到下一輪 run loop。
-///
-/// **用 `CFRunLoopPerformBlock` 而不是 `dispatch_async(main queue)`。**
-/// 實測（`SCOPE_CLOSE_TAB_AFTER`，8 次）：排入主隊列的 block 有時永遠不會執行，
-/// 於是 `OnBeforeClose` 不來、分頁停在半關閉狀態。修前 pre-C5 的版本一樣會發生
-/// （0/2/2/2/1 次），所以不是後來的改動造成的 —— 這是這一條路徑本身的問題。
-///
-/// 原因：我們的訊息泵是 `CefRunMessageLoop()`，不是 `NSApp.run()`。CEF 自己跑
-/// run loop 的時候，主 dispatch queue 的抽水時機沒有保證；而
-/// `CFRunLoopPerformBlock` 直接把 block 掛在 run loop 的下一次迭代，
-/// 不經過 dispatch 的抽水，`CFRunLoopWakeUp` 則保證它不會等在那裡。
-///
-/// 這一段錯的代價很隱蔽：畫面看起來正常（分頁已經從 tab strip 消失），
-/// 但 CEF 那邊的 browser 沒有關完，而 `SCOPE_CLOSE_TAB_AFTER` 只會在
-/// **隨機幾次** 裡紅一條 —— 正是最容易被當成「偶然」而忽略的那種。
+/// 拆掉 CEF 的子視圖。不可以在 `DoClose` 裡直接拆（CEF 仍在使用），要排到下一輪 run loop。
+/// 必須用 `CFRunLoopPerformBlock` 而不是 `dispatch_async`：`CefRunMessageLoop` 之下主 dispatch queue
+/// 不保證抽水，block 可能永遠不執行，`OnBeforeClose` 就不會來。
 - (void)scheduleViewTeardown {
   CFRunLoopRef runLoop = CFRunLoopGetMain();
   CFRunLoopPerformBlock(runLoop, kCFRunLoopCommonModes, ^{
@@ -1195,8 +1019,7 @@ struct ScopeViewportEmulation {
   _identifierOnCreate = [self browserIdentifier];
 
   if (_closing) {
-    // 建立途中已經被要求關閉（關分頁／退出）。不要走「就緒」流程，
-    // 直接關掉；`OnBeforeClose` 會把 client 釋放。
+    // 建立途中已被要求關閉：直接關掉，由 `OnBeforeClose` 釋放 client。
     SCOPETRACE("OnAfterCreated 時已在關閉，直接關掉");
     CefRefPtr<CefBrowser> browser = [self browser];
     if (browser != nullptr) {
@@ -1208,7 +1031,7 @@ struct ScopeViewportEmulation {
   [self adoptCefSubviews];
   [self notifyWasResized];
 
-  // M7 M1：要在任何導航之前，第一個請求與第一個錯誤才收得到。
+  // 要在任何導航之前，才收得到第一個請求與第一個錯誤。
   int lastSetupID = [self startDevToolsObserver];
 
   // 要在任何導航之前：第一個請求就應該帶手機 UA。
@@ -1218,10 +1041,8 @@ struct ScopeViewportEmulation {
     lastSetupID = lastSetupID != 0 ? viewportID : 0;
   }
 
-  // 排隊的網址等最後一個設定方法有回覆才載入。
   [self waitForDevToolsSetup:lastSetupID];
 
-  // 有人在建立之前就要了焦點（開新分頁的常見順序）。
   if (_pendingFocus) {
     [self focusContent];
   }
@@ -1229,10 +1050,7 @@ struct ScopeViewportEmulation {
   [self.delegate scopeBrowserDidCreate:keepAlive];
 }
 
-/// CEF 建立的子視圖要在父視圖尺寸變化時跟著變。
-///
-/// `WasResized()` 只告訴 CEF「你的宿主變了」，它不一定會同步改自己的 frame；
-/// 明確設定 autoresizingMask 可以避免第一次 resize 之後內容只佔左上角。
+/// `WasResized()` 不一定會同步更新子視圖的 frame，所以明確設定 autoresizingMask。
 - (void)adoptCefSubviews {
   for (NSView *child in self.subviews) {
     child.frame = self.bounds;
@@ -1255,8 +1073,7 @@ struct ScopeViewportEmulation {
 
 - (void)viewDidMoveToWindow {
   [super viewDidMoveToWindow];
-  // 這是 browser 真正的建立時機：分頁被放進視窗之後。
-  // 引擎晚於視窗就緒時，由 `engineDidStart` 再叫一次，兩邊都是幂等的。
+  // browser 真正的建立時機。引擎晚於視窗就緒時，由 `engineDidStart` 再叫一次。
   if (self.window != nil) {
     [self createBrowserIfNeeded];
   }
@@ -1274,7 +1091,7 @@ struct ScopeViewportEmulation {
   CefRefPtr<CefBrowser> browser = [self browser];
   CefRefPtr<CefFrame> frame = browser != nullptr ? browser->GetMainFrame() : nullptr;
   if (frame == nullptr || !_devToolsReady) {
-    // 引擎未就緒、browser 未 created、或 CDP 未設定好：排隊，`markDevToolsReady` 會送出。
+    // 未就緒：排隊，`markDevToolsReady` 會送出。
     _pendingURL = [urlString copy];
     return;
   }
@@ -1304,10 +1121,8 @@ struct ScopeViewportEmulation {
   if (browser == nullptr) {
     return;
   }
-  // 沒有 parent 的 `CefWindowInfo`：CEF 在 macOS 上會建一個獨立的原生視窗
-  // （macOS 沒有 `SetAsPopup`）。client 給 nullptr ＝ 用 CEF 預設的 handler，
-  // 不經我們的 ScopeClient —— DevTools 不應該進 tab strip、也不應該被記帳。
-  // 已經開著時 CEF 只會把它帶到前面（並改檢查新的點）。
+  // 沒有 parent 的 `CefWindowInfo` 會開獨立的原生視窗；已開著時 CEF 只會帶到前面。
+  // client 給 nullptr：DevTools 不經 ScopeClient，不進 tab strip、也不記帳。
   CefWindowInfo windowInfo;
   CefString(&windowInfo.window_name) = "Scope DevTools";
   CefBrowserSettings settings;
@@ -1317,7 +1132,7 @@ struct ScopeViewportEmulation {
   browser->GetHost()->ShowDevTools(windowInfo, nullptr, settings, inspect);
 }
 
-// MARK: - 視口模擬（M6 M1）
+// MARK: - 視口模擬
 
 - (void)setViewportEmulationWidth:(NSInteger)width
                            height:(NSInteger)height
@@ -1337,15 +1152,14 @@ struct ScopeViewportEmulation {
 
 - (void)clearViewportEmulation {
   if (!_viewport.active) {
-    // 從來沒有模擬過：不要為了「清空」而開一個 CDP session。
+    // 從來沒有模擬過：不要為了清空而開一個 CDP session。
     return;
   }
   _viewport = ScopeViewportEmulation();
   [self applyViewportEmulation];
 }
 
-/// 把 `_viewport` 送給引擎。browser 未建立就不做，`cefDidCreateBrowser` 會補。
-/// 回傳最後一個方法的 message id（0 ＝ 沒有送出）。
+/// browser 未建立就不做，`cefDidCreateBrowser` 會補。回傳最後一個方法的 message id（0 ＝ 沒有送出）。
 - (int)applyViewportEmulation {
   CefRefPtr<CefBrowser> browser = [self browser];
   CefRefPtr<CefBrowserHost> host = browser != nullptr ? browser->GetHost() : nullptr;
@@ -1410,8 +1224,7 @@ struct ScopeViewportEmulation {
   if (browser == nullptr) {
     return nil;
   }
-  // macOS 的 `CefWindowHandle` 就是 NSView*（`internal/cef_types_mac.h` 寫明
-  // 「Actually NSView*」）。
+  // macOS 的 `CefWindowHandle` 就是 NSView*。
   return (__bridge NSView *)browser->GetHost()->GetWindowHandle();
 }
 
@@ -1420,8 +1233,7 @@ struct ScopeViewportEmulation {
   NSView *target = [self cefContentView];
 
   if (browser == nullptr || target == nil) {
-    // browser 未建立：記下來，`cefDidCreateBrowser` 之後補做。
-    // 這條路很常見 —— 開新分頁時焦點要求往往比 `OnAfterCreated` 更早到。
+    // 開新分頁時，焦點要求往往比 `OnAfterCreated` 更早到；由 `cefDidCreateBrowser` 補做。
     _pendingFocus = YES;
     SCOPETRACE("focusContent: browser 未就緒，延後");
     return;
@@ -1431,10 +1243,7 @@ struct ScopeViewportEmulation {
   browser->GetHost()->SetFocus(true);
 }
 
-/// 只做「把它變成 first responder」，不碰 `SetFocus`。
-///
-/// `OnSetFocus` 是由 CEF 發起的（renderer 已經認為自己有焦點），那時再叫
-/// `SetFocus(true)` 會多一次來回；而 `focusContent` 是由我們發起的，兩者都要。
+/// 只設 first responder，不呼叫 `SetFocus`：`OnSetFocus` 由 CEF 發起，renderer 已經認為自己有焦點。
 - (void)cefRequestsFocus {
   NSView *target = [self cefContentView];
   if (target == nil || target.window == nil) {
@@ -1449,7 +1258,7 @@ struct ScopeViewportEmulation {
     return;
   }
   if (window.firstResponder != target) {
-    // SCOPETRACE 是 fprintf，不支援 %@，所以先轉 UTF8 再印。
+    // SCOPETRACE 是 fprintf，不支援 %@。
     SCOPETRACE("焦點：%s → %s",
                NSStringFromClass([window.firstResponder class]).UTF8String,
                NSStringFromClass([target class]).UTF8String);
@@ -1465,17 +1274,14 @@ struct ScopeViewportEmulation {
         findNext:(BOOL)findNext {
   CefRefPtr<CefBrowser> browser = [self browser];
   if (browser == nullptr) {
-    // 與 `loadURLString:` 不同，這裡**不排隊**：搜尋是使用者此刻的動作，
-    // 排到「頁面建立完成」才做的話，會在幾秒後突然跳到一個他已經忘了的查詢，
-    // 而且畫面會動 —— 看起來像自己跳頁。
+    // 不排隊：搜尋延後執行會令頁面突然自己捲動。
     SCOPETRACE("findText: browser 未就緒，忽略");
     return;
   }
   const std::string query = text.length > 0 ? std::string(text.UTF8String) : std::string();
   SCOPETRACE("findText \"%s\" forward=%d findNext=%d", query.c_str(), forward ? 1 : 0,
              findNext ? 1 : 0);
-  // 空字串對 CEF 的語義是「停止搜尋」，但高亮不會清掉 —— 所以殼層在
-  // 清空輸入框時走的是 `stopFindingWithSelectionCleared:`，不是這裡傳空字串。
+  // 空字串會停止搜尋但不清高亮；清除要用 `stopFindingWithSelectionCleared:`。
   browser->GetHost()->Find(query, forward ? true : false, matchCase ? true : false,
                            findNext ? true : false);
 }
@@ -1489,7 +1295,7 @@ struct ScopeViewportEmulation {
   browser->GetHost()->StopFinding(clearSelection ? true : false);
 }
 
-// MARK: - CDP（M7 M1）
+// MARK: - CDP
 
 /// 回傳 `Network.enable` 的 message id（0 ＝ 註冊或送出失敗）。
 - (int)startDevToolsObserver {
@@ -1502,9 +1308,8 @@ struct ScopeViewportEmulation {
   return [self enableDevToolsDomains];
 }
 
-/// `ExecuteDevToolsMethod` 是非同步的：緊接著 `LoadURL` 會跑在 `Network.enable` 前面。
-/// 等 `messageID`（最後一個設定方法）的回覆才放行導航；送不出（0）、agent detach、
-/// 逾時都一樣放行 —— 少收幾個請求，好過分頁永遠停在空白頁。
+/// `ExecuteDevToolsMethod` 是非同步的：等 `messageID` 的回覆才放行導航，否則 `LoadURL` 會跑在 `Network.enable` 前面。
+/// 送不出（0）、agent detach、逾時都照樣放行。
 - (void)waitForDevToolsSetup:(int)messageID {
   if (messageID == 0) {
     [self markDevToolsReady];
@@ -1512,16 +1317,14 @@ struct ScopeViewportEmulation {
   }
   __weak ScopeBrowserView *weakSelf = self;
   _devToolsCallbacks[@(messageID)] = ^(NSString *) {
-    // 下一輪 run loop 才導航：這裡仍在 Chromium 派發 CDP 訊息的途中，直接 `LoadURL`
-    // 會重入它的 observer list（實測：cef.log 的 `observer_list.h` Check failed）。
+    // 下一輪 run loop 才導航：在 CDP 訊息派發途中 `LoadURL` 會重入 Chromium 的 observer list（Check failed）。
     CFRunLoopRef runLoop = CFRunLoopGetMain();
     CFRunLoopPerformBlock(runLoop, kCFRunLoopCommonModes, ^{
       [weakSelf markDevToolsReady];
     });
     CFRunLoopWakeUp(runLoop);
   };
-  // 用 run loop 的 timer 而不是 `dispatch_after`：主 dispatch queue 在 `CefRunMessageLoop`
-  // 之下不保證抽水（見 `scheduleViewTeardown`），而這是導航的最後保險。
+  // 用 timer 而不是 `dispatch_after`：主 dispatch queue 不保證抽水（見 `scheduleViewTeardown`）。
   NSTimer *timer = [NSTimer timerWithTimeInterval:0.25
                                           repeats:NO
                                             block:^(NSTimer *) {
@@ -1546,8 +1349,7 @@ struct ScopeViewportEmulation {
   [self loadURLString:url];
 }
 
-/// 起始的 `about:blank` 是我們的實作細節，不是使用者到過的頁：留在歷史裡，新開與
-/// 還原的分頁就會有一個通往空白頁的「上一頁」（D9 要求還原之後 `canGoBack == NO`）。
+/// 移除起始的 `about:blank`，否則新開與還原的分頁會有一個通往空白頁的「上一頁」。
 - (void)dropInitialBlankEntryIfNeeded {
   if (!_dropInitialBlankEntry) {
     return;
@@ -1562,8 +1364,8 @@ struct ScopeViewportEmulation {
   browser->GetHost()->ExecuteDevToolsMethod(0, "Page.resetNavigationHistory", nullptr);
 }
 
-/// `Runtime.enable` + 帶固定緩衝上限的 `Network.enable`（body 只在這個上限內可取回，
-/// 不破壞 G5 的記憶體紀律）。回傳 `Network.enable` 的 message id（0 ＝ 沒有送出）。
+/// `Network.enable` 帶固定緩衝上限以限制記憶體；超出上限的 body 無法取回。
+/// 回傳 `Network.enable` 的 message id（0 ＝ 沒有送出）。
 - (int)enableDevToolsDomains {
   CefRefPtr<CefBrowser> browser = [self browser];
   CefRefPtr<CefBrowserHost> host = browser != nullptr ? browser->GetHost() : nullptr;
@@ -1610,7 +1412,7 @@ struct ScopeViewportEmulation {
   NSNumber *key = @(messageID);
   _devToolsCallbacks[key] = [completion copy];
 
-  // 沒有回覆也要有回覆（agent detach 時結果不會送達）。
+  // agent detach 時結果不會送達，用逾時保證有回覆。
   __weak ScopeBrowserView *weakSelf = self;
   const NSTimeInterval wait = MAX(0.05, timeout);
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(wait * NSEC_PER_SEC)),
@@ -1619,7 +1421,7 @@ struct ScopeViewportEmulation {
                  });
 }
 
-/// 回呼只會被叫一次：結果、逾時、關閉三者誰先到誰算。
+/// 結果、逾時、關閉三者誰先到誰算，回呼只會被叫一次。
 - (void)cefDevToolsMethodResult:(int)messageID resultJSON:(NSString *)json {
   NSNumber *key = @(messageID);
   void (^callback)(NSString *) = _devToolsCallbacks[key];
@@ -1641,7 +1443,7 @@ struct ScopeViewportEmulation {
   }
 }
 
-// MARK: - Agent 原生輸入（M5 M2）
+// MARK: - Agent 原生輸入
 
 - (BOOL)sendMouseClickAtX:(NSInteger)x y:(NSInteger)y clickCount:(NSInteger)clickCount {
   CefRefPtr<CefBrowser> browser = [self browser];
@@ -1682,8 +1484,7 @@ struct ScopeViewportEmulation {
   if (host == nullptr) {
     return NO;
   }
-  // 使用 CDP Input.dispatchKeyEvent：在背景隱藏分頁與未聚焦視窗一樣生效，
-  // 不搶 macOS 視窗焦點、也不經過 NSApplication.sendEvent。
+  // 用 CDP 而不是 `SendKeyEvent`：在背景分頁與未聚焦視窗一樣生效，不搶視窗焦點。
   CefRefPtr<CefDictionaryValue> down = CefDictionaryValue::Create();
   down->SetString("type", character != 0 ? "keyDown" : "rawKeyDown");
   down->SetInt("windowsVirtualKeyCode", (int)windowsKeyCode);
@@ -1728,8 +1529,7 @@ struct ScopeViewportEmulation {
   if (host == nullptr) {
     return NO;
   }
-  // 使用 CDP Input.insertText：整段 Unicode（含中文／emoji）原子提交，
-  // 在背景隱藏分頁與未聚焦視窗都正常觸發 Blink beforeinput／input。
+  // 整段 Unicode 原子提交，在背景分頁與未聚焦視窗也會觸發 beforeinput／input。
   CefRefPtr<CefDictionaryValue> params = CefDictionaryValue::Create();
   params->SetString("text", text.UTF8String ?: "");
   return host->ExecuteDevToolsMethod(0, "Input.insertText", params) != 0;
@@ -1751,9 +1551,7 @@ struct ScopeViewportEmulation {
 - (NSString *)cefDestinationForDownload:(uint32_t)downloadID
                           suggestedName:(NSString *)suggestedName
                                     url:(NSString *)url {
-  // 空字串的 suggested_name 真的會出現（`Content-Disposition: attachment`
-  // 而沒有 filename）。給一個看得出是「不知道叫甚麼」的名字，而不是讓
-  // 之後的建檔失敗 —— 失敗發生在下載開始之後，使用者只見到「下載失敗」。
+  // `Content-Disposition: attachment` 沒有 filename 時，suggested_name 是空字串。
   NSString *name = suggestedName.length > 0 ? suggestedName : @"download";
   return [self.delegate scopeBrowser:self
        destinationForDownloadWithID:downloadID
@@ -1770,8 +1568,7 @@ struct ScopeViewportEmulation {
                   isComplete:(BOOL)isComplete
                   isCanceled:(BOOL)isCanceled
                     callback:(CefRefPtr<CefDownloadItemCallback>)callback {
-  // 只在「還在跑」的時候留住回呼：完成之後留著等於把 CEF 的物件鎖在記憶體裡，
-  // 而下載清單會一直長大。
+  // 只在下載進行中保留回呼，避免鎖住 CEF 的物件。
   if (callback != nullptr) {
     if (isActive && !isComplete && !isCanceled) {
       _downloadCallbacks[downloadID] = callback;
@@ -1793,11 +1590,11 @@ struct ScopeViewportEmulation {
 - (void)cancelDownloadWithID:(uint32_t)downloadID {
   auto it = _downloadCallbacks.find(downloadID);
   if (it == _downloadCallbacks.end()) {
-    // 已完成或從未收到更新。不是錯誤：使用者可能在最後一刻按了取消。
+    // 已完成或從未收到更新，不是錯誤。
     SCOPETRACE("cancelDownload id=%u 沒有回呼（已完成？）", downloadID);
     return;
   }
-  // 先搬出來再 erase：erase 可能令它成為最後一個引用，之後就不應該再用它。
+  // 先搬出來再 erase：map 可能持有最後一個引用。
   CefRefPtr<CefDownloadItemCallback> callback = it->second;
   _downloadCallbacks.erase(it);
   if (callback != nullptr) {
@@ -1809,8 +1606,7 @@ struct ScopeViewportEmulation {
 // MARK: - 關閉
 
 - (BOOL)didClose {
-  // `_browserCreated` 在建立之前也是 NO，所以要一併看 `_closing`：
-  // 「從來沒有建立過」與「建立過然後關掉了」是兩件事。
+  // `_browserCreated` 在建立之前也是 NO，要一併看 `_closing`。
   return _closing && !_browserCreated;
 }
 
@@ -1833,15 +1629,12 @@ struct ScopeViewportEmulation {
   CefRefPtr<CefBrowser> browser = [self browser];
   if (browser == nullptr) {
     if (_creating) {
-      // `CreateBrowser` 已送出但 `OnAfterCreated` 未到。
-      //
-      // **不可以現在拆 client**：CEF 手上還有那個指標，之後會對它回呼
-      // `OnAfterCreated`，屆時就是 use-after-free（實測退出碼 139）。
-      // 改成等 `cefDidCreateBrowser` 看到 `_closing` 再關。
+      // `CreateBrowser` 已送出但 `OnAfterCreated` 未到：**不可以現在拆 client**（CEF 之後會回呼它，use-after-free）。
+      // 由 `cefDidCreateBrowser` 看到 `_closing` 再關。
       SCOPETRACE("closeBrowser: 建立中，延後到 OnAfterCreated");
       return;
     }
-    // 從未建立（或引擎根本沒起來）就不用等 OnBeforeClose。
+    // 從未建立，不用等 OnBeforeClose。
     [self cefDidCloseBrowser];
     return;
   }
@@ -1850,24 +1643,20 @@ struct ScopeViewportEmulation {
 
 - (void)cefDidCloseBrowser {
   SCOPETRACE("cefDidCloseBrowser");
-  // 有對話盒開著就一併收掉：browser 已經不在了，那個 sheet 按下去之後
-  // 會對一個已釋放的 browser 執行 callback。
+  // 一併收掉開著的對話盒，否則按下去會對已釋放的 browser 執行 callback。
   [self cefResetJSDialogState];
-  // ARC：整個方法期間保住 self，否則 delegate 回呼裡放手最後一個引用時，
-  // 會在執行中的方法裡把自己 dealloc 掉。
+  // delegate 回呼可能放掉最後一個引用，方法期間要保住 self。
   ScopeBrowserView *keepAlive = self;
   _creating = NO;
   _browserCreated = NO;
 
-  // 忘掉這個 browser 的握手映射。用建立時記下的 id，不是現在去問 ——
-  // `OnBeforeClose` 已經把 `browser_` 清成 null 了（見 `_identifierOnCreate`）。
-  // 不做這一步，地圖會隨開關一直長大，日後 bid 重用時會接到錯的分頁。
+  // 要用建立時記下的 id：此時 `browser_` 已經是 null（見 `_identifierOnCreate`）。
   if (_identifierOnCreate != 0) {
     ScopeHandshakeForgetBrowser((int)_identifierOnCreate);
     _identifierOnCreate = 0;
   }
 
-  // M7 M1：取消 CDP 觀察者；還在等結果的呼叫一律回 nil（不會再有答案）。
+  // 還在等結果的 CDP 呼叫一律回 nil。
   _devToolsRegistration = nullptr;
   [self failPendingDevToolsCallbacks];
   _devToolsReady = NO;
@@ -1878,9 +1667,7 @@ struct ScopeViewportEmulation {
   }
   _client = nullptr;
   _pendingURL = nil;
-  // 這個 view 的 browser 已經走了，留著下載的回呼只會鎖住 CEF 的物件。
-  // **不取消下載**：Chromium 的下載不屬於任何一個 browser，關掉分頁
-  // 不應該令下載停 —— 那正是「下載比 tab 長命」的意思。
+  // 只放掉回呼，**不取消下載**：Chromium 的下載不屬於任何一個 browser，關分頁不應該中斷它。
   _downloadCallbacks.clear();
   [self.delegate scopeBrowserDidClose:keepAlive];
 }
@@ -1924,9 +1711,6 @@ struct ScopeViewportEmulation {
 
 - (NSArray<NSDictionary<NSString *, id> *> *)cefContextMenuItemsForContext:
     (NSDictionary<NSString *, id> *)context {
-  // 沒有 delegate 就一個都不插：CEF 的預設選單照常顯示。
-  // 回 nil 而不是空陣列會令上面的 `items.count` 也不成立，但兩者在
-  // ObjC 訊息傳給 nil 時是同一件事；這裡明確回空陣列以免混淆。
   if (self.delegate == nil) {
     return @[];
   }
@@ -1952,7 +1736,7 @@ struct ScopeViewportEmulation {
   return [self.delegate scopeBrowser:self openURLInNewTab:url foreground:foreground];
 }
 
-// MARK: - JS 對話盒（M3 C5）
+// MARK: - JS 對話盒
 
 - (BOOL)hasOpenJSDialog {
   return _jsDialogOpen;
@@ -1971,9 +1755,7 @@ struct ScopeViewportEmulation {
   }
   ++_jsDialogCount;
 
-  // 已經有一個開著（同一個 browser 的 JS 已被阻塞，正常不會發生）：
-  // 直接當「使用者按了取消」，不要把第二個 sheet 疊上去 —— 疊上去之後
-  // `dismissOpenJSDialog` 只收得走最上面那一個，而下層那個會永遠留在畫面。
+  // 已經有一個開著：直接回取消，不疊第二個 sheet（`dismissOpenJSDialog` 只收得走一個）。
   if (_jsDialogOpen) {
     SCOPETRACE("JS 對話盒：已經有一個開著，直接回取消");
     callback->Continue(false, CefString(""));
@@ -1982,8 +1764,7 @@ struct ScopeViewportEmulation {
 
   NSWindow *window = self.window;
   if (window == nil) {
-    // 沒有視窗就畫不出來。**不可以靜靜地不回應** —— 那會令頁面的 JS
-    // 永遠停在 alert() 那一行，而症狀只是「這一頁不會動」。
+    // 沒有視窗可掛 sheet 時仍然要回應，否則頁面的 JS 會永遠停在 alert()。
     SCOPETRACE("JS 對話盒：沒有視窗可以掛 sheet，直接回取消");
     callback->Continue(false, CefString(""));
     return;
@@ -2031,11 +1812,8 @@ struct ScopeViewportEmulation {
              (unsigned long)message.length);
 }
 
-/// 由 completion handler 呼叫 —— **唯一**會執行 `CefJSDialogCallback` 的地方。
-///
-/// 為甚麼只留在這裡：`dismissOpenJSDialog` 是「按第一個按鈕」，它走
-/// `endSheet`，而 `endSheet` 會令 completion handler 跑。若兩邊都執行
-/// callback，CEF 會收到兩次 `Continue`（第二次是 undefined behaviour）。
+/// 對話盒開啟之後，唯一會執行 `_jsDialogCallback` 的地方：`Continue` 呼叫兩次是 undefined behaviour。
+/// `dismissOpenJSDialog` 走 `endSheet`，同樣會經 completion handler 到這裡。
 - (void)cefFinishJSDialogWithSuccess:(BOOL)success input:(NSString *)input {
   if (!_jsDialogOpen) {
     return;
@@ -2056,8 +1834,7 @@ struct ScopeViewportEmulation {
   if (!_jsDialogOpen) {
     return;
   }
-  // 導航把對話盒取消了。callback 由 CEF 丟棄，所以**不**執行它；
-  // 先把狀態清掉，completion handler 之後跑進來就會見到 `_jsDialogOpen == NO`。
+  // callback 由 CEF 丟棄，不可執行。先清狀態，completion handler 之後進來就會直接返回。
   SCOPETRACE("JS 對話盒：導航取消了它");
   _jsDialogCallback = nullptr;
   _jsDialogOpen = NO;
@@ -2090,15 +1867,14 @@ struct ScopeViewportEmulation {
   const NSInteger token = ++_probeToken;
   _probeCallbacks[@(token)] = [completion copy];
 
-  // `String(expr)` 而不是 `expr`：讓 `undefined`／物件都變成可讀字串，
-  // 而且 `console.log` 只收字串時行為一致。
+  // 用 `String(expr)` 令 `undefined`／物件也變成可讀字串。
   NSString *script = [NSString stringWithFormat:
       @"(function(){try{console.log('SCOPE:%ld:'+String(%@));}"
        "catch(e){console.log('SCOPE:%ld:__ERR__'+e.message);}})()",
       (long)token, expression, (long)token];
   frame->ExecuteJavaScript(CefString(script.UTF8String), CefString(""), 0);
 
-  // 沒有回覆也要有回覆，否則診斷工具會靜靜卡住。
+  // 頁面可能永遠不回覆，用逾時保證有回覆。
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
                  dispatch_get_main_queue(), ^{
                    void (^pending)(NSString *) = self->_probeCallbacks[@(token)];
@@ -2117,8 +1893,7 @@ struct ScopeViewportEmulation {
     return;
   }
   NSString *rest = [message substringFromIndex:firstColon.location + 1];
-  // M4 M3：`SCOPE:PIN:<json>`。一定要在 integerValue 之前認：
-  // `@"PIN".integerValue == 0`，會撞上 token 0（捲動回報）。
+  // `SCOPE:PIN:<json>` 要在 integerValue 之前認：`@"PIN".integerValue == 0`，會撞上 token 0。
   if ([rest hasPrefix:@"PIN:"]) {
     if (self.pinEventHandler != nil) {
       self.pinEventHandler([rest substringFromIndex:4]);
@@ -2132,11 +1907,7 @@ struct ScopeViewportEmulation {
   const NSInteger token = [[rest substringToIndex:secondColon.location] integerValue];
   NSString *payload = [rest substringFromIndex:secondColon.location + 1];
 
-  // token 0 是保留的：**沒有人問**的回報（頁面的 scroll 監聽器）。
-  // `probeJavaScript` 的 token 由 1 起，所以兩者不會撞。
-  //
-  // 為什麼不給它一個普通 token：普通 token 的回呼只會被叫一次然後被丟掉，
-  // 而這個通道是同一個頁面一輩子都在用的 —— 用回呼表會漏、會長大。
+  // token 0 保留給頁面 scroll 監聽器的主動回報；`probeJavaScript` 的 token 由 1 起，用完即棄。
   if (token == 0) {
     if (self.scrollReportHandler != nil) {
       self.scrollReportHandler(payload);

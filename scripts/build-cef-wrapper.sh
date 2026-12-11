@@ -1,17 +1,9 @@
 #!/bin/bash
 # 把 CEF 的 C++ wrapper（libcef_dll）編成一支靜態庫。
-#
 # 用法： ./scripts/build-cef-wrapper.sh [--force]
-#
-# 實測：213 個 .cc/.mm，-P 8 約 20 秒，0 error，產出 14MB 的 .a。
-# 因為只需 20 秒，這裡不寫複雜的快取，只跳過「明顯沒變」的情況。
-#
-# 幾個必須記住的旗標（抄自 CEF 的 cmake/cef_variables.cmake 與
-# libcef_dll/CMakeLists.txt，不是猜的）：
+# 旗標抄自 CEF 的 cmake/cef_variables.cmake 與 libcef_dll/CMakeLists.txt：
 #   -std=c++20                 cef_scoped_refptr.h 用 std::same_as，C++17 編不過
-#   -DWRAPPING_CEF_SHARED      只給 wrapper 本身用（CEF 的 target_compile_definitions PRIVATE）
-#   -Wno-undefined-var-template CEF 自己的 CMake 也關掉這個警告
-#   -fno-exceptions -fno-rtti  CEF 不用例外與 RTTI
+#   -DWRAPPING_CEF_SHARED      只給 wrapper 本身用
 
 set -euo pipefail
 
@@ -39,8 +31,7 @@ JOBS="$(sysctl -n hw.ncpu)"
 rm -rf "$OBJ"
 mkdir -p "$OBJ"
 
-# 單檔編譯器。寫成獨立腳本而不是 xargs 內嵌 sh -c ——
-# 內嵌版本會撞到 "command line cannot be assembled, too long"。
+# 寫成獨立腳本：xargs 內嵌 sh -c 會撞到 "command line cannot be assembled, too long"。
 cat > "$OBJ/compile-one.sh" <<'SH'
 #!/bin/bash
 set -e
@@ -71,11 +62,8 @@ if [[ ! -f "$LIB" ]]; then
   exit 1
 fi
 
-# 這兩個檢查比「編譯成功」重要。
-# 注意：archive 內仍有大量未定義的 cef_* 符號（實測 1199 個），它們全部來自
-# test/ 與 translator 的物件，我們的程式不會引用，靜態連結時不會被拉進來。
-# 所以判斷標準不是「未定義數為 0」，而是「C API 的實作真的在裡面」——
-# libcef_dll_dylib.cc 在執行期用 dlsym 補上實作，缺了它整個連結都會失敗。
+# archive 內有未定義的 cef_* 符號是正常的（來自 test/ 與 translator）。
+# 要驗的是 C API 的實作在裡面：缺了 libcef_dll_dylib.cc，整個連結都會失敗。
 DEFINED="$(nm -g "$LIB" 2>/dev/null | grep -c ' T _cef_initialize' || true)"
 UNDEFINED="$(nm -u "$LIB" 2>/dev/null | grep -c 'cef_' || true)"
 

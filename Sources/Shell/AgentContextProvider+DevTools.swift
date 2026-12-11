@@ -2,18 +2,14 @@ import Browser
 import Content
 import Foundation
 
-// M7 M1：Agent 原生 DevTools 的讀取端點（`console`、`network`、`network/:reqId/body`）。
-// M7 M2：`inspect`（元素版面診斷）、`audit`（網站體檢）、`storage`（storage／cookie 摘要）。
-//
-// 全部唯讀，前景、背景分頁都可以，**不需要**控制權 —— 與 `errors` 同一個權限等級。
-// body 只經 CDP `Network.getResponseBody`／`getRequestPostData` 取回，脫敏與截斷規則在
-// `Browser/DevToolsStore.swift`（不開 CEF 就測得到）。
+// DevTools 讀取端點。全部唯讀，前景、背景分頁都可以，**不需要**控制權。
+// body 只經 CDP 取回，脫敏與截斷規則在 `Browser/DevToolsStore.swift`。
 extension AgentContextProvider {
 
-    /// 取 body 的 CDP 逾時（兩趟最多 3 秒，遠低於 bridge 的 10 秒連線上限）。
+    /// 兩趟最多 3 秒，要低於 bridge 的連線上限。
     static let networkBodyTimeout: TimeInterval = 1.5
 
-    /// `nil` = 沒有分頁（`id == nil` 時指目前分頁）。
+    /// `id == nil` 指目前分頁。
     private func devToolsTab(_ id: UUID?) -> TabModel? {
         id.map { store.tab(id: $0) } ?? store.activeTab
     }
@@ -32,7 +28,7 @@ extension AgentContextProvider {
                                                                      filter: query.filter, limit: query.limit))
     }
 
-    /// 一條請求的 body。分頁或請求不在：`nil`（404）。`completion` 一定會被呼叫一次。
+    /// 分頁或請求不在：`nil`（404）。`completion` 一定會被呼叫一次。
     func networkBody(tabID: UUID, requestID: String,
                      completion: @escaping @MainActor (BridgeNetworkBodyPayload?) -> Void) {
         guard let tab = store.tab(id: tabID),
@@ -68,17 +64,17 @@ extension AgentContextProvider {
         }
     }
 
-    // MARK: - M7 M2
+    // MARK: - 頁面診斷
 
-    /// 頁面腳本的逾時（與 `/active` 相同，比 CEF 那一層的 2 秒早）。
+    /// 比 CEF 那一層的 2 秒早。
     static let pageScriptTimeout: TimeInterval = 1.5
 
-    /// 有引擎可以跑 JS 的分頁（休眠卡片沒有 DOM）。
+    /// 休眠分頁沒有 DOM。
     private func isLive(_ tab: TabModel) -> Bool {
         !(tab.surface is any DormantSurface)
     }
 
-    /// 元素診斷。分頁不在：`nil`。休眠或 JS 失敗：`found: false` + 原因。
+    /// 分頁不在：`nil`。休眠或 JS 失敗：`found: false` + 原因。
     func inspect(tabID: UUID?, target: BridgeInspectTarget,
                  completion: @escaping @MainActor (BridgeInspectPayload?) -> Void) {
         guard let tab = devToolsTab(tabID) else { return completion(nil) }
@@ -93,7 +89,7 @@ extension AgentContextProvider {
         }
     }
 
-    /// 網站體檢：頁面那一半（JS）+ Scope 觀測層的資源 + 目前錯誤數。分頁不在：`nil`。
+    /// 頁面 JS + 觀測層的資源 + 目前錯誤數。分頁不在：`nil`。
     func audit(tabID: UUID?, completion: @escaping @MainActor (BridgeAuditPayload?) -> Void) {
         guard let tab = devToolsTab(tabID) else { return completion(nil) }
         let id = tab.id
@@ -101,7 +97,7 @@ extension AgentContextProvider {
         let resources = BridgeAuditResources(resource: latest?.resources.tabs.first { $0.id == id },
                                              network: latest?.network.tabs.first { $0.id == id })
         func finish(_ page: PageAuditResult?) {
-            // 錯誤數在 JS 回來之後才算：腳本執行期間冒出來的也算進去。
+            // JS 回來之後才算，腳本執行期間冒出來的也算進去。
             completion(BridgeAuditPayload(tabID: id, url: tab.url.absoluteString, title: tab.title, page: page,
                                           resources: resources, errors: BridgeAuditErrors(errors(for: tab))))
         }
@@ -111,7 +107,7 @@ extension AgentContextProvider {
         }
     }
 
-    /// storage／cookie 摘要。分頁不在：`nil`。cookie 只經 CDP 取中繼資料（值不解碼）。
+    /// 分頁不在：`nil`。cookie 只取中繼資料（值不解碼）。
     func storage(tabID: UUID?, completion: @escaping @MainActor (BridgeStoragePayload?) -> Void) {
         guard let tab = devToolsTab(tabID) else { return completion(nil) }
         let surface = tab.surface
@@ -135,7 +131,7 @@ extension AgentContextProvider {
         }
     }
 
-    /// `{"requestId": "<id>"}`，用 JSONSerialization 組（ID 來自引擎，不手拼字串）。
+    /// ID 來自引擎，不手拼 JSON 字串。
     private static func requestIDParams(_ id: String) -> String? {
         guard let data = try? JSONSerialization.data(withJSONObject: ["requestId": id]) else { return nil }
         return String(decoding: data, as: UTF8.self)

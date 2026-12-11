@@ -1,19 +1,7 @@
 #!/bin/bash
-# C5：預設瀏覽器與「系統開啟網址」的驗收。
-#
-# 為甚麼要由外殼做（而不是 app 內部診斷）：
-#   1. 冷啟動那條路（app 未開時 `open -a`）沒有環境變數可用 —— 實測
-#      `open` **不繼承** shell 的 env，所以內部診斷收不到指令。
-#   2. 「系統有沒有把我們當瀏覽器」是 LaunchServices 的狀態，只有由外問
-#      才看得到（app 自己說自己已登記不算證據）。
-#
-# 這一支腳本會：
-#   - 改動 LaunchServices 登記（`lsregister -f`）
-#   - 為了隔離，暫時移走使用者的會話資料庫，跑完一定還原（trap EXIT）
-#   - 以固定 URL 開幾個分頁 → 由外殼直接讀 sqlite 核對
-# 不會改動使用者的預設瀏覽器（那是使用者的決定）。
-#
-# 用法： ./scripts/browser-test.sh
+# 預設瀏覽器與「系統開啟網址」的驗收。用法： ./scripts/browser-test.sh
+# 由外殼做：`open` 不繼承 shell 的 env，而 LaunchServices 的登記狀態要由外面問。
+# 會重新登記 LaunchServices，並暫時移走使用者的會話資料庫（trap EXIT 還原）；不改預設瀏覽器。
 
 set -euo pipefail
 
@@ -37,12 +25,7 @@ fail() { echo "FAIL  $1"; FAIL=$((FAIL + 1)); }
 
 mkdir -p "$OUT"
 
-# 這個腳本**不刪任何檔案**，只搬。
-#
-# 原因不是潔癖：受限環境（沙箱、某些 MDM）會擋「一次刪太多」的 rm，而且
-# 那個失敗發生在 `set -e` 之下就會令整支腳本靜靜中止 —— 在回歸裡面跑的時候
-# 它剛好是第 51 個刪除目標，於是「單獨跑全綠、在回歸裡全紅」，看起來像產品
-# 壞了。搬去暫存區同樣得到乾淨狀態，而且可以完整還原。
+# 只搬不刪：受限環境會擋大量 rm，令腳本在 `set -e` 之下中止；搬走也可以完整還原。
 STASH="$(mktemp -d "${TMPDIR:-/tmp}/scope-browser-stash.XXXXXX")"
 mkdir -p "$STASH/original" "$STASH/produced" "$STASH/singleton"
 
@@ -54,20 +37,14 @@ fi
 # ---------------------------------------------------------------- 隔離與善後
 kill_scope() {
   pkill -9 -f "build/Scope.app/Contents/MacOS/Scope" 2>/dev/null || true
-  # 等它真的消失，不要用固定 sleep。
-  #
-  # 固定 sleep 0.8 在回歸裡（機器剛跑完十幾段 CEF）有時不夠：舊進程還在，
-  # 下一句 `open -a` 就只是把 URL 交給**那個舊實例**。如果那個實例是回歸
-  # 用 `SCOPE_SESSION_OFF=1` 直接開的，它永遠不會寫會話資料庫 ——
-  # 症狀是「等不到會話資料庫（app 沒有起來？）」，而 app 其實活著
-  # （第 6 節的 Apple Event 照樣收到）。2026-11-07 就是這樣紅了 8 條。
+  # 等它真的消失，不用固定 sleep：否則 `open -a` 會把 URL 交給舊實例，
+  # 而它可能關掉了會話寫入。
   local i=0
   while pgrep -f "build/Scope.app/Contents/MacOS/Scope" > /dev/null 2>&1 && [ "$i" -lt 50 ]; do
     sleep 0.2
     i=$((i + 1))
   done
-  # kill -9 一定會留下 SingletonLock，下一次 CefInitialize 會靜靜失敗，
-  # 而症狀是「app 開了但沒有視窗」。搬走而不是刪（見上面 STASH 的說明）。
+  # kill -9 一定會留下 SingletonLock，令下一次 CefInitialize 失敗。
   local name
   for name in SingletonLock SingletonSocket SingletonCookie; do
     if [ -e "$SINGLETON_DIR/$name" ]; then
@@ -106,7 +83,7 @@ restore_session() {
 }
 trap restore_session EXIT
 
-# 先把使用者現有的會話搬走（不是刪）。
+# 先把使用者現有的會話搬走。
 for suffix in "" "-wal" "-shm"; do
   if [ -e "$DB$suffix" ]; then
     mv "$DB$suffix" "$STASH/original/session.db$suffix" 2>/dev/null || true
@@ -124,7 +101,7 @@ db_rows() {
   sqlite3 "$DB" "select position || '|' || is_active || '|' || url from session_tabs order by position;" 2>/dev/null || true
 }
 
-# 會話是 5 秒合併式節流寫入，所以「等」是正常的；不是 sleep 固定的秒數。
+# 會話是 5 秒合併式節流寫入，所以要輪詢。
 wait_for_tabs() {
   local want="$1" limit="${2:-25}" i=0
   while [ "$i" -lt "$limit" ]; do
@@ -197,10 +174,7 @@ echo "== 3. 冷啟動（app 未開）帶網址 =="
 kill_scope
 stash_session
 
-# 前提：真的沒有舊實例在跑。
-#
-# 沒有這一行，「等不到會話資料庫」會指向錯的方向（以為 app 起不來），
-# 而實際上是「open -a 把 URL 交給了另一個沒有寫入權限的舊實例」。
+# 前提：沒有舊實例在跑，否則 `open -a` 會把 URL 交給它。
 if pgrep -f "build/Scope.app/Contents/MacOS/Scope" > /dev/null 2>&1; then
   fail "前提：冷啟動之前沒有殘留的 Scope 進程（現在 $(pgrep -f 'build/Scope.app/Contents/MacOS/Scope' | tr '\n' ' ')）"
 else
@@ -220,12 +194,7 @@ else
   echo "    （資料庫）$(ls -la "$DB" 2>&1 | head -2)" | sed 's/^/    /'
 fi
 
-# 紀錄：這一個實例繼承了哪些 SCOPE_ 環境變數。
-#
-# 為甚麼要印：0 bytes 的 session.db 代表「商店根本沒有被打開」，而唯一
-# 令它不開的就是 `SCOPE_SESSION_OFF`。但 `open -a` 應該不繼承 shell 的
-# 環境（C5 發現 1），所以「有繼承」本身就是一條重要線索。這一行是紀錄，
-# 不是斷言 —— 它只是把下一次失敗從「猜」變成「看」。
+# 印出這個實例繼承了哪些 SCOPE_ 環境變數；`SCOPE_SESSION_OFF` 會令會話資料庫不開啟。
 app_pid="$(pgrep -f 'build/Scope.app/Contents/MacOS/Scope' | head -1 || true)"
 if [ -n "${app_pid:-}" ]; then
   env_seen="$(ps eww -o command= -p "$app_pid" 2>/dev/null | tr ' ' '\n' | grep '^SCOPE_' | tr '\n' ' ' || true)"
@@ -308,11 +277,8 @@ esac
 # ---------------------------------------------------------------- 6. 路徑歸屬
 echo ""
 echo "== 6. Apple Event 這條路（app 內部診斷）=="
-#
-# 為甚麼還要多跑一次：第 3～5 節驗的是「結果對不對」，但這一代 macOS 的
-# AppKit 會自己把 GURL 轉給 application(_:open:) —— 所以就算我們的
-# NSAppleEventManager 登記整段壞掉，第 3～5 節照樣全綠（控制組實驗正是
-# 這樣）。這一節由 app 自己分別數兩條入口，才驗得到 handler 是活的。
+# AppKit 會自己把 GURL 轉給 application(_:open:)，所以 NSAppleEventManager 登記壞了
+# 第 3～5 節照樣全綠。這裡由 app 分別數兩條入口。
 kill_scope
 WARM_LOG="$OUT/warm-diag.log"
 : > "$WARM_LOG"

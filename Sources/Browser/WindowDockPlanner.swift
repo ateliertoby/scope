@@ -1,6 +1,6 @@
 import CoreGraphics
 
-/// 停靠在錨點視窗（終端機／IDE）的哪一邊（M6 M2）。
+/// 停靠在錨點視窗（終端機／IDE）的哪一邊。
 public enum DockSide: String, Sendable, Codable, Equatable {
     case auto, right, left
 }
@@ -19,11 +19,10 @@ public struct DockPlacement: Sendable, Equatable {
     }
 }
 
-/// 「Scope 放在終端機旁邊」的純幾何（除 `quartzToAppKit` 的輸入外全是 AppKit 座標）。
+/// 停靠的純幾何（除 `quartzToAppKit` 的輸入外全是 AppKit 座標）。
 public enum WindowDockPlanner {
 
-    /// Quartz（左上原點，y 向下）→ AppKit（左下原點，y 向上）。
-    /// 兩個座標系都以**主螢幕**為準，所以外接螢幕也是用主螢幕的高度。
+    /// Quartz（左上原點）→ AppKit（左下原點）。外接螢幕也是用**主螢幕**的高度換算。
     public static func quartzToAppKit(_ quartzRect: CGRect, primaryScreenHeight: CGFloat) -> CGRect {
         CGRect(x: quartzRect.origin.x,
                y: primaryScreenHeight - quartzRect.origin.y - quartzRect.size.height,

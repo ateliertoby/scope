@@ -3,20 +3,8 @@ import Browser
 import CEFContent
 import Foundation
 
-/// C3 的驗收台：下載。
-///
-/// 為甚麼一定要真 app + 真 HTTP：這一節全部都是**檔案層面**的事實 ——
-/// 大小對不對、同名有沒有加後綴、取消之後有沒有留下 `.crdownload`。
-/// 假 surface 可以假裝「進度到了」，但假不出「Chromium 真的把 5MB 寫進磁碟」。
-///
-/// 用法（`scripts/download-test.sh` 會把環境變數都準備好）：
-/// ```
-/// SCOPE_DOWNLOAD_BASE=http://127.0.0.1:PORT \
-/// SCOPE_DOWNLOAD_SIZE=5242880 \
-/// SCOPE_DOWNLOADS_DIR=/tmp/.../downloads \
-/// SCOPE_DOWNLOAD_TEST=3 ./build/Scope.app/Contents/MacOS/Scope
-/// ```
-/// 數字 = 引擎啟動後等幾秒才開始。
+/// 下載診斷：用真 app + 真 HTTP 驗檔案大小、同名後綴與取消後的殘骸。
+/// 用法：`SCOPE_DOWNLOAD_TEST=3`（引擎啟動後等幾秒），由 `scripts/download-test.sh` 準備其餘環境變數。
 @MainActor
 enum DownloadDiagnostics {
 
@@ -78,8 +66,7 @@ enum DownloadDiagnostics {
     private static func start() {
         guard let baseString = ProcessInfo.processInfo.environment["SCOPE_DOWNLOAD_BASE"],
               let url = URL(string: baseString) else {
-            // 一定要經 `check`：直接 print「FAIL」不會加 `failures`，
-            // 於是「甚麼都沒跑到」會印出「結果：PASS」。
+            // 一定要經 `check`：直接 print「FAIL」不會加 `failures`，最後會印出 PASS。
             check(false, "有 SCOPE_DOWNLOAD_BASE（本機測試伺服器的位址）")
             return finish()
         }
@@ -106,9 +93,7 @@ enum DownloadDiagnostics {
         }
         WindowActivation.ensureKey(window) {
             print("下載診斷：base=\(url.absoluteString) 期望大小=\(expectedSize) 目錄=\(downloadsDirectory.path)")
-            // 先開第一個下載。**直接導航到檔案網址**是最接近「使用者按了一條
-            // 下載連結」的路徑：Chromium 收到 `Content-Disposition: attachment`
-            // （或非可渲染的 MIME）就會建立下載，導航本身不會發生。
+            // 直接導航到附件網址：Chromium 會建立下載，導航本身不會發生。
             controller.openNewTab(url: url.appending(path: "big.bin"))
             enter(1)
             startPolling()
@@ -158,7 +143,6 @@ enum DownloadDiagnostics {
                 checkFile(named: "big.bin", expectSize: expectedSize, label: "第一個檔案")
                 check(!FileManager.default.fileExists(atPath: item.destination + ".crdownload"),
                       "完成後沒有 .crdownload 殘留")
-                // 第二個：同一條網址，應該拿到 (1)。
                 guard let base else { return finish() }
                 controller.openNewTab(url: base.appending(path: "big.bin"))
                 enter(3)
@@ -189,8 +173,7 @@ enum DownloadDiagnostics {
                 checkFile(named: "big.bin", expectSize: expectedSize, label: "第一個檔案仍然在")
                 checkFile(named: "big (1).bin", expectSize: expectedSize, label: "第二個檔案")
                 guard let base else { return finish() }
-                // 慢速下載：用來驗「取消」與「下載期間 UI 不卡」。
-                // 快的那個 0.2 秒就跑完，根本沒有機會取消。
+                // 用慢速下載驗「取消」與「UI 不卡」：快的那個來不及取消。
                 heartbeat?.start()
                 controller.openNewTab(url: base.appending(path: "slow.bin"))
                 enter(5)
@@ -214,13 +197,10 @@ enum DownloadDiagnostics {
         case 6:
             guard let id = slowID, let item = items.first(where: { $0.id == id }) else { return }
             if item.receivedBytes > 0 { sawSlowProgress = true }
-            // 收到足夠的資料才取消：太早取消會得到「0 bytes 的取消」，
-            // 那樣就證明不到「已寫入的半個檔案會被清掉」。
+            // 收到足夠資料才取消，否則證明不到「已寫入的半個檔案會被清掉」。
             if (sawSlowProgress && item.receivedBytes >= slowCancelAfter) || elapsed() > 6 {
                 note("取消前已收到 \(item.receivedBytes) bytes（\(item.detailText)）")
-                // 取消**之前**先把目錄印出來：這一行是「有沒有東西可刪」的證據。
-                // 沒有它，後面「取消後沒有殘骸」那兩條就分不清是我們清了、
-                // 還是 Chromium 自己清了（控制組實驗實測：兩種都會發生）。
+                // 取消之前先印目錄，證明當時真的有檔案可刪。
                 let before = (try? FileManager.default.contentsOfDirectory(
                     atPath: downloadsDirectory.path)) ?? []
                 note("取消前目錄：\(before.sorted().joined(separator: ", "))")
@@ -260,7 +240,7 @@ enum DownloadDiagnostics {
         }
         let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
         let size = (attributes?[.size] as? Int64) ?? -1
-        // 目錄裡的其他檔案也要數：殘骸就是這樣被發現的。
+        // 其他檔案也要數，才發現得到殘骸。
         let all = (try? FileManager.default.contentsOfDirectory(atPath: downloadsDirectory.path)) ?? []
         note("目錄內容：\(all.sorted().joined(separator: ", "))")
         if expectSize > 0 {
@@ -272,13 +252,8 @@ enum DownloadDiagnostics {
 
     // MARK: - 主執行緒有沒有卡住
 
-    /// CEF 的下載不是在主執行緒做，但**進度回呼在**。若我們在回呼裡做
-    /// 同步 I/O（例如每次都去 stat 檔案），主執行緒會一下一下地停頓。
-    ///
-    /// 量法：一個 50ms 的 timer，記錄「兩次觸發之間最長的間隔」。
-    /// 指標本身也要有對照 —— 若 timer 根本沒有跑（例如 run loop 被
-    /// 別的 mode 佔住），`maxGap` 會是 0 而看起來完美，所以同時要斷言
-    /// 心跳次數夠多。這是「回傳 true 但乜都冇發生」那一類失敗。
+    /// 進度回呼在主執行緒，同步 I/O 會令它停頓；用 50ms timer 的最大間隔來量。
+    /// 同時要斷言心跳次數：timer 沒有跑時 `maxGap` 是 0，會假性通過。
     private static func checkPlatformTimerWhileDownloading() {
         guard let heartbeat else { return }
         heartbeat.stop()
@@ -289,7 +264,6 @@ enum DownloadDiagnostics {
     }
 }
 
-/// 主執行緒心跳。量「UI 會不會卡」的最小工具。
 @MainActor
 final class Heartbeat {
 
@@ -311,8 +285,7 @@ final class Heartbeat {
                 self.ticks += 1
             }
         }
-        // `.common` 而不是預設 mode：拖視窗、開選單時 timer 仍然要跑，
-        // 否則「UI 卡住」會被誤判成「timer 在 tracing mode 不跑」。
+        // `.common`：拖視窗、開選單時 timer 仍然要跑，否則會誤判成 UI 卡住。
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }
