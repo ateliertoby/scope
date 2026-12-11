@@ -175,6 +175,52 @@ struct DevToolsInspectAuditTests {
         }
     }
 
+    @Test("audit 腳本實跑：observer-only 的類型不經 getEntriesByType（否則頁面 console 多三條 deprecated 警告）")
+    func auditEntrySources() throws {
+        let prelude = """
+        var timelineCalls = [], observeCalls = [], disconnects = 0;
+        var buffered = {
+          "largest-contentful-paint": [{startTime: 300}, {startTime: 1210.46}],
+          "layout-shift": [{value: 0.1, hadRecentInput: false}, {value: 0.5, hadRecentInput: true},
+                           {value: 0.02345, hadRecentInput: false}],
+          "longtask": [{duration: 60}, {duration: 187.2}, {duration: 75}]
+        };
+        var performance = { getEntriesByType: function(t){
+          timelineCalls.push(t);
+          if (t === "navigation") return [{domContentLoadedEventEnd: 412.3, loadEventEnd: 980.1}];
+          if (t === "paint") return [{name: "first-paint", startTime: 200}, {name: "first-contentful-paint", startTime: 350}];
+          return [];
+        } };
+        function PerformanceObserver(callback){ this.records = []; }
+        PerformanceObserver.supportedEntryTypes = ["largest-contentful-paint", "layout-shift", "longtask", "navigation", "paint"];
+        PerformanceObserver.prototype.observe = function(o){
+          observeCalls.push(o); if (o.buffered) this.records = buffered[o.type] || []; };
+        PerformanceObserver.prototype.takeRecords = function(){ var r = this.records; this.records = []; return r; };
+        PerformanceObserver.prototype.disconnect = function(){ disconnects++; };
+        var root = {clientWidth: 800, clientHeight: 600, scrollWidth: 800, scrollHeight: 600};
+        var document = { documentElement: root, body: root, images: [],
+          getElementsByTagName: function(){ return []; }, querySelectorAll: function(){ return []; } };
+        """
+        // 連同呼叫紀錄一起帶出來：`run` 只回傳一個字串。
+        let recorded = json(run("""
+        (function(){ var raw = \(PageAuditScript.expression);
+          return JSON.stringify({raw: raw, timeline: timelineCalls, observed: observeCalls, disconnects: disconnects}); })()
+        """, prelude: prelude))
+
+        let timeline = try #require(recorded["timeline"] as? [String])
+        #expect(timeline.sorted() == ["navigation", "paint"])
+
+        let observed = try #require(recorded["observed"] as? [[String: Any]])
+        #expect(observed.compactMap { $0["type"] as? String }.sorted()
+                == ["largest-contentful-paint", "layout-shift", "longtask"])
+        #expect(observed.allSatisfy { $0["buffered"] as? Bool == true && $0.count == 2 })
+        #expect(recorded["disconnects"] as? Int == 3)
+
+        let result = try #require(PageAuditScript.parse(recorded["raw"] as? String))
+        #expect(result.vitals == AuditVitals(domContentLoadedMS: 412.3, loadMS: 980.1, fcpMS: 350, lcpMS: 1210.5,
+                                             cls: 0.1235, longTaskCount: 3, longTaskMaxMS: 187.2))
+    }
+
     @Test("audit 解析：vitals、溢出（Swift 重算）、壞圖脫敏、缺 alt、空按鈕")
     func auditParse() throws {
         let result = try #require(PageAuditScript.parse(Self.auditSample))

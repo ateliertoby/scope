@@ -365,11 +365,11 @@ extension CEFSurface: ScopeBrowserViewDelegate {
             if wantedBlank || !isBlank {
                 pendingLoad = false
                 pendingURL = nil
+                // 啟動時間線的終點用「第一個分頁載入完成」，不是「視窗出現」或
+                // browser 建立時那個起始的 `about:blank`。`StartupTrace` 內部只認
+                // 第一次，所以後續分頁或導航不會覆蓋這個數字。
+                StartupTrace.mark(.firstLoadEnd)
             }
-            // 啟動時間線的終點用「第一個分頁載入完成」，不是「視窗出現」：
-            // 使用者要的是「見到內容」，而空白視窗不算。`StartupTrace` 內部
-            // 只認第一次，所以後續分頁或導航不會覆蓋這個數字。
-            StartupTrace.mark(.firstLoadEnd)
             delegate?.surfaceDidFinishLoading(self)
         }
     }

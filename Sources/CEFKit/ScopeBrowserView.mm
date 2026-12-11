@@ -995,6 +995,10 @@ struct ScopeViewportEmulation {
   NSMutableDictionary<NSNumber *, void (^)(NSString *)> *_devToolsCallbacks;
   /// agent 曾經 detach：事件訂閱已失效，要重新 enable。
   BOOL _devToolsNeedsEnable;
+  /// CDP 的初始設定已經生效（或放棄等待），可以開始導航。在那之前網址留在 `_pendingURL`。
+  BOOL _devToolsReady;
+  /// 第一個真正的頁面 commit 之後，要把起始的 `about:blank` 從歷史拿走。
+  BOOL _dropInitialBlankEntry;
 
   /// 診斷查詢的回程：`console.log('SCOPE:<token>:<payload>')`。
   NSInteger _probeToken;
@@ -1139,18 +1143,12 @@ struct ScopeViewportEmulation {
   // 白色而不是預設黑：第一帧之前要先有底色，否則載入時會閃一下黑。
   settings.background_color = 0xFFFFFFFF;
 
-  // 有排隊的網址就直接用它開，避免「先 about:blank 再導航」的兩次載入。
+  // 一律先開空白頁，排隊的網址留在 `_pendingURL`。
   //
-  // 例外是視口模擬：CDP 要等 `OnAfterCreated` 才送得出，快的頁面（localhost）
-  // 那時已經用桌面 UA 建好 document。所以先開空白頁，網址留在 `_pendingURL`，
-  // 由 `cefDidCreateBrowser` 套用模擬之後才載入。
-  std::string initialURL = "about:blank";
-  const BOOL deferForViewport =
-      _viewport.active && ![_pendingURL isEqualToString:@"about:blank"];
-  if (_pendingURL.length > 0 && !deferForViewport) {
-    initialURL = _pendingURL.UTF8String;
-    _pendingURL = nil;
-  }
+  // CDP 要等 `OnAfterCreated` 才送得出。直接用目標網址開的話，快的頁面（localhost）
+  // 在 `Network.enable` 生效之前已經送完 HTML／CSS／字型的請求（`scope-ctx net` 看不到），
+  // 視口模擬也來不及換 UA。真正的導航由 `markDevToolsReady` 送出。
+  const std::string initialURL = "about:blank";
 
   SCOPETRACE("CreateBrowser url=%s bounds=%dx%d window=%s",
              initialURL.c_str(), width, height,
@@ -1211,19 +1209,17 @@ struct ScopeViewportEmulation {
   [self notifyWasResized];
 
   // M7 M1：要在任何導航之前，第一個請求與第一個錯誤才收得到。
-  [self startDevToolsObserver];
+  int lastSetupID = [self startDevToolsObserver];
 
   // 要在任何導航之前：第一個請求就應該帶手機 UA。
   if (_viewport.active) {
-    [self applyViewportEmulation];
+    const int viewportID = [self applyViewportEmulation];
+    // 觀察者註冊失敗（0）就收不到任何回覆，不要等。
+    lastSetupID = lastSetupID != 0 ? viewportID : 0;
   }
 
-  // 建立時通常已經帶著初始網址；有視口模擬的分頁則是在這裡才第一次導航。
-  if (_pendingURL.length > 0) {
-    NSString *url = _pendingURL;
-    _pendingURL = nil;
-    [self loadURLString:url];
-  }
+  // 排隊的網址等最後一個設定方法有回覆才載入。
+  [self waitForDevToolsSetup:lastSetupID];
 
   // 有人在建立之前就要了焦點（開新分頁的常見順序）。
   if (_pendingFocus) {
@@ -1277,8 +1273,8 @@ struct ScopeViewportEmulation {
 
   CefRefPtr<CefBrowser> browser = [self browser];
   CefRefPtr<CefFrame> frame = browser != nullptr ? browser->GetMainFrame() : nullptr;
-  if (frame == nullptr) {
-    // 引擎未就緒、或 browser 未 created：排隊，cefDidCreateBrowser 會送出。
+  if (frame == nullptr || !_devToolsReady) {
+    // 引擎未就緒、browser 未 created、或 CDP 未設定好：排隊，`markDevToolsReady` 會送出。
     _pendingURL = [urlString copy];
     return;
   }
@@ -1349,11 +1345,12 @@ struct ScopeViewportEmulation {
 }
 
 /// 把 `_viewport` 送給引擎。browser 未建立就不做，`cefDidCreateBrowser` 會補。
-- (void)applyViewportEmulation {
+/// 回傳最後一個方法的 message id（0 ＝ 沒有送出）。
+- (int)applyViewportEmulation {
   CefRefPtr<CefBrowser> browser = [self browser];
   CefRefPtr<CefBrowserHost> host = browser != nullptr ? browser->GetHost() : nullptr;
   if (host == nullptr || _closing) {
-    return;
+    return 0;
   }
   SCOPETRACE("視口模擬 active=%d %dx%d", _viewport.active ? 1 : 0, _viewport.width, _viewport.height);
 
@@ -1380,9 +1377,11 @@ struct ScopeViewportEmulation {
   if (_viewport.touch) {
     touch->SetInt("maxTouchPoints", 5);
   }
-  host->ExecuteDevToolsMethod(0, "Emulation.setTouchEmulationEnabled", touch);
+  const int messageID =
+      host->ExecuteDevToolsMethod(0, "Emulation.setTouchEmulationEnabled", touch);
 
   host->WasResized();
+  return messageID;
 }
 
 - (void)stopLoading {
@@ -1492,30 +1491,91 @@ struct ScopeViewportEmulation {
 
 // MARK: - CDP（M7 M1）
 
-- (void)startDevToolsObserver {
+/// 回傳 `Network.enable` 的 message id（0 ＝ 註冊或送出失敗）。
+- (int)startDevToolsObserver {
   CefRefPtr<CefBrowser> browser = [self browser];
   CefRefPtr<CefBrowserHost> host = browser != nullptr ? browser->GetHost() : nullptr;
   if (host == nullptr || _devToolsRegistration != nullptr) {
-    return;
+    return 0;
   }
   _devToolsRegistration = host->AddDevToolsMessageObserver(new ScopeDevToolsObserver(self));
-  [self enableDevToolsDomains];
+  return [self enableDevToolsDomains];
+}
+
+/// `ExecuteDevToolsMethod` 是非同步的：緊接著 `LoadURL` 會跑在 `Network.enable` 前面。
+/// 等 `messageID`（最後一個設定方法）的回覆才放行導航；送不出（0）、agent detach、
+/// 逾時都一樣放行 —— 少收幾個請求，好過分頁永遠停在空白頁。
+- (void)waitForDevToolsSetup:(int)messageID {
+  if (messageID == 0) {
+    [self markDevToolsReady];
+    return;
+  }
+  __weak ScopeBrowserView *weakSelf = self;
+  _devToolsCallbacks[@(messageID)] = ^(NSString *) {
+    // 下一輪 run loop 才導航：這裡仍在 Chromium 派發 CDP 訊息的途中，直接 `LoadURL`
+    // 會重入它的 observer list（實測：cef.log 的 `observer_list.h` Check failed）。
+    CFRunLoopRef runLoop = CFRunLoopGetMain();
+    CFRunLoopPerformBlock(runLoop, kCFRunLoopCommonModes, ^{
+      [weakSelf markDevToolsReady];
+    });
+    CFRunLoopWakeUp(runLoop);
+  };
+  // 用 run loop 的 timer 而不是 `dispatch_after`：主 dispatch queue 在 `CefRunMessageLoop`
+  // 之下不保證抽水（見 `scheduleViewTeardown`），而這是導航的最後保險。
+  NSTimer *timer = [NSTimer timerWithTimeInterval:0.25
+                                          repeats:NO
+                                            block:^(NSTimer *) {
+                                              [weakSelf cefDevToolsMethodResult:messageID
+                                                                     resultJSON:nil];
+                                            }];
+  [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+}
+
+/// 放行導航：送出排隊中的網址。只有第一次有作用。
+- (void)markDevToolsReady {
+  if (_devToolsReady) {
+    return;
+  }
+  _devToolsReady = YES;
+  if (_closing || _pendingURL.length == 0) {
+    return;
+  }
+  NSString *url = _pendingURL;
+  _pendingURL = nil;
+  _dropInitialBlankEntry = YES;
+  [self loadURLString:url];
+}
+
+/// 起始的 `about:blank` 是我們的實作細節，不是使用者到過的頁：留在歷史裡，新開與
+/// 還原的分頁就會有一個通往空白頁的「上一頁」（D9 要求還原之後 `canGoBack == NO`）。
+- (void)dropInitialBlankEntryIfNeeded {
+  if (!_dropInitialBlankEntry) {
+    return;
+  }
+  CefRefPtr<CefBrowser> browser = [self browser];
+  CefRefPtr<CefFrame> frame = browser != nullptr ? browser->GetMainFrame() : nullptr;
+  // 空白頁自己的 `OnLoadStart` 可能比 CDP 的回覆晚到，那一次不算。
+  if (frame == nullptr || frame->GetURL() == "about:blank") {
+    return;
+  }
+  _dropInitialBlankEntry = NO;
+  browser->GetHost()->ExecuteDevToolsMethod(0, "Page.resetNavigationHistory", nullptr);
 }
 
 /// `Runtime.enable` + 帶固定緩衝上限的 `Network.enable`（body 只在這個上限內可取回，
-/// 不破壞 G5 的記憶體紀律）。
-- (void)enableDevToolsDomains {
+/// 不破壞 G5 的記憶體紀律）。回傳 `Network.enable` 的 message id（0 ＝ 沒有送出）。
+- (int)enableDevToolsDomains {
   CefRefPtr<CefBrowser> browser = [self browser];
   CefRefPtr<CefBrowserHost> host = browser != nullptr ? browser->GetHost() : nullptr;
   if (host == nullptr || _devToolsRegistration == nullptr) {
-    return;
+    return 0;
   }
   _devToolsNeedsEnable = NO;
   host->ExecuteDevToolsMethod(0, "Runtime.enable", nullptr);
   CefRefPtr<CefDictionaryValue> network = CefDictionaryValue::Create();
   network->SetInt("maxTotalBufferSize", 2097152);
   network->SetInt("maxResourceBufferSize", 262144);
-  host->ExecuteDevToolsMethod(0, "Network.enable", network);
+  return host->ExecuteDevToolsMethod(0, "Network.enable", network);
 }
 
 - (void)cefDevToolsAgentDetached {
@@ -1810,6 +1870,8 @@ struct ScopeViewportEmulation {
   // M7 M1：取消 CDP 觀察者；還在等結果的呼叫一律回 nil（不會再有答案）。
   _devToolsRegistration = nullptr;
   [self failPendingDevToolsCallbacks];
+  _devToolsReady = NO;
+  _dropInitialBlankEntry = NO;
 
   if (_client != nullptr) {
     _client->browser_ = nullptr;
@@ -1829,6 +1891,7 @@ struct ScopeViewportEmulation {
   if (_devToolsNeedsEnable) {
     [self enableDevToolsDomains];
   }
+  [self dropInitialBlankEntryIfNeeded];
   [self.delegate scopeBrowserDidStartLoading:self];
 }
 

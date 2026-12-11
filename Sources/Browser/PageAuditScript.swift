@@ -155,25 +155,27 @@ public enum PageAuditScript {
 
     /// 一個**表達式**（IIFE），回傳 JSON 字串。
     ///
-    /// LCP／layout-shift／longtask 在 Chromium 不進 `getEntriesByType` 的時間軸，所以拿不到時
-    /// 退回 `PerformanceObserver({buffered:true}).takeRecords()`（同步取回已緩衝的條目）。
+    /// `timeline` 只給 navigation／paint。LCP／layout-shift／longtask 是 observer-only：對它們呼叫
+    /// `getEntriesByType`，Chromium 每次都會在**頁面的** console 留一條
+    /// 「Deprecated API for given entry type.」，所以一律走 `observed`
+    /// （`PerformanceObserver({buffered:true}).takeRecords()`，同步取回已緩衝的條目）。
     public static let expression: String = """
     (function(){\
     function num(v){v=Number(v);return isFinite(v)&&v>=0?Math.round(v*10)/10:null;}\
     var sup=[];try{sup=PerformanceObserver.supportedEntryTypes||[];}catch(e){}\
-    function entries(t){var out=[];try{out=performance.getEntriesByType(t)||[];}catch(e){}\
-    if(!out.length&&sup.indexOf(t)>=0){try{var o=new PerformanceObserver(function(){});\
+    function timeline(t){try{return performance.getEntriesByType(t)||[];}catch(e){return [];}}\
+    function observed(t){var out=[];if(sup.indexOf(t)>=0){try{var o=new PerformanceObserver(function(){});\
     o.observe({type:t,buffered:true});out=o.takeRecords()||[];o.disconnect();}catch(e){}}return out;}\
     function desc(e){var s=e.tagName.toLowerCase();if(e.id)s+="#"+String(e.id).slice(0,40);\
     var c=e.getAttribute("class");if(c){c=String(c).trim().split(/\\s+/).filter(Boolean).slice(0,3).map(function(x){return x.slice(0,30);});\
     if(c.length)s+="."+c.join(".");}return s;}\
-    var nav=entries("navigation")[0];\
+    var nav=timeline("navigation")[0];\
     var dcl=nav&&nav.domContentLoadedEventEnd>0?num(nav.domContentLoadedEventEnd):null;\
     var load=nav&&nav.loadEventEnd>0?num(nav.loadEventEnd):null;\
-    var fcp=null;entries("paint").forEach(function(p){if(p.name==="first-contentful-paint")fcp=num(p.startTime);});\
-    var lcpL=entries("largest-contentful-paint");var lcp=lcpL.length?num(lcpL[lcpL.length-1].startTime):null;\
-    var cls=null;if(sup.indexOf("layout-shift")>=0){cls=0;entries("layout-shift").forEach(function(s){if(!s.hadRecentInput)cls+=Number(s.value)||0;});cls=Math.round(cls*10000)/10000;}\
-    var lt=entries("longtask");var ltMax=null;lt.forEach(function(t){var d=num(t.duration);if(d!=null&&(ltMax==null||d>ltMax))ltMax=d;});\
+    var fcp=null;timeline("paint").forEach(function(p){if(p.name==="first-contentful-paint")fcp=num(p.startTime);});\
+    var lcpL=observed("largest-contentful-paint");var lcp=lcpL.length?num(lcpL[lcpL.length-1].startTime):null;\
+    var cls=null;if(sup.indexOf("layout-shift")>=0){cls=0;observed("layout-shift").forEach(function(s){if(!s.hadRecentInput)cls+=Number(s.value)||0;});cls=Math.round(cls*10000)/10000;}\
+    var lt=observed("longtask");var ltMax=null;lt.forEach(function(t){var d=num(t.duration);if(d!=null&&(ltMax==null||d>ltMax))ltMax=d;});\
     var de=document.documentElement,b=document.body;\
     var vw=Math.round(de.clientWidth||window.innerWidth||0),vh=Math.round(de.clientHeight||window.innerHeight||0);\
     var sw=Math.max(de.scrollWidth||0,b?b.scrollWidth:0),sh=Math.max(de.scrollHeight||0,b?b.scrollHeight:0);\
