@@ -2,6 +2,31 @@
 
 All notable changes to `scope` are documented in this file.
 
+## [0.4.0] - 2026-12-11
+
+### Added
+- **Agent-Native DevTools & Website Observability (`M7`)**:
+  - Background `CefDevToolsMessageObserver` (`ScopeBrowserView.mm` / `CEFSurface.swift`) subscribing to CDP `Runtime.*` and bounded `Network.*` events per tab without opening a DevTools window or interfering with human `⌥⌘I` DevTools.
+  - Pure Swift `DevToolsStore` with per-tab 100-entry ring buffers (preserving errors over noisy logs), automatic redaction of sensitive headers (`Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`…), URL query secrets, and JSON/form body fields, plus 16 KB UTF-8 body truncation.
+  - **Action delta errors**: `click`, `type`, `press`, `nav`, `reload`, `back`, and `forward` automatically report `newErrors` (printed as `⚠ new errors:` by `scope-ctx`) when an action triggers new JS errors or failed requests.
+  - **Read-only DevTools Bridge & CLI (`scope-ctx`)**: `console [--level error|warn|all]`, `net [--failed] [--filter]`, `net-body <tab> <reqId>`, `inspect <@eN | CSS>` (box model, computed styles, 6-level parent layout chain, and center-point `coveredBy` occlusion hit-test), `audit` (Web Vitals DCL/load/FCP/LCP/CLS/Long Tasks, horizontal overflow offenders, broken images, a11y checks, Scope CPU/RSS/network, and error counts), and `storage` (`localStorage`/`sessionStorage` sizes + redacted previews and CDP `Network.getCookies` metadata without ever returning cookie values).
+  - **Toolbar Error Pill**: subtle `⚠ N` badge in `NavigationToolbarView` (hidden when clean) that opens native DevTools on click.
+- **Safe Self-Relaunch, Multi-Window Restore & Build Freshness**:
+  - `scripts/build-app.sh` stamps `ScopeBuildID` (git SHA + UTC timestamp) into the built bundle's `Info.plist`; `GET /health` exposes `buildId`, `pid`, `userActive`, `idleSeconds`, and `appPath`.
+  - `RelaunchGuard` and `POST /app/relaunch` refuse to interrupt active sessions (`409 Conflict` when Scope is frontmost, recently interacted with, showing a JS dialog, or downloading), and otherwise flush sessions and relaunch `Bundle.main.bundlePath` in the background.
+  - `WindowSessionStore` (`windows.json` sibling of `session.db`) persists and restores the primary frame and all secondary windows (frames clamped to visible screens, tabs with scroll positions, inactive tabs hibernated).
+  - Added `scope-ctx relaunch` (exit code `2` when busy) and automatic build freshness checks in `scope-ctx open` / `dock` (skips relaunch with a stderr note if user is busy; disable via `SCOPE_NO_AUTO_RELAUNCH=1`).
+- **Verification**: expanded the Swift test suite to **60 suites / 661 tests** (0 new compiler warnings), plus live Chromium 156 E2E verification of DevTools capture, redaction, multi-window restore, and idle/busy self-relaunch.
+
+### Fixed
+- **Audit console warnings (`PageAuditScript`)**: separated `timeline()` (`performance.getEntriesByType` for `navigation`/`paint` only) from `observed()` (`PerformanceObserver` with `{type, buffered: true}` for `largest-contentful-paint`, `layout-shift`, and `longtask`), eliminating the 3 `"Deprecated API for given entry type."` warnings per `audit` run.
+- **Initial page load network capture (`ScopeBrowserView.mm`, `CEFSurface.swift`)**: always initialize new browsers at `about:blank` and defer the first `LoadURL` until `Network.enable` (and any viewport `Emulation.*`) ACKs over CDP (with a 250ms run-loop timer fallback), clear the synthetic blank history entry via `Page.resetNavigationHistory`, and gate `StartupTrace.firstLoadEnd` on the real page load.
+- **Hibernated snapshot pruning (`SnapshotStore`, `BrowserWindowController`)**: extracted `nonisolated static SnapshotStore.prune(directory:...)` and invoke it after background `writeEncoded` writes so orphaned snapshots from crashes respect `maxFiles` / `maxAge` / `maxTotalBytes`.
+- **Secondary-window mouse wheel crash (`ScopeBrowserView.mm`)**: switched `sendMouseWheelAtX` to CDP `Input.dispatchMouseEvent` (`mouseWheel`), avoiding crashes in CEF's native `SendMouseWheelEvent` on `--new-window` windows.
+
+### Changed
+- **Codebase comment hygiene**: trimmed 5,620 lines of verbose essay comments and stale milestone tags across 154 files in `Sources/` and `scripts/` (21.9% → 9.3% comment density, zero code changes) while keeping non-obvious invariants concise and accurate.
+
 ## [0.3.0] - 2026-12-09
 
 ### Added

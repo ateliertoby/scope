@@ -25,9 +25,10 @@ A native macOS browser built with **Swift + AppKit** on **CEF (Chromium 156)**, 
 - **True Mobile Web Viewport & Fit-Window Sizing (`⌥⌘M`)**:
   - Real CEF/CDP device emulation (`Emulation.setDeviceMetricsOverride`, `setUserAgentOverride`, `setTouchEmulationEnabled`) for `iPhone 16` (`393×852 @3x`), `iPhone SE` (`375×667 @2x`), `Pixel 9` (`412×915`), `iPad` (`768×1024`), custom `WxH`, and Portrait/Landscape rotation.
   - Switching to a mobile viewport automatically resizes the window to wrap the device width (down to `360pt`, zero wasted grey canvas) without polluting desktop frame autosave, and restores the saved desktop frame when switching back.
-- **Terminal Side-Window Docking & Auto Cold-Start**:
+- **Terminal Side-Window Docking, Auto Cold-Start & Safe Self-Relaunch**:
   - `scope-ctx open <url> --side` (or `scope-ctx dock`) locates the caller's terminal or IDE window via PID / `__CFBundleIdentifier` / `NSWorkspace` using `CGWindowListCopyWindowInfo` (no Screen Recording or Accessibility permissions required) and docks Scope neatly beside it without stealing keyboard focus (add `--new-window` for a separate secondary side window).
   - If `Scope.app` is not running, `scope-ctx open` and `scope-ctx dock` automatically cold-start it in the background (`open -g ... --args --background`) and replace any lonely initial blank tab.
+  - **Safe Self-Relaunch & Multi-Window Restore**: `scripts/build-app.sh` stamps `ScopeBuildID` into the built bundle; `scope-ctx relaunch` (and automatic freshness checks in `open` / `dock`) gracefully relaunch Scope into a newer build and reopen all primary + secondary windows at their saved frames, tabs, and scroll positions (`windows.json`). If Scope is active, recently interacted with, showing a JS dialog, or downloading, `POST /app/relaunch` refuses with `409 Conflict` so active browsing is never interrupted.
 - **Local Live Context Bridge**: loopback HTTP server (`127.0.0.1:19222`, Bearer token in `~/.config/scope/bridge-token`, `Host`/`Origin` validated) supporting cross-window tab lookup and paired with `scripts/scope-ctx` and the `scope-browser` agent skill.
 - **Native Point / Box Pinning (`⌥⇧I`)**: Shadow DOM overlay that works on any page (with automatic `file:line:col` attribution when `data-src` is present), pixel-accurate cropped screenshots, and bidirectional `done` / `wontfix` status sync.
 
@@ -36,7 +37,7 @@ A native macOS browser built with **Swift + AppKit** on **CEF (Chromium 156)**, 
 Enforced via SwiftPM targets in `Package.swift`:
 
 - `Sources/Content` — engine-agnostic `ContentSurface` protocol & `ViewportEmulation`
-- `Sources/Browser` — pure Swift browser domain (`TabStore`, `SessionStore`, `ResourceLedger`, `Hibernation`, `History`, `PinStore`, `BridgeHTTP`, `PageSnapshotScript`, `ViewportProfile`, `WindowDockPlanner`), plus the M7 DevTools layer: `DevToolsStore` (CDP parsing, redaction, per-tab ring buffers) and the read-only page scripts `PageInspectScript` / `PageAuditScript` / `PageStorageScript` (JS builders + untrusted-JSON parsers, unit-tested without CEF)
+- `Sources/Browser` — pure Swift browser domain (`TabStore`, `SessionStore`, `WindowSessionStore`, `RelaunchGuard`, `ResourceLedger`, `Hibernation`, `History`, `PinStore`, `BridgeHTTP`, `PageSnapshotScript`, `ViewportProfile`, `WindowDockPlanner`), plus the M7 DevTools layer: `DevToolsStore` (CDP parsing, redaction, per-tab ring buffers) and the read-only page scripts `PageInspectScript` / `PageAuditScript` / `PageStorageScript` (JS builders + untrusted-JSON parsers, unit-tested without CEF)
 - `Sources/CEFKit` & `Sources/CEFHelper` — ObjC++ isolation boundary around CEF 156
 - `Sources/CEFContent` — `ContentSurface` implementation backed by `CEFKit`
 - `Sources/Shell` — macOS AppKit shell (`BrowserWindowController`, `NavigationToolbarView`, `OmniboxView`, `AgentBridgeServer`, `AgentContextProvider` (+`Act`, +`DevTools`), `AutopilotTakeover`, `FSDTakeoverGate`, `WindowDocking`, `PinCoordinator`, observability panel)
@@ -93,10 +94,12 @@ scope-ctx inspect [tab] ".checkout > button"     # same, by CSS selector
 scope-ctx audit [tab]                            # Web Vitals, overflow offenders, broken images, a11y, CPU/RSS, errors
 scope-ctx storage [tab]                          # localStorage/sessionStorage keys & sizes, cookie flags (never values)
 
-# UI Pinning (⌥⇧I)
+# UI Pinning (⌥⇧I) & Build Freshness
 scope-ctx pins                                   # list open UI pins
 scope-ctx pin-shot p001 /tmp/p001.png            # fetch cropped pin screenshot
 scope-ctx pin-done p001 "Fixed"                  # mark pin done (updates browser overlay live)
+scope-ctx health                                 # bridge status, running vs disk buildId, user idle state
+scope-ctx relaunch                               # restart into newest build & reopen all windows (exits 2 if busy)
 ```
 
 ## Key Shortcuts
